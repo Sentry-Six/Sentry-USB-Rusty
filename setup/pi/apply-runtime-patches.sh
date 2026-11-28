@@ -1838,6 +1838,108 @@ connection.auth-retries = 0'
     return 0
 }
 
+# ── Optional /mutable bind mounts in fstab (all boards) ─────────────────
+#
+# Setups from v3.13.0 to v3.14.3 wrote the /var/lib/bluetooth and
+# /root/.sentryusb bind mounts without `nofail`. Both binds require
+# /mutable, which lives on the external SSD. When that SSD dies, goes
+# missing, or is reformatted, local-fs.target fails and the Pi stops in
+# Emergency Mode on every boot, with or without the drive attached
+# (field incident 2026-11-28). setup repairs these lines, but only when it
+# re-runs, and make_readonly skips its fstab pass on a read-only Pi, so
+# installs that only take in-app updates kept the boot-breaking line.
+# Mirrors crates/setup/src/readonly.rs::add_nofail_to_bind.
+#
+# The new fstab is written to a temporary file in the same directory,
+# flushed, then renamed over the original, so a power cut leaves either
+# the old file or the new one, never a truncated fstab. systemd reads
+# fstab at the next boot, so no daemon-reload is needed.
+apply_fstab_bind_nofail() {
+    local fstab=${SENTRYUSB_FSTAB:-/etc/fstab}
+    if [ ! -f "$fstab" ]; then
+        log "fstab-nofail: $fstab not found — not applicable"
+        return 0
+    fi
+
+    local current want
+    current=$(cat "$fstab") || { err "fstab-nofail: could not read $fstab"; return 1; }
+    want=$(printf '%s\n' "$current" | awk '
+        /^[[:space:]]*#/ { print; next }
+        NF >= 4 && ($2 == "/var/lib/bluetooth" || $2 == "/root/.sentryusb") {
+            n = split($4, opt, ","); bind = 0; nofail = 0
+            for (i = 1; i <= n; i++) {
+                if (opt[i] == "bind") bind = 1
+                if (opt[i] == "nofail") nofail = 1
+            }
+            if (bind && !nofail) { $4 = $4 ",nofail"; print; next }
+        }
+        { print }
+    ') || { err "fstab-nofail: could not process $fstab"; return 1; }
+
+    if [ "$want" = "$current" ]; then
+        log "fstab-nofail: bind mounts already optional"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock root only (not boot),
+    # write, then lock back. When the caller (updater, migration) already
+    # opened root, leave it to the caller to lock it again.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ] && ! mount -o remount,rw / 2>/dev/null; then
+        err "fstab-nofail: could not make / writable; $fstab was left unchanged"
+        return 1
+    fi
+
+    # renamed: the new file replaced fstab. verified: it is flushed to disk
+    # and reads back as intended.
+    local dir tmp renamed=no verified=no
+    dir=$(dirname "$fstab")
+    if tmp=$(mktemp "$dir/.fstab.sentryusb.XXXXXX" 2>/dev/null); then
+        if printf '%s\n' "$want" > "$tmp" \
+            && chmod --reference="$fstab" "$tmp" \
+            && sync "$tmp" \
+            && mv -f "$tmp" "$fstab"; then
+            renamed=yes
+            # Bare `sync` can't report errors, so the directory flush itself
+            # has to succeed.
+            if sync "$dir" 2>/dev/null \
+                && [ "$(cat "$fstab" 2>/dev/null)" = "$want" ]; then
+                verified=yes
+            fi
+        fi
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+
+    # Lock root again only if this patch unlocked it, and confirm it took:
+    # a writable root when the car cuts power is what read-only prevents.
+    local relocked=yes
+    if [ "$ro_before" = yes ]; then
+        sync
+        if ! mount -o remount,ro / 2>/dev/null \
+            || ! findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)'; then
+            relocked=no
+        fi
+    fi
+
+    local rc=0
+    if [ "$relocked" != yes ]; then
+        err "fstab-nofail: / could not be made read-only again"
+        rc=1
+    fi
+    if [ "$renamed" != yes ]; then
+        err "fstab-nofail: failed to update $fstab (read-only fs?); it was left unchanged"
+        return 1
+    fi
+    if [ "$verified" != yes ]; then
+        err "fstab-nofail: $fstab was replaced, but flushing or reading it back failed"
+        return 1
+    fi
+    [ "$rc" = 0 ] || return 1
+    log "fstab-nofail: bind mounts for /var/lib/bluetooth and /root/.sentryusb no longer block boot when the SSD is missing"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -1847,6 +1949,7 @@ connection.auth-retries = 0'
 run_patch apply_archive_runtime
 run_patch apply_status_led_cleanup
 run_patch apply_inode_reserve_cap
+run_patch apply_fstab_bind_nofail
 run_patch apply_ble_nonfatal_adv
 run_patch apply_ble_adv_helper
 run_patch apply_eatt_disable
