@@ -317,9 +317,9 @@ pub fn decrypt_response(
 /// `flags` MUST match the flags value used when computing the metadata
 /// for `sign()` — the car reconstructs metadata from
 /// SignatureData fields + RoutableMessage.flags, so a mismatch produces
-/// INVALID_SIGNATURE. tesla-control sets flags=2 (FLAG_ENCRYPT_RESPONSE)
-/// for state queries; matching it is required for the signature to
-/// verify on those paths.
+/// INVALID_SIGNATURE. Commands use 2 (FLAG_ENCRYPT_RESPONSE, as
+/// tesla-control does); state reads also set the compression-support bit
+/// (see `STATE_QUERY_FLAGS` in manager.rs).
 pub fn build_signed_routable_message(
     parts: &SignedParts,
     domain: Domain,

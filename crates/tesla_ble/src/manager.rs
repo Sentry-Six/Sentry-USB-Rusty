@@ -86,12 +86,111 @@ const CONNECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// clock. 60 s is a safe margin without coming close to Tesla's cap.
 const EXPIRES_WINDOW: u32 = 60;
 
-/// Flags value to send on signed state queries. Bit 1 (value 2) is
-/// FLAG_ENCRYPT_RESPONSE — required so the car encrypts its reply
-/// instead of sending it plaintext, matches tesla-control's wire
-/// format, and is part of the metadata the AES-GCM tag is computed
-/// over so the value must match between our sign + the car's verify.
-const QUERY_FLAGS: u32 = 2;
+/// `RoutableMessage.flags` bits. The value goes into both the envelope and
+/// the signed metadata, so the car's signature check covers it.
+///
+/// FLAG_ENCRYPT_RESPONSE (bit 1) is required: the car refuses plaintext
+/// replies (fault 28, REQUIRES_RESPONSE_ENCRYPTION).
+const FLAG_ENCRYPT_RESPONSE: u32 = 1 << 1;
+/// Set by the car on a reply whose payload is a zlib stream.
+///
+/// The two compression bits come from Teslemetry's extended
+/// universal_message.proto, not Tesla's published one. Cars on 2026.44.x
+/// honour them; see vehicle-command issues #472 and #547.
+const FLAG_COMPRESSED_ZLIB: u32 = 1 << 3;
+/// Set by us: the car may compress its reply.
+const FLAG_SUPPORTS_COMPRESSION_ZLIB: u32 = 1 << 4;
+
+/// Flags for signed commands (actions). Their replies are tiny.
+const COMMAND_FLAGS: u32 = FLAG_ENCRYPT_RESPONSE;
+/// Flags for Infotainment state reads. The `state drive` reply outgrew the
+/// car's ~350-byte BLE reply cap on 1 Dec 2026: it carries a monthly
+/// mileage list that gains an entry each month, so the car refused it with
+/// fault 25 on every request. Offering compression lets it fit again. A car
+/// that ignores the offer answers uncompressed, which decodes as before.
+const STATE_QUERY_FLAGS: u32 = FLAG_ENCRYPT_RESPONSE | FLAG_SUPPORTS_COMPRESSION_ZLIB;
+
+/// Largest inflated reply we accept. The biggest real reply seen is a
+/// 374-byte drive reply, so this only stops a runaway stream.
+const MAX_INFLATED_REPLY: usize = 16 * 1024;
+
+/// A compressed reply that authenticated but could not be decoded. The
+/// link and session are healthy; only this reply is lost.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplyDecodeError {
+    #[error("car sent an invalid zlib-compressed reply: {0}")]
+    InvalidZlib(String),
+    #[error("compressed reply inflates past the {MAX_INFLATED_REPLY}-byte limit")]
+    InflatedReplyTooLarge,
+}
+
+/// A signed request the car rejected with a `MessageFault_E` code that has
+/// no dedicated handling.
+#[derive(Debug, thiserror::Error)]
+#[error("car responded with fault code {0}")]
+pub struct VehicleFault(pub u32);
+
+/// Faults that a car predating the compression offer might plausibly
+/// return for `STATE_QUERY_FLAGS`: INVALID_COMMAND (9), DECODING (10),
+/// BAD_PARAMETER (13), REQUIRES_RESPONSE_ENCRYPTION (28). One of these
+/// triggers an immediate retry without the offer.
+const COMPRESSION_REJECTION_FAULTS: [u32; 4] = [9, 10, 13, 28];
+/// Other vehicle faults, or SessionInfo refreshes that never converge,
+/// must repeat this many times in a row before the retry. A single BUSY
+/// mustn't turn compression off on a car that supports it.
+const COMPRESSION_SUSPECT_FAILURES: u32 = 2;
+
+/// Whether a failed compression-offering state read should be retried
+/// without the offer. Updates the streak of unexplained failures.
+fn should_retry_without_compression(e: &anyhow::Error, suspect_failures: &mut u32) -> bool {
+    if let Some(VehicleFault(code)) = e.downcast_ref::<VehicleFault>() {
+        if COMPRESSION_REJECTION_FAULTS.contains(code) {
+            return true;
+        }
+        *suspect_failures += 1;
+        return *suspect_failures >= COMPRESSION_SUSPECT_FAILURES;
+    }
+    if format!("{e:#}").contains("car kept requesting SessionInfo refresh") {
+        *suspect_failures += 1;
+        return *suspect_failures >= COMPRESSION_SUSPECT_FAILURES;
+    }
+    // Link, timeout, pairing, decrypt and too-large errors say nothing
+    // about the flag.
+    false
+}
+
+/// Whether `e` is a reply the car sent but that we can't use: refused as
+/// too large (fault 25) or a compressed reply that failed to decode.
+pub fn is_unreadable_reply(e: &anyhow::Error) -> bool {
+    is_response_too_large(e) || e.downcast_ref::<ReplyDecodeError>().is_some()
+}
+
+/// Inflate one zlib (RFC 1950) stream. Accepts it only if it ends cleanly
+/// (Adler-32 checked by the decoder), uses all the input, and stays within
+/// [`MAX_INFLATED_REPLY`].
+fn inflate_zlib_reply(input: &[u8]) -> std::result::Result<Vec<u8>, ReplyDecodeError> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut decoder = Decompress::new(true);
+    // One spare byte tells "exactly at the cap" from "over the cap".
+    let mut out = Vec::with_capacity(MAX_INFLATED_REPLY + 1);
+    let status = decoder
+        .decompress_vec(input, &mut out, FlushDecompress::Finish)
+        .map_err(|e| ReplyDecodeError::InvalidZlib(e.to_string()))?;
+    if out.len() > MAX_INFLATED_REPLY {
+        return Err(ReplyDecodeError::InflatedReplyTooLarge);
+    }
+    if status != Status::StreamEnd {
+        return Err(if out.len() == out.capacity() {
+            ReplyDecodeError::InflatedReplyTooLarge
+        } else {
+            ReplyDecodeError::InvalidZlib("stream ended early".into())
+        });
+    }
+    if decoder.total_in() != input.len() as u64 {
+        return Err(ReplyDecodeError::InvalidZlib("trailing bytes after the stream".into()));
+    }
+    Ok(out)
+}
 
 /// Handle to a long-lived BLE session with one Tesla vehicle.
 /// Cheap to clone — internally an `mpsc::Sender` to the background
@@ -283,6 +382,15 @@ struct SessionState {
     /// Total connection drops since daemon start, logged on each drop
     /// so a journal tail shows how flappy the link is.
     lifetime_drops: u32,
+    /// Flags Infotainment state reads use, once known for this car. None
+    /// until the first state read settles it: a success with
+    /// `STATE_QUERY_FLAGS` latches that; a rejection followed by a
+    /// successful retry with `COMMAND_FLAGS` latches the plain flags.
+    /// Lives as long as this session (one VIN, one daemon run).
+    state_query_flags: Option<u32>,
+    /// Unexplained failures in a row while `state_query_flags` is None.
+    /// See `should_retry_without_compression`.
+    compression_suspect_failures: u32,
     /// Sliding window of recent successful-query latencies (ms) for the
     /// p50/p95/p99 summary. Rising percentiles flag link degradation
     /// before a drop. Capped at SAMPLES_FOR_PERCENTILES.
@@ -413,6 +521,8 @@ impl PersistentSession {
             queries_since_connect: 0,
             last_successful_query_at: None,
             lifetime_drops: 0,
+            state_query_flags: None,
+            compression_suspect_failures: 0,
             recent_latencies_ms: VecDeque::with_capacity(SAMPLES_FOR_PERCENTILES),
             last_scan_rssi: None,
             last_peer_mac: None,
@@ -765,10 +875,12 @@ async fn run_session_task(
                 reply,
             } => {
                 let inner = state_query::build_get_state_request(vds);
-                let result = signed_request_with_refresh_retry(
-                    &mut state, domain, inner,
-                )
-                .await;
+                let result = if domain == Domain::Infotainment {
+                    state_query_with_compression(&mut state, inner).await
+                } else {
+                    signed_request_with_refresh_retry(&mut state, domain, inner, COMMAND_FLAGS)
+                        .await
+                };
                 handle_transport_error_if_any(&mut state, &result).await;
                 if result.is_ok() {
                     clear_authenticated_health_fault();
@@ -782,7 +894,7 @@ async fn run_session_task(
                 reply,
             } => {
                 let result = signed_request_with_refresh_retry(
-                    &mut state, domain, inner,
+                    &mut state, domain, inner, COMMAND_FLAGS,
                 )
                 .await;
                 handle_transport_error_if_any(&mut state, &result).await;
@@ -863,6 +975,52 @@ async fn run_session_task(
     }
 }
 
+/// An Infotainment state read that offers compressed replies, falling back
+/// to the plain flags for the rest of the session if this car rejects the
+/// offer. Nobody has seen a car reject it; the fallback guards firmware
+/// that predates the flag, where a rejection would otherwise break every
+/// state read.
+async fn state_query_with_compression(
+    state: &mut SessionState,
+    inner: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let domain = Domain::Infotainment;
+    if let Some(flags) = state.state_query_flags {
+        return signed_request_with_refresh_retry(state, domain, inner, flags).await;
+    }
+    let result =
+        signed_request_with_refresh_retry(state, domain, inner.clone(), STATE_QUERY_FLAGS).await;
+    let error = match result {
+        Ok(bytes) => {
+            state.state_query_flags = Some(STATE_QUERY_FLAGS);
+            state.compression_suspect_failures = 0;
+            return Ok(bytes);
+        }
+        Err(e) => e,
+    };
+    if !should_retry_without_compression(&error, &mut state.compression_suspect_failures) {
+        return Err(error);
+    }
+    warn!(
+        "PersistentSession: state read with the compression offer failed ({error:#}); \
+         retrying once without it"
+    );
+    match signed_request_with_refresh_retry(state, domain, inner, COMMAND_FLAGS).await {
+        Ok(bytes) => {
+            warn!(
+                "PersistentSession: this car rejects the compression offer; state reads \
+                 use flags {COMMAND_FLAGS:#x} for this session (large replies such as \
+                 `state drive` may be refused as too large)"
+            );
+            state.state_query_flags = Some(COMMAND_FLAGS);
+            Ok(bytes)
+        }
+        Err(retry_error) => Err(error.context(format!(
+            "retry without the compression offer also failed: {retry_error:#}"
+        ))),
+    }
+}
+
 /// Handles SessionInfo-refresh replies: the car may answer a signed
 /// command with a fresh SessionInfo ("your session is stale, retry")
 /// instead of an encrypted response. At most one refresh retry per
@@ -871,6 +1029,7 @@ async fn signed_request_with_refresh_retry(
     state: &mut SessionState,
     domain: Domain,
     inner: Vec<u8>,
+    request_flags: u32,
 ) -> Result<Vec<u8>> {
     // Retry budget: at most one SessionInfo refresh and one
     // OPERATIONSTATUS_WAIT per query, tracked independently so
@@ -889,7 +1048,7 @@ async fn signed_request_with_refresh_retry(
     let mut stale_retries_left = 1u32;
 
     loop {
-        match try_signed_request_once(state, domain, &inner).await {
+        match try_signed_request_once(state, domain, &inner, request_flags).await {
             Ok(QueryOutcome::Plaintext(bytes)) => return Ok(bytes),
             Ok(QueryOutcome::SessionRefresh(info)) => {
                 if refresh_retries_left == 0 {
@@ -1003,6 +1162,7 @@ async fn try_signed_request_once(
     state: &mut SessionState,
     domain: Domain,
     inner: &[u8],
+    request_flags: u32,
 ) -> Result<QueryOutcome> {
     ensure_connected(state).await?;
     ensure_domain_session(state, domain).await?;
@@ -1052,10 +1212,10 @@ async fn try_signed_request_once(
         &ds.epoch,
         expires_at,
         counter,
-        QUERY_FLAGS,
+        request_flags,
     )?;
 
-    let envelope = auth::build_signed_routable_message(&parts, domain, QUERY_FLAGS);
+    let envelope = auth::build_signed_routable_message(&parts, domain, request_flags);
 
     // Advance the counter BEFORE sending. The car advances its expected
     // counter when it RECEIVES the message, not when we get the
@@ -1202,7 +1362,7 @@ async fn try_signed_request_once(
             return Err(anyhow::Error::new(ResponseTooLarge))
                 .with_context(|| format!("{:?} query", domain));
         }
-        bail!("car responded with fault code {}", fault);
+        return Err(anyhow::Error::new(VehicleFault(fault)));
     }
 
     // Status-only reply (no payload, no fault, operation_status != OK):
@@ -1315,6 +1475,22 @@ async fn try_signed_request_once(
     };
 
     debug!("PersistentSession: decrypted {} bytes", plaintext.len());
+    // Inflate only after the reply authenticated: the AES-GCM check above
+    // covers the received flags, so FLAG_COMPRESSED_ZLIB can't be forged.
+    // A decode failure is its own error, kept apart from decrypt errors so
+    // it doesn't drop the (healthy) session.
+    if rm.flags & FLAG_COMPRESSED_ZLIB != 0 {
+        let inflated = inflate_zlib_reply(&plaintext)?;
+        debug!(
+            "PersistentSession: {:?} reply inflated {} -> {} bytes (request flags {:#x}, reply flags {:#x})",
+            domain,
+            plaintext.len(),
+            inflated.len(),
+            request_flags,
+            rm.flags
+        );
+        return Ok(QueryOutcome::Plaintext(inflated));
+    }
     Ok(QueryOutcome::Plaintext(plaintext))
 }
 
@@ -2219,11 +2395,120 @@ async fn capture_recent_bluetooth_dmesg() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        fault_for_anyhow_error, fault_for_session_error, is_decrypt_error,
+        fault_for_anyhow_error, fault_for_session_error, inflate_zlib_reply, is_decrypt_error,
         is_query_response_timeout, is_repair_required_fault_code, is_response_too_large,
-        is_transport_error, ResponseTooLarge,
+        is_transport_error, is_unreadable_reply, ReplyDecodeError, ResponseTooLarge,
+        COMMAND_FLAGS, MAX_INFLATED_REPLY, STATE_QUERY_FLAGS,
     };
     use sentryusb_ble_health::FaultKind;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn request_flags_match_the_wire_values() {
+        // Commands keep tesla-control's value; state reads add bit 4.
+        assert_eq!(COMMAND_FLAGS, 0x02);
+        assert_eq!(STATE_QUERY_FLAGS, 0x12);
+    }
+
+    #[test]
+    fn inflates_a_valid_reply() {
+        let body: Vec<u8> = (0..374u32).map(|i| (i % 7) as u8).collect();
+        assert_eq!(inflate_zlib_reply(&zlib(&body)).unwrap(), body);
+    }
+
+    #[test]
+    fn accepts_exactly_the_cap_and_rejects_one_more() {
+        let at_cap = vec![0u8; MAX_INFLATED_REPLY];
+        assert_eq!(inflate_zlib_reply(&zlib(&at_cap)).unwrap().len(), MAX_INFLATED_REPLY);
+        let over = vec![0u8; MAX_INFLATED_REPLY + 1];
+        assert!(matches!(
+            inflate_zlib_reply(&zlib(&over)),
+            Err(ReplyDecodeError::InflatedReplyTooLarge)
+        ));
+    }
+
+    #[test]
+    fn rejects_broken_streams() {
+        let good = zlib(b"drive state reply");
+        // Truncated (Adler-32 trailer cut off).
+        assert!(matches!(
+            inflate_zlib_reply(&good[..good.len() - 2]),
+            Err(ReplyDecodeError::InvalidZlib(_))
+        ));
+        // Wrong checksum.
+        let mut bad_sum = good.clone();
+        *bad_sum.last_mut().unwrap() ^= 0xff;
+        assert!(matches!(inflate_zlib_reply(&bad_sum), Err(ReplyDecodeError::InvalidZlib(_))));
+        // Trailing bytes after a complete stream.
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(&good);
+        assert!(matches!(inflate_zlib_reply(&trailing), Err(ReplyDecodeError::InvalidZlib(_))));
+        // Raw DEFLATE without the zlib header.
+        let raw = {
+            use std::io::Write;
+            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(b"drive state reply").unwrap();
+            e.finish().unwrap()
+        };
+        assert!(matches!(inflate_zlib_reply(&raw), Err(ReplyDecodeError::InvalidZlib(_))));
+        // An ordinary protobuf mislabeled as compressed.
+        assert!(matches!(
+            inflate_zlib_reply(&[0x12, 0x04, 0x0a, 0x02, 0x1a, 0x00]),
+            Err(ReplyDecodeError::InvalidZlib(_))
+        ));
+        assert!(matches!(inflate_zlib_reply(&[]), Err(ReplyDecodeError::InvalidZlib(_))));
+    }
+
+    #[test]
+    fn compression_fallback_triggers_only_on_plausible_rejections() {
+        use super::{should_retry_without_compression, VehicleFault};
+        let fault = |c| anyhow::Error::new(VehicleFault(c)).context("Infotainment query");
+        // Faults that say "I don't understand this request": retry at once.
+        for code in [9, 10, 13, 28] {
+            let mut n = 0;
+            assert!(should_retry_without_compression(&fault(code), &mut n), "fault {code}");
+        }
+        // Anything else (e.g. BUSY) must repeat before we give up on compression.
+        let mut n = 0;
+        assert!(!should_retry_without_compression(&fault(1), &mut n));
+        assert!(should_retry_without_compression(&fault(1), &mut n));
+        // Non-converging SessionInfo refreshes count the same way.
+        let mut n = 0;
+        let refresh = anyhow::anyhow!("car kept requesting SessionInfo refresh even after a clean re-handshake for Infotainment — giving up");
+        assert!(!should_retry_without_compression(&refresh, &mut n));
+        assert!(should_retry_without_compression(&refresh, &mut n));
+        // Link, size and decode problems never touch the flag.
+        let mut n = 0;
+        for e in [
+            anyhow::Error::new(ResponseTooLarge),
+            anyhow::Error::new(ReplyDecodeError::InflatedReplyTooLarge),
+            anyhow::anyhow!("AES-GCM response decrypt: aead::Error"),
+            anyhow::anyhow!("BLE connect: le-connection-abort-by-local"),
+        ] {
+            assert!(!should_retry_without_compression(&e, &mut n));
+        }
+        assert_eq!(n, 0);
+        // The typed fault keeps its old message.
+        assert_eq!(fault(24).root_cause().to_string(), "car responded with fault code 24");
+    }
+
+    #[test]
+    fn decode_errors_are_unreadable_replies_not_link_or_key_faults() {
+        let e = anyhow::Error::new(ReplyDecodeError::InvalidZlib("x".into())).context("Infotainment query");
+        assert!(is_unreadable_reply(&e));
+        assert!(!is_response_too_large(&e));
+        assert!(!is_decrypt_error(&e));
+        assert!(!is_transport_error(&e));
+        assert_eq!(fault_for_anyhow_error(&e), FaultKind::ProtocolError);
+        assert!(is_unreadable_reply(&anyhow::Error::new(ResponseTooLarge)));
+        assert!(!is_unreadable_reply(&anyhow::anyhow!("car responded with fault code 24")));
+    }
 
     #[test]
     fn key_not_paired_is_a_repair_required_fault() {

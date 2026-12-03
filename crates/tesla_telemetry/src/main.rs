@@ -191,13 +191,24 @@ fn is_driving(shift: Option<&TimedReading<sample::ShiftState>>) -> bool {
     )
 }
 
-/// The gear to hold while the car refuses `state drive` as too large: a
-/// fresh moving gear stays, anything else becomes Drive.
-fn gear_while_too_large(shift: Option<&TimedReading<sample::ShiftState>>) -> sample::ShiftState {
-    match shift {
-        Some(reading) if is_driving(Some(reading)) => reading.value,
-        _ => sample::ShiftState::Drive,
-    }
+/// Whether the Quiet gate may treat the car as parked: enough real Park
+/// readings, or the same number of `state drive` replies in a row that the
+/// car refused as too large (or that failed to decode) with no fresh moving
+/// gear on record.
+///
+/// The second path exists because an unreadable drive reply says nothing
+/// about the gear. Since 1 Dec 2026 the car refuses it parked or moving, so
+/// guessing Drive kept the sampler Active and the car awake for hours.
+/// Compressed replies fix that today; this keeps the car able to sleep if a
+/// reply ever outgrows the cap again. Keep-accessory still uses only real
+/// Park readings (`parked_polls`).
+fn parked_for_gate(
+    parked_polls: u32,
+    unreadable_drive_polls: u32,
+    shift: Option<&TimedReading<sample::ShiftState>>,
+) -> bool {
+    parked_polls >= PARK_CONFIRMATIONS_BEFORE_QUIET
+        || (unreadable_drive_polls >= PARK_CONFIRMATIONS_BEFORE_QUIET && !is_driving(shift))
 }
 
 /// Per-command "next due" timestamps for the Active-mode scheduler.
@@ -359,6 +370,9 @@ async fn main() -> Result<()> {
     // drops to sleep-safe body-controller polling. Reset by any non-Park
     // shift or a user_presence flip back to PRESENT.
     let mut parked_polls: u32 = 0;
+    // Consecutive `state drive` replies the car refused as too large or
+    // that failed to decode. See `parked_for_gate`.
+    let mut unreadable_drive_polls: u32 = 0;
     // Last user_presence from body-controller-state; detects "driver got
     // back in" to promote Quiet → Active on the next tick.
     let mut last_user_presence: Option<bool> = None;
@@ -469,6 +483,7 @@ async fn main() -> Result<()> {
                 // from parked-confirmed Quiet (else we'd only fire a
                 // body_controller call). Next Park observation re-ticks it.
                 parked_polls = 0;
+                unreadable_drive_polls = 0;
                 // Fire the tick now rather than waiting out the current
                 // inter-tick sleep (up to 30s in Quiet).
                 next_tick_at = tokio::time::Instant::now();
@@ -489,6 +504,7 @@ async fn main() -> Result<()> {
                     &conn,
                     &mut held_radio,
                     &mut parked_polls,
+                    &mut unreadable_drive_polls,
                     &mut last_user_presence,
                     &mut schedule,
                     &mut last_parked_awake_refresh,
@@ -637,6 +653,7 @@ async fn tick(
     conn: &Connection,
     held_radio: &mut bool,
     parked_polls: &mut u32,
+    unreadable_drive_polls: &mut u32,
     last_user_presence: &mut Option<bool>,
     schedule: &mut Schedule,
     last_parked_awake_refresh: &mut Option<Instant>,
@@ -678,6 +695,7 @@ async fn tick(
         // the BLE connection to the car.
         *ble_session = None;
         *parked_polls = 0;
+        *unreadable_drive_polls = 0;
         *last_user_presence = None;
         return (DISABLED_POLL, Some(cfg));
     }
@@ -689,6 +707,7 @@ async fn tick(
         }
         *ble_session = None;
         *parked_polls = 0;
+        *unreadable_drive_polls = 0;
         *last_user_presence = None;
         return (DISABLED_POLL, Some(cfg));
     }
@@ -707,7 +726,8 @@ async fn tick(
 
     let observation = usb_watch::observe();
     let car_truly_asleep = observation == CarState::Asleep;
-    let parked_confirmed = *parked_polls >= PARK_CONFIRMATIONS_BEFORE_QUIET;
+    let parked_confirmed =
+        parked_for_gate(*parked_polls, *unreadable_drive_polls, last_shift_state.as_ref());
 
     // A keep-awake in effect — an archive cycle or any nudge loop (web-UI,
     // drive processing) — pins us Active when BLE keep-awake is on.
@@ -804,9 +824,12 @@ async fn tick(
             // hold (the deliberate stay-awake during a copy).
             info!(
                 "gate: staying Active — car_truly_asleep={}, parked_polls={}/{}, \
-                 sentry_on={} [{}], actively_charging={} [{}], keep_awake_active={}",
+                 unreadable_drive={}/{}, sentry_on={} [{}], actively_charging={} [{}], \
+                 keep_awake_active={}",
                 car_truly_asleep,
                 *parked_polls,
+                PARK_CONFIRMATIONS_BEFORE_QUIET,
+                *unreadable_drive_polls,
                 PARK_CONFIRMATIONS_BEFORE_QUIET,
                 sentry_on,
                 sentry_src,
@@ -882,6 +905,7 @@ async fn tick(
             if *last_user_presence == Some(false) && presence_now == Some(true) {
                 info!("user_presence flipped PRESENT — resuming full state polls");
                 *parked_polls = 0;
+                *unreadable_drive_polls = 0;
                 *last_user_presence = presence_now;
                 if car_truly_asleep && bc_awake != Some(true) {
                     // Same guard as the release at the bottom of the
@@ -936,6 +960,7 @@ async fn tick(
                                 "shift_state non-Park while user in car — resuming full state polls"
                             );
                             *parked_polls = 0;
+                            *unreadable_drive_polls = 0;
                             *last_user_presence = presence_now;
                             // Reset schedule so Active starts fresh
                             // with a full snapshot.
@@ -1177,24 +1202,32 @@ async fn tick(
                     if d.lon.is_some() {
                         *last_lon = d.lon;
                     }
+                    *unreadable_drive_polls = 0;
                     if diag_log::end_drive_too_large_streak() {
                         info!("state drive readable again");
                     }
                     true
                 }
-                Err(e) if sentryusb_tesla_ble::manager::is_response_too_large(&e) => {
-                    // The car refuses `state drive` when the reply would
-                    // exceed its BLE response limit, which an active
-                    // navigation route causes while moving
-                    // (vehicle-command#472). Parked replies fit even with a
-                    // route, so the refusal means the car is moving: hold a
-                    // fresh moving gear, else Drive, and keep the driving
-                    // cadence rather than fast-retrying.
-                    let gear = gear_while_too_large(last_shift_state.as_ref());
-                    *last_shift_state = Some(TimedReading::now(gear));
-                    shift_state_observed = Some(gear);
+                Err(e) if sentryusb_tesla_ble::manager::is_unreadable_reply(&e) => {
+                    // The car answered, but the reply is unusable: refused as
+                    // too large for its BLE reply cap (vehicle-command #472,
+                    // #547) or a compressed reply that failed to decode. It
+                    // says nothing about the gear, so record no gear and keep
+                    // the last real reading with its original age. After
+                    // PARK_CONFIRMATIONS_BEFORE_QUIET of these in a row with
+                    // no fresh moving gear, `parked_for_gate` lets the car
+                    // sleep. Counted as a success so it keeps the normal
+                    // cadence instead of fast-retrying a deterministic refusal.
+                    *unreadable_drive_polls = unreadable_drive_polls.saturating_add(1);
                     if diag_log::note_drive_too_large() {
-                        info!("state drive refused as too large (navigation active?) — holding {gear:?} while moving");
+                        info!("state drive reply unreadable ({e:#}); no gear recorded");
+                    }
+                    if *unreadable_drive_polls == PARK_CONFIRMATIONS_BEFORE_QUIET {
+                        info!(
+                            "{} unreadable state drive replies in a row; \
+                             treating the car as parked unless a moving gear is fresh",
+                            PARK_CONFIRMATIONS_BEFORE_QUIET
+                        );
                     }
                     true
                 }
@@ -2158,14 +2191,22 @@ mod tests {
     }
 
     #[test]
-    fn a_too_large_drive_reply_holds_a_moving_gear() {
+    fn unreadable_drive_replies_let_a_parked_car_sleep() {
         use sample::ShiftState::*;
         let fresh = |gear| reading_aged(gear, Duration::from_secs(4));
-        assert_eq!(gear_while_too_large(Some(&fresh(Reverse))), Reverse);
-        assert_eq!(gear_while_too_large(Some(&fresh(Neutral))), Neutral);
-        assert_eq!(gear_while_too_large(Some(&fresh(Park))), Drive);
-        assert_eq!(gear_while_too_large(Some(&reading_aged(Reverse, DRIVING_GEAR_MAX_AGE))), Drive);
-        assert_eq!(gear_while_too_large(None), Drive);
+        let n = PARK_CONFIRMATIONS_BEFORE_QUIET;
+        // Real Park readings still confirm on their own.
+        assert!(parked_for_gate(n, 0, Some(&fresh(Drive))));
+        // Not enough refusals yet.
+        assert!(!parked_for_gate(0, n - 1, None));
+        // Enough refusals and no gear on record, or a stale/Park gear.
+        assert!(parked_for_gate(0, n, None));
+        assert!(parked_for_gate(0, n, Some(&fresh(Park))));
+        assert!(parked_for_gate(0, n, Some(&reading_aged(Drive, DRIVING_GEAR_MAX_AGE))));
+        // A fresh moving gear wins: refusals while driving don't quiet it.
+        assert!(!parked_for_gate(0, n, Some(&fresh(Drive))));
+        assert!(!parked_for_gate(0, n, Some(&fresh(Reverse))));
+        assert!(!parked_for_gate(0, n, Some(&fresh(Neutral))));
     }
 
     #[test]
