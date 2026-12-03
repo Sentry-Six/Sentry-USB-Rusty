@@ -2784,6 +2784,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "btleplug",
+ "flate2",
  "futures",
  "hex",
  "libc",

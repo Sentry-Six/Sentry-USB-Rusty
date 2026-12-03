@@ -64,6 +64,10 @@ prost-types = "0.14"
 sha1 = "0.11"
 sha2 = "0.11"
 hex = "0.4"
+# Inflates the zlib-compressed state replies the car sends when offered
+# (see STATE_QUERY_FLAGS). Pure-Rust backend: no C toolchain for the Pi
+# cross builds.
+flate2 = "1"
 uuid = "1"
 rand = "0.10"
 
