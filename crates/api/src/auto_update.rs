@@ -232,6 +232,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
     }.await;
     if let Err(e) = result {
         if attempt.phase == "preparing" {
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(cleanup) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &attempt.id) {
                 tracing::warn!("Could not remove incomplete update staging: {cleanup:#}");
             }
@@ -301,6 +302,7 @@ pub async fn recover_after_startup(migration_ok: bool) {
             update_attempt::save(&update_attempt::current_path(), &a)?;
         }
         if a.phase == "verified" {
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             if let Err(e) = install::cleanup_uninstalled(Path::new("/opt/sentryusb"), &a.id) {
                 tracing::warn!("Could not remove verified update staging: {e:#}");
             }

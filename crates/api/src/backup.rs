@@ -804,7 +804,7 @@ pub async fn restore_backup(
         Err(_)=>return crate::json_error(StatusCode::BAD_REQUEST,"Invalid saved charging rate plans."),
     };
 
-    let _ = sentryusb_shell::run("bash", &["-c", "/root/bin/remountfs_rw"]).await;
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     let config_path = sentryusb_config::find_config_path();
     if let Err(e) = std::fs::write(config_path, &backup.config) {

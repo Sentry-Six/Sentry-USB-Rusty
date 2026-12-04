@@ -143,9 +143,7 @@ pub fn migrate_legacy_ble_flag() {
     };
     active.insert("BLE_ENABLED".to_string(), telemetry.to_string());
     active.insert("BLE_KEEP_AWAKE_ENABLED".to_string(), keep_awake.to_string());
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     if let Err(e) = sentryusb_config::write_file(config_path, &active) {
         tracing::warn!("BLE config migration write failed: {e}");
     } else {
@@ -172,9 +170,7 @@ pub fn ensure_keep_awake_via_sampler_key_present() {
         return;
     }
     active.insert("BLE_KEEP_AWAKE_VIA_SAMPLER".to_string(), "no".to_string());
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     if let Err(e) = sentryusb_config::write_file(config_path, &active) {
         tracing::warn!("BLE_KEEP_AWAKE_VIA_SAMPLER seed write failed: {e}");
     } else {
@@ -222,9 +218,7 @@ pub async fn ble_enabled_set(
             }
         }
         // Root is normally read-only; remount for the config write.
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })
@@ -340,9 +334,7 @@ pub async fn ble_keep_awake_enabled_set(
             "BLE_KEEP_AWAKE_ENABLED".to_string(),
             if enabled { "yes" } else { "no" }.to_string(),
         );
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(None)
     })
@@ -399,9 +391,7 @@ pub async fn ble_vin_set(
         let config_path = sentryusb_config::find_config_path();
         let (mut active, _) = sentryusb_config::parse_file(config_path)?;
         active.insert("TESLA_BLE_VIN".to_string(), vin_for_write);
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })
@@ -1092,9 +1082,7 @@ pub async fn ble_adapter_set(
         let (mut active, _) = sentryusb_config::parse_file(config_path)?;
         active.insert("BLE_ADAPTER".to_string(), adapter_for_write);
         // Root is read-only at rest.
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })

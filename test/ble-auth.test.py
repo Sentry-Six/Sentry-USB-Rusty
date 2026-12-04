@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """BLE claim/auth rules of the real daemon, with D-Bus and GLib stubbed out."""
+import contextlib
 import importlib.util
 import json
 import os
@@ -50,6 +51,7 @@ spec = importlib.util.spec_from_file_location('sentryusb_ble', REPO / 'server/bl
 ble = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ble)
 ble.log.disabled = True
+REAL_WRITABLE_ROOT = ble.writable_root
 
 SERVICE = types.SimpleNamespace(path='/test/service', get_path=lambda: '/test/service')
 PHONE = '/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA'
@@ -75,7 +77,7 @@ class BleAuthTest(unittest.TestCase):
         ble.PIN_FILE = str(self.dir / 'ble-pin')
         ble.BOOT_PIN_FILE = str(self.dir / 'BLE_PIN')
         ble.PIN_BINDING_FILE = str(self.dir / 'ble-pin-web-auth')
-        ble.remount_root_rw = lambda: None
+        ble.writable_root = contextlib.nullcontext
         ble.authenticated_peers.clear()
         ble.auth_failures.clear()
         ble._web_creds_cache = (None, None)
@@ -257,6 +259,104 @@ class BleAuthTest(unittest.TestCase):
         self.assertEqual(parsed, {'WEB_USERNAME': 'last wins', 'WEB_PASSWORD': 'p w#1',
                                   'ANSI': 'x'})
 
+
+
+class RootfsGuardTest(unittest.TestCase):
+    """The Python side of sentryusb_config::rootfs's lock protocol."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        saved = (ble.ROOTFS_LOCK, ble.ROOTFS_HOLDERS, ble.ROOTFS_STATE, ble._proc_mounts, ble._remount,
+                 ble.ROOTFS_BOOT_CANDIDATES)
+        self.addCleanup(self.restore, saved)
+        ble.ROOTFS_LOCK, ble.ROOTFS_HOLDERS, ble.ROOTFS_STATE = (str(d / n) for n in ('lock', 'holders', 'state'))
+        self.state_path = ble.ROOTFS_STATE
+        boot = d / 'boot'
+        boot.mkdir()
+        self.boot = os.path.realpath(boot)
+        ble.ROOTFS_BOOT_CANDIDATES = (str(boot),)
+        self.ro = {'/': True, self.boot: True}
+        self.log = []
+        self.busy = set()
+        ble._proc_mounts = lambda: ''.join(
+            f"/dev/x {p} ext4 {'ro' if ro else 'rw'},noatime 0 0\n" for p, ro in self.ro.items())
+        ble._remount = self.remount
+
+    def restore(self, saved):
+        (ble.ROOTFS_LOCK, ble.ROOTFS_HOLDERS, ble.ROOTFS_STATE, ble._proc_mounts, ble._remount,
+         ble.ROOTFS_BOOT_CANDIDATES) = saved
+
+    def remount(self, mount_point, read_only):
+        if read_only and mount_point in self.busy:
+            return False
+        self.ro[mount_point] = read_only
+        self.log.append(f"{'ro' if read_only else 'rw'} {mount_point}")
+        return True
+
+    def test_read_only_partitions_go_back_to_read_only(self):
+        with REAL_WRITABLE_ROOT():
+            self.assertFalse(self.ro['/'] or self.ro[self.boot])
+        self.assertEqual(self.log, ['rw /', f'rw {self.boot}', f'ro {self.boot}', 'ro /'])
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_overlapping_writers_restore_once_after_the_last(self):
+        with REAL_WRITABLE_ROOT():
+            with REAL_WRITABLE_ROOT():
+                pass
+            self.assertFalse(self.ro['/'], 'the outer writer is still inside')
+        self.assertEqual(self.log, ['rw /', f'rw {self.boot}', f'ro {self.boot}', 'ro /'])
+
+    def test_already_writable_root_is_left_writable(self):
+        self.ro = {'/': False, self.boot: False}
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertEqual(self.log, [])
+
+    def test_a_holder_in_another_process_blocks_the_restore(self):
+        import subprocess
+        import time
+        other = subprocess.Popen(['flock', '-s', ble.ROOTFS_HOLDERS, 'sleep', '1'])
+        time.sleep(0.3)
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertFalse(self.ro['/'], 'the other process is still writing')
+        other.wait()
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertTrue(self.ro['/'] and self.ro[self.boot])
+
+    def test_a_failed_restore_is_kept_for_the_next_writer(self):
+        self.busy = {'/'}
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertFalse(self.ro['/'])
+        with open(self.state_path) as f:
+            self.assertEqual(f.read(), f'root=ro\nboot={self.boot}\n')
+        self.busy = set()
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertTrue(self.ro['/'])
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_without_run_it_still_yields_and_unlocks_nothing(self):
+        ble.ROOTFS_LOCK = '/nonexistent-dir/lock'
+        ran = []
+        with REAL_WRITABLE_ROOT():
+            ran.append(1)
+        self.assertEqual(ran, [1])
+        self.assertEqual(self.log, [])
+
+    def test_without_a_record_nothing_is_unlocked(self):
+        ble.ROOTFS_STATE = '/nonexistent-dir/state'
+        with REAL_WRITABLE_ROOT():
+            pass
+        self.assertEqual(self.log, [])
+
+    def test_state_format_matches_the_rust_guard(self):
+        self.assertEqual(ble._decode_restore('root=ro\nboot=/boot/firmware\n'), (True, '/boot/firmware'))
+        self.assertEqual(ble._decode_restore('root=rw\nboot=\n'), (False, None))
 
 if __name__ == '__main__':
     unittest.main()

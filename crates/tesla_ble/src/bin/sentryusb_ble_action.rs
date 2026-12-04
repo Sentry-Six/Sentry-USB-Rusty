@@ -316,9 +316,7 @@ fn run_keygen() -> ExitCode {
     // hits EROFS mid-write; that is precisely what produces the 0-byte
     // key this function now has to recover from. Mirrors the remount in
     // crates/setup/src/archive.rs before its own generate_keypair call.
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     if let Err(e) = std::fs::create_dir_all(dir) {
         error!("keygen: creating {}: {e:#}", dir.display());
