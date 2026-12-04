@@ -257,6 +257,23 @@ class BleAuthTest(unittest.TestCase):
         self.assertEqual(parsed, {'WEB_USERNAME': 'last wins', 'WEB_PASSWORD': 'p w#1',
                                   'ANSI': 'x'})
 
+    def test_config_values_with_quotes_match_sentryusb_config(self):
+        # The same cases as sentryusb_config's quoted_values_read_like_bash.
+        cases = {
+            "'it'\\''s'": "it's",
+            "'a b' # note": 'a b',
+            r'"say \"hi\" \$5 C:\dir"': r'say "hi" $5 C:\dir',
+            "'abc": "'abc",
+            "'ab'c'": "ab'c",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(ble.unquote_config_value(raw), want, raw)
+
+    def test_claim_with_apostrophe_web_password(self):
+        # sentryusb_config::write_file writes it's as 'it'\''s'.
+        self.write_config("export WEB_USERNAME=admin\nexport WEB_PASSWORD='it'\\''s'\n")
+        self.assertEqual(self.set_pin(username='admin', password="it's"), {'success': True})
+
 
 if __name__ == '__main__':
     unittest.main()
