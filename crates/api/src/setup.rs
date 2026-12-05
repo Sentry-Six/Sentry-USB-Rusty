@@ -43,7 +43,7 @@ fn is_setup_started() -> bool {
 }
 
 /// Persistent failure state for page reloads and auto-resume decisions.
-const SETUP_ERROR_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_ERROR";
+use sentryusb_setup::runner::SETUP_ERROR_MARKER;
 
 #[derive(Debug, Clone, PartialEq)]
 struct SetupFailure {
@@ -86,6 +86,13 @@ impl SetupFailure {
     }
 }
 
+/// Whether a recorded failure still applies. An active retry supersedes it,
+/// and so does a finished setup: releases before the runner cleared the
+/// marker could leave one behind after a good run.
+fn failure_applies(running: bool, finished: bool) -> bool {
+    !running && !finished
+}
+
 /// Resume interrupted or transient failures, but wait for user correction of
 /// configuration failures.
 fn should_auto_resume(started: bool, finished: bool, failure: Option<&SetupFailure>) -> bool {
@@ -103,14 +110,17 @@ fn write_setup_failure(f: &SetupFailure) {
     let _ = std::fs::write(SETUP_ERROR_MARKER, f.to_json().to_string());
 }
 
+/// Best effort only: the boot partition is usually read-only here. The setup
+/// runner clears the marker again once it has made the partition writable.
 fn clear_setup_failure() {
     let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
 }
 
 /// Call at server startup to resume an interrupted setup after reboot.
 pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
-    let failure = read_setup_failure();
-    if should_auto_resume(is_setup_started(), is_setup_finished(), failure.as_ref()) {
+    let finished = is_setup_finished();
+    let failure = if failure_applies(false, finished) { read_setup_failure() } else { None };
+    if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
         spawn_setup(hub);
     } else if let Some(f) = failure.filter(|f| f.kind == "config") {
@@ -134,8 +144,7 @@ pub async fn get_setup_status() -> (StatusCode, Json<serde_json::Value>) {
         }
     };
 
-    // An active retry supersedes the prior failure marker.
-    let failure = if running { None } else { read_setup_failure() };
+    let failure = if failure_applies(running, finished) { read_setup_failure() } else { None };
 
     // A recorded failure makes STARTED terminal until the next retry.
     let effective_running = running || (!finished && is_setup_started() && failure.is_none());
@@ -1192,6 +1201,14 @@ pub async fn preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_or_running_setup_hides_an_old_failure() {
+        assert!(failure_applies(false, false));
+        assert!(!failure_applies(true, false));
+        assert!(!failure_applies(false, true));
+        assert!(!failure_applies(true, true));
+    }
 
     #[test]
     fn classifies_config_error() {
