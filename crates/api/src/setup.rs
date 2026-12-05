@@ -373,6 +373,9 @@ async fn ensure_mount_helper(
         "archive_test_status",
         &serde_json::json!({ "stage": "installing", "package": pkg }),
     );
+    // apt writes under /usr and /var on the root filesystem; read-only again
+    // when this returns.
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     // Wait for concurrent setup package work; bound the shell beyond apt's lock wait.
     sentryusb_shell::run_with_timeout(
         std::time::Duration::from_secs(240),
