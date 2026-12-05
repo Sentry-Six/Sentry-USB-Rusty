@@ -94,6 +94,32 @@ fn image_matches(file: &str, requested_kb: u64) -> bool {
     }
 }
 
+/// Whether setup will leave the disk images alone: every requested image
+/// already exists at its requested size, and no legacy wraps disk is waiting
+/// to be removed. `create_disk_images` skips all its work on the same test,
+/// so a caller can tell beforehand that the images need no free space.
+/// `requested` returns the value of a `*_SIZE` setting, empty when unset.
+pub fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
+    images_already_match_in(Path::new(BACKINGFILES), requested)
+}
+
+fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String) -> bool {
+    if dir.join("wraps_disk.bin").exists() {
+        return false;
+    }
+    DRIVE_SPECS.iter().all(|spec| {
+        let raw = requested(spec.config_key);
+        let size_kb = if raw.contains('%') {
+            dehumanize(spec.default_fallback)
+        } else {
+            dehumanize(&raw)
+        };
+        let file = dir.join(format!("{}_disk.bin", spec.name));
+        // An unreadable size is left for the real check to report.
+        size_kb.is_ok_and(|kb| image_matches(&file.to_string_lossy(), kb))
+    })
+}
+
 /// Create a single drive image file with a partition table and filesystem.
 async fn create_drive(
     name: &str,
@@ -323,4 +349,42 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     emitter.progress("Disk image creation complete.");
     Ok(true)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(dir: &Path, name: &str, mib: u64) {
+        std::fs::File::create(dir.join(name)).unwrap().set_len(mib * 1024 * 1024).unwrap();
+    }
+
+    #[test]
+    fn existing_images_at_the_requested_sizes_need_no_work() {
+        let dir = std::env::temp_dir().join(format!("sentryusb-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        image(&dir, "cam_disk.bin", 64);
+        let cam = |size: &'static str| move |key: &str| if key == "CAM_SIZE" { size.to_string() } else { String::new() };
+
+        // A full drive is fine when the image is already there at that size.
+        assert!(images_already_match_in(&dir, cam("64M")));
+        assert!(images_already_match_in(&dir, cam("64MB")));
+        // A different size means the image would be recreated.
+        assert!(!images_already_match_in(&dir, cam("128M")));
+        // So does asking for an image that doesn't exist yet,
+        assert!(!images_already_match_in(&dir, |key| if key == "MUSIC_SIZE" { "4G".into() } else { "64M".into() }));
+        // or having one that is no longer wanted.
+        image(&dir, "music_disk.bin", 16);
+        assert!(!images_already_match_in(&dir, cam("64M")));
+        std::fs::remove_file(dir.join("music_disk.bin")).unwrap();
+        // A size that can't be read is left for the real check.
+        assert!(!images_already_match_in(&dir, cam("lots")));
+        // The legacy wraps disk still has to be removed.
+        image(&dir, "wraps_disk.bin", 1);
+        assert!(!images_already_match_in(&dir, cam("64M")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

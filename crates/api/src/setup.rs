@@ -1103,6 +1103,19 @@ pub async fn preflight(
         })));
     }
 
+    // Setup skips the disk-image step when every image already exists at its
+    // requested size, so nothing new has to fit. Asking for that much free
+    // space anyway blocked re-running setup on any drive that had filled up.
+    if sentryusb_setup::disk_images::images_already_match(|key| body.get(key).cloned().unwrap_or_default()) {
+        return (StatusCode::OK, Json(serde_json::json!({
+            "ok": true,
+            "checked": true,
+            "reason": "disk images already match the requested sizes",
+            "requested_kb": requested_kb,
+            "breakdown": breakdown,
+        })));
+    }
+
     // A transiently unmounted partition defers validation to setup.
     let df = sentryusb_shell::run(
         "df", &["--output=size,avail", "--block-size=1K", "/backingfiles/"],
