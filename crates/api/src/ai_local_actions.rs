@@ -64,27 +64,6 @@ fn action_summary(id: &str, changed: bool, requires_reboot: bool) -> String {
     format!("{change} Restart the Pi to load the new archive settings.")
 }
 
-fn remount_root(read_only: bool) -> anyhow::Result<()> {
-    let status = if read_only {
-        std::process::Command::new("mount")
-            .args(["-o", "remount,ro", "/"])
-            .status()?
-    } else {
-        std::process::Command::new("/root/bin/remountfs_rw").status()?
-    };
-    if !status.success() {
-        anyhow::bail!(
-            "could not remount the root filesystem {}",
-            if read_only {
-                "read-only"
-            } else {
-                "read-write"
-            }
-        );
-    }
-    Ok(())
-}
-
 /// POST /api/support/local-actions/{id}
 pub async fn apply_local_action(
     State(_s): State<AppState>,
@@ -101,19 +80,10 @@ pub async fn apply_local_action(
         let changed = apply_archive_action(&action_id, &mut active)
             .ok_or_else(|| anyhow::anyhow!("unsupported local support action"))?;
         if changed {
-            remount_root(false)?;
-            let write_result = sentryusb_config::write_file(config_path, &active);
-            // Restore read-only-root protection immediately. The separate reboot
-            // button reloads the archive process from the saved config later.
-            let remount_result = remount_root(true);
-            match (write_result, remount_result) {
-                (Err(write_error), Err(remount_error)) => anyhow::bail!(
-                    "config write failed ({write_error}); read-only protection also could not be restored ({remount_error})"
-                ),
-                (Err(write_error), Ok(())) => return Err(write_error),
-                (Ok(()), Err(remount_error)) => return Err(remount_error),
-                (Ok(()), Ok(())) => {}
-            }
+            // Read-only protection comes back as soon as the save is done. The
+            // separate reboot button reloads the archive process later.
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            sentryusb_config::write_file(config_path, &active)?;
             if let Err(error) = std::fs::write(REBOOT_REQUIRED_MARKER, &action_id) {
                 tracing::warn!("could not write AI setting reboot marker: {error}");
             }

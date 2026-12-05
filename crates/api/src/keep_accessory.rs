@@ -231,9 +231,7 @@ pub async fn keep_accessory_config_set(
             );
         }
         // The root filesystem is normally read-only.
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })

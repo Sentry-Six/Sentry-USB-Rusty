@@ -52,6 +52,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 sentryusb-ble-health = { path = "../ble_health", package = "sentryusb-ble-health" }
+sentryusb-config = { path = "../config", package = "sentryusb-config" }
 
 btleplug = "0.13"
 futures = "0.3"

@@ -132,9 +132,7 @@ pub async fn set(
                 if fast { "yes" } else { "no" }.to_string(),
             );
         }
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(read_settings_at(config_path))
     })

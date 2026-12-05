@@ -40,19 +40,14 @@ async fn prepare_upgrade_repair_tool(selector: &str, timeout: Duration) -> bool 
 // Time zone rules change between releases (BC, Alberta, the Northwest
 // Territories and Manitoba all dropped clock changes in 2026). Clip times
 // become real times through the Pi's own tzdata, and setup is never rerun, so
-// each release refreshes the package once. Unlock root only if it was locked.
-const TZDATA_REFRESH: &str = r#"ro_before=no
-findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
-if [ "$ro_before" = yes ]; then
-  { [ -x /root/bin/remountfs_rw ] && /root/bin/remountfs_rw >/dev/null 2>&1; } || mount -o remount,rw / || exit 1
-fi
-status=0
+// each release refreshes the package once. Runs under the caller's
+// WritableRoot, which unlocks and relocks root.
+const TZDATA_REFRESH: &str = r#"status=0
 if dpkg-query -W -f='${Status}' tzdata 2>/dev/null | grep -q 'ok installed'; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get -o DPkg::Lock::Timeout=60 -qq update \
     && apt-get -o DPkg::Lock::Timeout=60 -y -qq install --only-upgrade tzdata || status=$?
 fi
-if [ "$ro_before" = yes ]; then sync; mount -o remount,ro / 2>/dev/null || true; fi
 dpkg-query -W -f='${Version}' tzdata 2>/dev/null || true
 exit $status
 "#;
@@ -118,6 +113,14 @@ pub async fn run_startup_migration() -> bool {
     }
 
     info!("[migrate] Running startup migration for {}...", current_version);
+    // The script unlocks root itself once its download is in hand. Held so
+    // a settings save finishing meanwhile can't make root read-only under
+    // it, and so read-only comes back once the migration is done.
+    let _rw = sentryusb_config::rootfs::WritableRoot::hold_without_unlocking();
+    if !_rw.is_held() {
+        warn!("[migrate] read-only guard unavailable; migration deferred to the next boot");
+        return false;
+    }
 
     // Prefer the exact version tag; fall back to the tracking branch if missing.
     let script_ref = if current_version == "unknown" {
@@ -192,6 +195,7 @@ pub async fn run_startup_migration() -> bool {
                 let _ = tokio::fs::create_dir_all(MIGRATE_DIR).await;
                 // One task, so the two never toggle the root mount at once.
                 let preparation = async {
+                    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
                     let tool = prepare_upgrade_repair_tool(REPAIR_TOOL_SELECTOR, Duration::from_secs(240)).await;
                     refresh_tzdata(TZDATA_REFRESH, Duration::from_secs(600)).await;
                     tool
@@ -742,14 +746,14 @@ mod tests {
     }
 
     #[test]
-    fn tzdata_refresh_is_valid_bash_and_relocks_root() {
+    fn tzdata_refresh_is_valid_bash_and_leaves_mounts_to_the_guard() {
         let mut child = std::process::Command::new("bash").arg("-n")
             .stdin(std::process::Stdio::piped()).spawn().unwrap();
         use std::io::Write;
         child.stdin.take().unwrap().write_all(TZDATA_REFRESH.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success());
         assert!(TZDATA_REFRESH.contains("install --only-upgrade tzdata"));
-        assert!(TZDATA_REFRESH.contains("mount -o remount,ro /"));
+        assert!(!TZDATA_REFRESH.contains("remount"));
     }
 
     #[tokio::test]

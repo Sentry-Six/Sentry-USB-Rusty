@@ -78,7 +78,7 @@ pub async fn save_provider_config(Json(request): Json<ProviderUpdate>) -> Respon
         let (mut active, _) = sentryusb_config::parse_file(path)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not load notification providers"))?;
         patch(&mut active, &request)?;
-        let _ = std::process::Command::new("/root/bin/remountfs_rw").status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(path, &active)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not save notification providers"))?;
         Ok::<_, (StatusCode, &'static str)>(scoped(&active))
