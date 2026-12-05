@@ -95,7 +95,7 @@ pub struct CloudClient {
 
 impl CloudClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let inner = reqwest::Client::builder()
+        let inner = sentryusb_tls::client_builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("reqwest client");

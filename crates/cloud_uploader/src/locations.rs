@@ -223,7 +223,7 @@ fn parse_states(response: Value, ids: &[String]) -> Result<std::collections::Has
 
 impl SummaryClient {
     pub fn new() -> Result<Self> {
-        Ok(Self { http: reqwest::Client::builder()
+        Ok(Self { http: sentryusb_tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10))

@@ -387,7 +387,7 @@ pub async fn install(State(s): State<AppState>) -> (StatusCode, Json<serde_json:
 async fn run_install(hub: &sentryusb_ws::Hub, fw_path: &Path) -> anyhow::Result<()> {
     set_state(hub, "running", "download", 5, "Downloading firmware…");
 
-    let client = reqwest::Client::builder()
+    let client = sentryusb_tls::client_builder()
         .user_agent(concat!(
             "sentryusb-wifi-firmware/",
             env!("CARGO_PKG_VERSION")

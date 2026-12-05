@@ -1,0 +1,13 @@
+[package]
+name = "sentryusb-tls"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# aws-lc-rs is the rustls provider with the hybrid post-quantum key exchange
+# (X25519MLKEM768); "prefer-post-quantum" offers it first. ring has none.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+
+[lints]
+workspace = true

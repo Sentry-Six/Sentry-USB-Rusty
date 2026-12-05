@@ -419,7 +419,7 @@ pub async fn send_test_notification(State(_s): State<AppState>) -> (StatusCode, 
         .unwrap_or_else(|_| "SentryUSB".to_string());
     let hostname = hostname.trim();
 
-    let client = reqwest::Client::builder()
+    let client = sentryusb_tls::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();

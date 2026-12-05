@@ -527,7 +527,7 @@ mod retry_tests {
             let _ = socket.read(&mut buf).await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let client = reqwest::Client::new();
+        let client = sentryusb_tls::client();
         let err = client.get(format!("http://{addr}/")).timeout(Duration::from_millis(100))
             .send().await.unwrap_err();
         assert!(is_timeout(&crate::client::CloudError::Transport(err)));

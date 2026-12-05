@@ -223,7 +223,7 @@ fn notify_client() -> &'static reqwest::Client {
         // hang a tokio worker indefinitely on a misconfigured push
         // endpoint. Failing loudly at first send surfaces the real
         // problem instead of pretending notifications still work.
-        reqwest::Client::builder()
+        sentryusb_tls::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
@@ -238,7 +238,7 @@ static MOBILE_PUSH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::Onc
 
 fn mobile_push_client() -> &'static reqwest::Client {
     MOBILE_PUSH_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        sentryusb_tls::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())

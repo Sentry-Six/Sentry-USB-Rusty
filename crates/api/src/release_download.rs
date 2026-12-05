@@ -23,14 +23,14 @@ const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 fn client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        sentryusb_tls::client_builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(STALL_TIMEOUT)
             // Backstop only: a 20 MB binary over a weak hotspot can take minutes.
             .timeout(Duration::from_secs(900))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|_| sentryusb_tls::client())
     })
 }
 

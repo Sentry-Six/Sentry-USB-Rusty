@@ -138,7 +138,7 @@ fn safe_device_context() -> serde_json::Value {
 fn ai_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        sentryusb_tls::client_builder()
             // Conversation tokens and approved diagnostics must never be
             // replayed to a redirect target, even if the public API is
             // misconfigured or compromised.
