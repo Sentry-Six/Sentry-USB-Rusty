@@ -9,6 +9,19 @@ function log_progress () {
   echo "verify-and-configure-archive: $1"
 }
 
+# NFS_VERSION picks the protocol version: 3 (the default, and what an unset
+# or empty value means) or 4.1 for a NAS that only offers that. proto=tcp
+# helps with stability over wifi. nolock skips the version 3 lock side
+# protocol; version 4 locks inside the protocol and has no such option.
+case "${NFS_VERSION:-3}" in
+  3) NFS_MOUNT_OPTS="nolock,proto=tcp,vers=3" ;;
+  4.1) NFS_MOUNT_OPTS="proto=tcp,vers=4.1" ;;
+  *)
+    log_progress "STOP: NFS_VERSION must be 3 or 4.1, got '${NFS_VERSION}'"
+    exit 1
+    ;;
+esac
+
 function check_archive_server_reachable () {
   log_progress "Verifying that the archive server $ARCHIVE_SERVER is reachable..."
   local serverunreachable=false
@@ -44,9 +57,8 @@ function check_archive_mountable () {
   local mounted=false
   
   # NFS Mount Command
-  # Forced vers=3 for wider NAS compatibility (Unifi, Synology, etc)
-  # proto=tcp and nolock help with stability over wifi
-  local commandline="mount -t nfs '$ARCHIVE_SERVER:$share_path' '$test_mount_location' -o 'rw,noauto,nolock,proto=tcp,vers=3'"
+  # Version 3 by default for wider NAS compatibility (Unifi, Synology, etc)
+  local commandline="mount -t nfs '$ARCHIVE_SERVER:$share_path' '$test_mount_location' -o 'rw,noauto,$NFS_MOUNT_OPTS'"
   
   log_progress "Trying NFS mount command-line:"
   log_progress "$commandline"
@@ -117,12 +129,13 @@ function configure_archive () {
     mkdir "$archive_path"
   fi
 
-  # Remove existing NFS entries to prevent duplicates
-  sed -i "/^.* nfs .*$/ d" /etc/fstab
+  # Remove existing NFS entries to prevent duplicates. The type column is
+  # written as nfs for every version; a hand-written nfs4 entry goes too.
+  sed -i -E "/^.* nfs4? .*$/ d" /etc/fstab
 
   if [ -e /backingfiles/cam_disk.bin ]
   then
-    echo "$ARCHIVE_SERVER:$SHARE_NAME $archive_path nfs rw,noauto,nolock,proto=tcp,vers=3 0 0" >> /etc/fstab
+    echo "$ARCHIVE_SERVER:$SHARE_NAME $archive_path nfs rw,noauto,$NFS_MOUNT_OPTS 0 0" >> /etc/fstab
   elif [ -d "$archive_path" ]
   then
     rmdir "$archive_path" || log_progress "failed to remove $archive_path"
@@ -134,7 +147,7 @@ function configure_archive () {
     then
       mkdir "$music_archive_path"
     fi
-    echo "$ARCHIVE_SERVER:$MUSIC_SHARE_NAME $music_archive_path nfs ro,noauto,nolock,proto=tcp,vers=3 0 0" >> /etc/fstab
+    echo "$ARCHIVE_SERVER:$MUSIC_SHARE_NAME $music_archive_path nfs ro,noauto,$NFS_MOUNT_OPTS 0 0" >> /etc/fstab
   elif [ -d "$music_archive_path" ]
   then
     rmdir "$music_archive_path" || log_progress "failed to remove $music_archive_path"

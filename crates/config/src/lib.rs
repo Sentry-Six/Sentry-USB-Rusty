@@ -100,6 +100,59 @@ pub fn rsync_ssh_port(config: &SetupConfig) -> Option<u16> {
     validate_rsync_ssh_port(config).ok().flatten()
 }
 
+/// Config key holding the NFS protocol version of the archive mounts.
+pub const NFS_VERSION_KEY: &str = "NFS_VERSION";
+
+/// NFS protocol version used for the archive and music mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfsVersion {
+    /// The default, and what every install used before the setting existed.
+    V3,
+    /// For a NAS that only offers version 4.1. Share paths usually differ
+    /// from version 3, and a mounted share reports the `nfs4` filesystem type.
+    V4_1,
+}
+
+impl NfsVersion {
+    /// The value stored in sentryusb.conf.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V3 => "3",
+            Self::V4_1 => "4.1",
+        }
+    }
+
+    /// Mount options that select this version over TCP. `nolock` skips the
+    /// version 3 lock side protocol, which archive I/O does not need;
+    /// version 4 locks inside the protocol and has no such option.
+    pub fn mount_options(self) -> &'static str {
+        match self {
+            Self::V3 => "nolock,proto=tcp,vers=3",
+            Self::V4_1 => "proto=tcp,vers=4.1",
+        }
+    }
+
+    /// Options for a bounded test mount: `soft` with a 5 s timeout makes an
+    /// unresponsive server fail the mount instead of hanging it.
+    pub fn probe_options(self) -> &'static str {
+        match self {
+            Self::V3 => "nolock,soft,timeo=50,proto=tcp,vers=3",
+            Self::V4_1 => "soft,timeo=50,proto=tcp,vers=4.1",
+        }
+    }
+}
+
+/// The NFS version to mount with. Unset or empty means version 3, so
+/// installs that predate the setting keep their mounts unchanged. Anything
+/// other than `3` or `4.1` is an error rather than a silent fallback.
+pub fn validate_nfs_version(config: &SetupConfig) -> std::result::Result<NfsVersion, String> {
+    match config.get(NFS_VERSION_KEY).map_or("", |v| v.trim()) {
+        "" | "3" => Ok(NfsVersion::V3),
+        "4.1" => Ok(NfsVersion::V4_1),
+        other => Err(format!("{NFS_VERSION_KEY} must be 3 or 4.1, got {other:?}")),
+    }
+}
+
 /// Reads a sentryusb.conf file and returns both active (exported) and
 /// commented-out variables.
 pub fn parse_file(path: &str) -> Result<(SetupConfig, SetupConfig)> {
@@ -441,6 +494,56 @@ mod tests {
     }
 
     // ── rsync SSH port ───────────────────────────────────────────────────
+
+    fn cfg_with_nfs_version(raw: Option<&str>) -> SetupConfig {
+        let mut cfg = SetupConfig::new();
+        if let Some(raw) = raw {
+            cfg.insert(NFS_VERSION_KEY.to_string(), raw.to_string());
+        }
+        cfg
+    }
+
+    #[test]
+    fn nfs_version_defaults_to_3_and_accepts_only_3_or_4_1() {
+        for raw in [None, Some(""), Some("  "), Some("3"), Some(" 3 ")] {
+            assert_eq!(validate_nfs_version(&cfg_with_nfs_version(raw)), Ok(NfsVersion::V3), "{raw:?}");
+        }
+        assert_eq!(validate_nfs_version(&cfg_with_nfs_version(Some("4.1"))), Ok(NfsVersion::V4_1));
+        for raw in ["4", "4.0", "4.2", "2", "v3", "3,sec=krb5", "4.1 rw", "nfs4"] {
+            let err = validate_nfs_version(&cfg_with_nfs_version(Some(raw))).unwrap_err();
+            assert!(err.contains("NFS_VERSION must be 3 or 4.1"), "{raw:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn nfs_version_3_options_are_the_ones_installs_already_use() {
+        assert_eq!(NfsVersion::V3.as_str(), "3");
+        assert_eq!(NfsVersion::V3.mount_options(), "nolock,proto=tcp,vers=3");
+        assert_eq!(NfsVersion::V3.probe_options(), "nolock,soft,timeo=50,proto=tcp,vers=3");
+    }
+
+    #[test]
+    fn nfs_version_4_1_options_drop_the_version_3_lock_option() {
+        assert_eq!(NfsVersion::V4_1.as_str(), "4.1");
+        assert_eq!(NfsVersion::V4_1.mount_options(), "proto=tcp,vers=4.1");
+        assert_eq!(NfsVersion::V4_1.probe_options(), "soft,timeo=50,proto=tcp,vers=4.1");
+    }
+
+    #[test]
+    fn nfs_version_round_trips_through_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("sentryusb-nfs-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sentryusb.conf");
+        std::fs::write(&path, "export ARCHIVE_SYSTEM=nfs\n").unwrap();
+        let mut cfg = cfg_with_nfs_version(Some("4.1"));
+        cfg.insert("ARCHIVE_SYSTEM".into(), "nfs".into());
+        write_file(path.to_str().unwrap(), &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("export NFS_VERSION=4.1\n"), "{text}");
+        let (loaded, _) = parse_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(validate_nfs_version(&loaded), Ok(NfsVersion::V4_1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn cfg_with_port(raw: &str) -> SetupConfig {
         let mut cfg = SetupConfig::new();

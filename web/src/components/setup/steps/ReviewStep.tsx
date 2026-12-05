@@ -13,7 +13,7 @@ const sections = [
   {
     title: "Archive",
     fields: [
-      "ARCHIVE_SYSTEM", "ARCHIVE_SERVER", "SHARE_NAME", "SHARE_USER", "SHARE_PASSWORD",
+      "ARCHIVE_SYSTEM", "ARCHIVE_SERVER", "SHARE_NAME", "NFS_VERSION", "SHARE_USER", "SHARE_PASSWORD",
       "CIFS_NOSERVERINO",
       "RSYNC_SERVER", "RSYNC_USER", "RSYNC_PATH", "RSYNC_SSH_PORT",
       "RCLONE_DRIVE", "RCLONE_PATH",
@@ -75,6 +75,9 @@ function formatReviewValue(key: string, value: string, data: StepProps["data"]):
   if (key === "CIFS_NOSERVERINO") {
     return ["true", "yes", "1", "on"].includes(value.trim().toLowerCase()) ? "Enabled" : "Disabled"
   }
+  if (key === "NFS_VERSION") {
+    return value.trim() || "3"
+  }
   if (key === "RTC_BATTERY_ENABLED" || key === "RTC_TRICKLE_CHARGE") {
     return value === "true" ? "Enabled" : "Disabled"
   }
@@ -103,7 +106,11 @@ export function ReviewStep({ data, setupAlreadyFinished }: StepProps) {
       </div>
 
       {sections.map((section) => {
-        const activeFields = section.fields.filter((f) => data[f] && data[f].trim() !== "")
+        // The NFS version always shows for an NFS archive, as 3 when it was
+        // never set, and never for another archive system.
+        const activeFields = section.fields.filter((f) => f === "NFS_VERSION"
+          ? data.ARCHIVE_SYSTEM === "nfs"
+          : data[f] && data[f].trim() !== "")
         if (activeFields.length === 0) return null
 
         return (
@@ -120,7 +127,7 @@ export function ReviewStep({ data, setupAlreadyFinished }: StepProps) {
                   <div key={field} className="flex items-center justify-between px-4 py-2">
                     <span className={`font-mono text-xs ${locked ? "text-slate-600" : "text-slate-500"}`}>{field}</span>
                     <span className={`max-w-[200px] truncate text-right text-sm ${locked ? "text-slate-600" : "text-slate-300"}`}>
-                      {formatReviewValue(field, data[field], data)}
+                      {formatReviewValue(field, data[field] ?? "", data)}
                       {locked && <span className="ml-1 text-xs text-slate-700">(locked)</span>}
                     </span>
                   </div>

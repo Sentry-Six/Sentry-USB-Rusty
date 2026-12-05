@@ -168,8 +168,9 @@ test("Find shares lists what the NAS shares, fills the path on click, and explai
       pi_address: "192.168.1.39",
     })
     await act(async () => findButton().click())
-    assert.deepEqual(requests[0], { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "192.168.1.10" },
-      "only the server address is sent")
+    assert.deepEqual(requests[0], { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "192.168.1.10", NFS_VERSION: "3" },
+      "only the server address and NFS version are sent")
+    assert.equal(data.NFS_VERSION, undefined, "finding shares does not write the version setting")
     assert.deepEqual(shareButtons().map(node => node.textContent), [
       "/var/nfs/shared/USB",
       "/var/nfs/namedShared with garage-pi.local",
@@ -214,6 +215,126 @@ test("Find shares lists what the NAS shares, fills the path on click, and explai
     await act(async () => render())
     assert.equal(shareButtons().length, 0, "a list from one NAS is not shown for another address")
     assert.equal(requests.length, 5)
+  } finally {
+    await act(async () => root.unmount())
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+    win.close()
+  }
+})
+
+test("NFS version is an NFS-only choice that defaults to 3 and is shown in Review", () => {
+  const win = new Window()
+  try {
+    const versionButtons = () => [...win.document.querySelectorAll('[aria-label="NFS Version"] button')]
+    for (const system of ["cifs", "nfs", "rsync", "rclone", "none"]) {
+      for (const version of [undefined, "", "3", "4.1"]) {
+        const data: Record<string, string> = { ARCHIVE_SYSTEM: system }
+        if (version !== undefined) data.NFS_VERSION = version
+        win.document.body.innerHTML = renderToStaticMarkup(createElement(ArchiveStep, {
+          data, onChange() {}, onBatchChange() {},
+        }))
+        if (system !== "nfs") { assert.equal(versionButtons().length, 0); continue }
+        assert.deepEqual(versionButtons().map(node => node.textContent), ["3", "4.1"])
+        assert.deepEqual(versionButtons().map(node => node.getAttribute("aria-pressed")),
+          version === "4.1" ? ["false", "true"] : ["true", "false"])
+        assert.match(win.document.body.textContent,
+          /Use 4\.1 only if your NAS requires it\. The share path is usually different for 4\.1\./)
+      }
+    }
+    const review = (data: Record<string, string>) => {
+      win.document.body.innerHTML = renderToStaticMarkup(createElement(ReviewStep, { data, onChange() {}, onBatchChange() {} }))
+      const row = [...win.document.querySelectorAll("div")].find(node => node.children.length === 2 && node.children[0].textContent === "NFS_VERSION")
+      return row?.children[1].textContent
+    }
+    const nfs = { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "nas.local", SHARE_NAME: "/USB" }
+    assert.equal(review(nfs), "3", "an NFS archive that never set the version reviews as 3")
+    assert.equal(review({ ...nfs, NFS_VERSION: "3" }), "3")
+    assert.equal(review({ ...nfs, NFS_VERSION: "4.1" }), "4.1")
+    assert.equal(review({ ...nfs, ARCHIVE_SYSTEM: "cifs", NFS_VERSION: "4.1" }), undefined,
+      "a leftover version is not shown for another archive system")
+  } finally { win.close() }
+})
+
+test("choosing NFS 4.1 clears old results and is sent to Find shares and Test Connection", async () => {
+  const win = new Window({ url: "http://localhost/" })
+  const globals = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  const { createRoot } = await import("react-dom/client")
+  const container = win.document.createElement("div")
+  win.document.body.append(container)
+  const root = createRoot(container)
+  const requests: { url: string; body: Record<string, string> }[] = []
+  let findReply: () => Response = () => Response.json({})
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), body: JSON.parse(options!.body as string) })
+    return url === "/api/setup/find-shares" ? findReply() : Response.json({ success: true })
+  }
+  let data: Record<string, string> = {
+    ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "192.168.1.143", SHARE_NAME: "/var/nfs/shared/USB",
+  }
+  const render = () => root.render(createElement(ArchiveStep, {
+    data, onBatchChange() {}, onChange(key, value) { data = { ...data, [key]: value }; render() },
+  }))
+  const button = (label: string) => [...container.querySelectorAll("button")].find(node => node.textContent.trim() === label)!
+  const shareButtons = () => [...container.querySelectorAll("li button")]
+  try {
+    await act(async () => render())
+    assert.equal(data.NFS_VERSION, undefined, "rendering does not write the version for existing users")
+
+    findReply = () => Response.json({
+      shares: [{ path: "/var/nfs/shared/USB", clients: "192.168.1.39", allowed: true }],
+      pi_address: "192.168.1.39", version: "3",
+    })
+    await act(async () => button("Find shares").click())
+    await act(async () => button("Test Connection").click())
+    assert.equal(shareButtons().length, 1)
+    assert.match(container.textContent, /Connection successful/)
+    assert.equal(requests[1].body.NFS_VERSION, undefined, "an untouched version is tested as the default")
+
+    await act(async () => button("4.1").click())
+    assert.equal(data.NFS_VERSION, "4.1")
+    assert.equal(shareButtons().length, 0, "version 3 results are cleared: the paths differ for 4.1")
+    assert.doesNotMatch(container.textContent, /Connection successful/, "the old test result is for another version")
+
+    findReply = () => Response.json({
+      shares: [
+        { path: "/Media", clients: "", allowed: null },
+        { path: "/USB", clients: "", allowed: null },
+      ],
+      pi_address: "192.168.1.39", version: "4.1",
+    })
+    await act(async () => button("Find shares").click())
+    assert.deepEqual(requests[2], {
+      url: "/api/setup/find-shares",
+      body: { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "192.168.1.143", NFS_VERSION: "4.1" },
+    })
+    assert.deepEqual(shareButtons().map(node => node.textContent), ["/Media", "/USB"],
+      "version 4.1 shares carry no allowed or not-shared label")
+    assert.doesNotMatch(container.textContent, /isn't sharing anything|Not shared with this Pi|Shared with/)
+    await act(async () => (shareButtons()[1] as HTMLButtonElement).click())
+    assert.equal(data.SHARE_NAME, "/USB")
+    await act(async () => button("Test Connection").click())
+    assert.equal(requests[3].url, "/api/setup/test-archive")
+    assert.equal(requests[3].body.NFS_VERSION, "4.1")
+    assert.equal(requests[3].body.SHARE_NAME, "/USB")
+
+    findReply = () => Response.json({
+      error: "Your NAS didn't accept NFS version 4.1. Turn on 4.1 in your NAS settings, or choose version 3.",
+      reason: "version_unsupported", pi_address: "192.168.1.39",
+    }, { status: 502 })
+    await act(async () => button("Find shares").click())
+    assert.match(container.textContent, /Your NAS didn't accept NFS version 4\.1\. Turn on 4\.1 in your NAS settings, or choose version 3\./)
+    assert.equal(shareButtons().length, 0)
+
+    await act(async () => button("3").click())
+    assert.equal(data.NFS_VERSION, "3", "going back to 3 is saved explicitly")
+    assert.doesNotMatch(container.textContent, /didn't accept NFS version 4\.1/, "the 4.1 failure is cleared with the version")
   } finally {
     await act(async () => root.unmount())
     globalThis.fetch = oldFetch

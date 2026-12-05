@@ -57,6 +57,9 @@ export SHARE_PASSWORD='password'
 #export ARCHIVE_SYSTEM=nfs
 #export ARCHIVE_SERVER=hostname_or_ip
 #export SHARE_NAME='/volume1/TeslaCam'
+# Optional: NFS protocol version, 3 (default) or 4.1. Use 4.1 only if the NAS
+# requires it; the share path is usually different (e.g. /TeslaCam).
+#export NFS_VERSION=4.1
 
 # The DATA_DRIVE option (formerly USB_DRIVE) is used to specify that you want
 # to store recordings on a different drive than the boot drive. If you don't

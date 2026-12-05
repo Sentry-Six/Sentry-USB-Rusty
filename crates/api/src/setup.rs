@@ -374,7 +374,8 @@ async fn ensure_mount_helper(
 /// POST /api/setup/test-archive
 ///
 /// Body: JSON map with keys matching sentryusb.conf entries:
-/// `ARCHIVE_SYSTEM` (cifs|rsync|rclone|nfs), plus protocol-specific fields.
+/// `ARCHIVE_SYSTEM` (cifs|rsync|rclone|nfs), plus protocol-specific fields
+/// (for nfs that includes the optional `NFS_VERSION`, 3 or 4.1).
 /// Performs a mount or connection probe rather than only a ping.
 pub async fn test_archive(
     State(s): State<AppState>,
@@ -492,7 +493,12 @@ pub async fn test_archive(
             if server.is_empty() || export.is_empty() {
                 return crate::json_error(StatusCode::BAD_REQUEST, "Missing required NFS fields");
             }
-            if let Err(e) = ensure_mount_helper(&s.hub, "nfs-common", "/sbin/mount.nfs").await {
+            // Probe with the version Apply will write to fstab.
+            let version = match sentryusb_config::validate_nfs_version(&params) {
+                Ok(version) => version,
+                Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
+            };
+            if let Err(e) = ensure_mount_helper(&s.hub, "nfs-common", MOUNT_NFS).await {
                 return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
             }
             s.hub.broadcast(
@@ -501,8 +507,8 @@ pub async fn test_archive(
             );
             let _ = std::fs::create_dir_all(tmp_dir);
             let src = format!("{}:{}", server, export);
-            // Bound failures; skip NLM and use NFSv3/TCP for NAS compatibility.
-            let opts = "nolock,soft,timeo=50,proto=tcp,vers=3";
+            // Bound failures with a soft mount over TCP.
+            let opts = version.probe_options();
             let res = sentryusb_shell::run_with_timeout(
                 timeout, "mount", &["-t", "nfs", &src, tmp_dir, "-o", opts],
             ).await;
@@ -541,7 +547,10 @@ pub async fn test_archive(
     }
 }
 
-/// Lists a server's NFS shares; ships in `nfs-common` beside `mount.nfs`.
+/// The NFS mount helper from `nfs-common`.
+const MOUNT_NFS: &str = "/sbin/mount.nfs";
+
+/// Lists a server's NFS version 3 shares; ships in `nfs-common` too.
 const SHOWMOUNT: &str = "/usr/sbin/showmount";
 
 /// One share a NAS offers, and whether its client list covers this Pi.
@@ -724,12 +733,232 @@ fn find_shares_error(
     })))
 }
 
+/// Root-only tmpfs directory holding the version 4 listing mount point.
+/// Nothing else can plant a path under it.
+const V4_LISTING_PARENT: &str = "/run/sentryusb-find-shares";
+
+/// One version 4 listing at a time, so the mount point is never shared.
+static V4_LISTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `host:path` as mount.nfs expects it, with an IPv6 address in brackets.
+fn nfs_mount_source(host: &str, path: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{path}")
+    } else {
+        format!("{host}:{path}")
+    }
+}
+
+/// True when `/proc/mounts` text lists `dir` as a mount point. The field is
+/// compared exactly; a longer path that merely starts with `dir` is not it.
+fn mount_table_has(mounts: &str, dir: &str) -> bool {
+    mounts.lines().any(|line| line.split_whitespace().nth(1) == Some(dir))
+}
+
+/// Names and is-a-directory flags of the entries directly inside `dir`.
+/// Names that are not valid UTF-8 are left out: they could not be typed
+/// into the path field or written to the config file.
+fn top_level_entries(dir: &std::path::Path) -> std::io::Result<Vec<(String, bool)>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        // A symlink is not a share of its own, so it does not count.
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
+    }
+    Ok(entries)
+}
+
+/// Share paths for the folders at the top of a version 4 root: directories
+/// only, no dot-folders, each as `/<name>`, sorted.
+fn v4_share_paths(entries: impl IntoIterator<Item = (String, bool)>) -> Vec<String> {
+    let mut paths: Vec<String> = entries
+        .into_iter()
+        .filter(|(name, is_dir)| *is_dir && !name.is_empty() && !name.starts_with('.'))
+        .map(|(name, _)| format!("/{name}"))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Why a version 4.1 share listing produced nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V4ListFailure {
+    /// The NAS does not offer NFS version 4.1.
+    VersionRefused,
+    /// The NAS answered but would not show its shares to this Pi.
+    NotAllowed,
+    /// The server name did not resolve.
+    UnknownHost,
+    /// No usable answer, including a timeout.
+    Unreachable,
+    /// The mount point could not be prepared or was left busy.
+    Local,
+}
+
+/// Classify a failed version 4.1 mount from mount.nfs's stderr.
+fn classify_v4_mount_failure(stderr: &str) -> V4ListFailure {
+    let text = stderr.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if has(&["protocol not supported", "version or transport protocol is not supported"]) {
+        V4ListFailure::VersionRefused
+    } else if has(&["failed to resolve", "name or service not known"]) {
+        V4ListFailure::UnknownHost
+    } else if has(&["access denied", "permission denied", "operation not permitted", "no such file or directory"]) {
+        V4ListFailure::NotAllowed
+    } else {
+        V4ListFailure::Unreachable
+    }
+}
+
+/// The `reason` and plain-English message for a failed version 4.1 listing.
+fn v4_failure_message(
+    failure: V4ListFailure,
+    server: &str,
+    pi: Option<std::net::IpAddr>,
+) -> (&'static str, String) {
+    match failure {
+        V4ListFailure::VersionRefused => (
+            "version_unsupported",
+            "Your NAS didn't accept NFS version 4.1. Turn on 4.1 in your NAS settings, or choose version 3.".to_string(),
+        ),
+        V4ListFailure::NotAllowed => (
+            "not_allowed",
+            match pi {
+                Some(ip) => format!(
+                    "Your NAS didn't show its shares to this Pi. Add this address to its NFS allowed list: {ip}"
+                ),
+                None => "Your NAS didn't show its shares to this Pi. Add this Pi's address to its NFS allowed list.".to_string(),
+            },
+        ),
+        V4ListFailure::UnknownHost => (
+            "unreachable",
+            format!("Couldn't find {server} on the network. Check the server address."),
+        ),
+        V4ListFailure::Unreachable => (
+            "unreachable",
+            format!(
+                "Couldn't reach the NFS service on {server}. Check the address and make sure NFS is turned on in your NAS settings."
+            ),
+        ),
+        V4ListFailure::Local => (
+            "busy",
+            "This Pi couldn't get ready to look for shares. Try again in a minute, or type the share path by hand.".to_string(),
+        ),
+    }
+}
+
+/// Detach whatever is mounted on `dir` and remove the directory. Returns
+/// false when it is still a mount point afterwards. The unmount is lazy and
+/// not forced: lazy detaches even from a server that stopped answering, and
+/// a forced unmount would abort requests on other mounts of the same server,
+/// such as an archive in progress.
+async fn release_listing_mount(dir: &str) -> bool {
+    let mounted = || {
+        std::fs::read_to_string("/proc/mounts")
+            .map(|mounts| mount_table_has(&mounts, dir))
+            .unwrap_or(false)
+    };
+    // The first attempt is unconditional: a mount that finished after its
+    // command was given up on may not be in the table read a moment earlier.
+    for attempt in 0..4 {
+        if attempt > 0 {
+            if !mounted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let _ = sentryusb_shell::run_with_timeout(
+            std::time::Duration::from_secs(10), "umount", &["-l", dir],
+        ).await;
+    }
+    if mounted() {
+        tracing::warn!("[setup] {} is still mounted after the share search", dir);
+        return false;
+    }
+    // Only ever removes an empty directory; a mounted one would refuse.
+    let _ = std::fs::remove_dir(dir);
+    true
+}
+
+/// List the folders at the top of a server's NFS version 4.1 root.
+///
+/// Version 4 has one root per server and no client lists, so the root is
+/// mounted read-only on a private directory, its top-level folders are read,
+/// and it is unmounted again. The work runs in its own task so that a
+/// browser that goes away mid-request cannot skip the unmount.
+async fn list_v4_shares(server: String) -> Result<Vec<String>, V4ListFailure> {
+    let task = tokio::spawn(async move {
+        let _one_at_a_time = V4_LISTING.lock().await;
+        let dir = format!("{V4_LISTING_PARENT}/root");
+        // Clear a mount left behind if an earlier search was cut short.
+        if !release_listing_mount(&dir).await {
+            return Err(V4ListFailure::Local);
+        }
+        let made = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+        };
+        if let Err(e) = made {
+            tracing::warn!("[setup] Could not create {}: {}", dir, e);
+            return Err(V4ListFailure::Local);
+        }
+
+        let source = nfs_mount_source(&server, "/");
+        let opts = format!("ro,{}", sentryusb_config::NfsVersion::V4_1.probe_options());
+        // `timeout` signals its whole process group, so the mount.nfs helper
+        // dies with `mount` instead of finishing the mount after we gave up.
+        let mounted = sentryusb_shell::run_with_timeout(
+            std::time::Duration::from_secs(25),
+            "timeout",
+            &["-k", "3", "15", "mount", "-t", "nfs", &source, &dir, "-o", &opts],
+        )
+        .await;
+
+        let listed = match mounted {
+            Ok(_) => {
+                let root = std::path::PathBuf::from(&dir);
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    tokio::task::spawn_blocking(move || top_level_entries(&root)),
+                )
+                .await;
+                match read {
+                    Ok(Ok(Ok(entries))) => Ok(v4_share_paths(entries)),
+                    other => {
+                        tracing::warn!("[setup] Reading the NFS 4.1 root of {} failed: {:?}", server, other);
+                        Err(V4ListFailure::Unreachable)
+                    }
+                }
+            }
+            Err(e) => {
+                let stderr = match e.downcast_ref::<sentryusb_shell::CommandError>() {
+                    Some(failed) => failed.stderr.clone(),
+                    None => e.to_string(),
+                };
+                tracing::warn!("[setup] NFS 4.1 mount of {} failed: {}", source, stderr.trim());
+                Err(classify_v4_mount_failure(&stderr))
+            }
+        };
+
+        // Always, whatever happened above. If the mount could not be
+        // detached, the next search retries before it mounts anything.
+        release_listing_mount(&dir).await;
+        let _ = std::fs::remove_dir(V4_LISTING_PARENT);
+        listed
+    });
+    task.await.unwrap_or(Err(V4ListFailure::Local))
+}
+
 /// POST /api/setup/find-shares
 ///
-/// Body: JSON map like test-archive, using `ARCHIVE_SYSTEM` (only `nfs`) and
-/// `ARCHIVE_SERVER`. Asks the server which folders it shares over NFS version
-/// 3, the only version Sentry USB mounts, and reports for each whether its
-/// client list covers this Pi.
+/// Body: JSON map like test-archive, using `ARCHIVE_SYSTEM` (only `nfs`),
+/// `ARCHIVE_SERVER` and the optional `NFS_VERSION` (3 or 4.1). Asks the
+/// server which folders it shares over that version. Version 3 has a share
+/// list with client lists, so each share says whether it covers this Pi;
+/// version 4.1 has neither, so its root is listed and `allowed` is null.
 pub async fn find_shares(
     State(s): State<AppState>,
     Json(params): Json<std::collections::HashMap<String, String>>,
@@ -746,48 +975,83 @@ pub async fn find_shares(
         Ok(server) => server,
         Err(msg) => return crate::json_error(StatusCode::BAD_REQUEST, msg),
     };
-    if let Err(e) = ensure_mount_helper(&s.hub, "nfs-common", SHOWMOUNT).await {
+    let version = match sentryusb_config::validate_nfs_version(&params) {
+        Ok(version) => version,
+        Err(e) => return crate::json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let helper = match version {
+        sentryusb_config::NfsVersion::V3 => SHOWMOUNT,
+        sentryusb_config::NfsVersion::V4_1 => MOUNT_NFS,
+    };
+    if let Err(e) = ensure_mount_helper(&s.hub, "nfs-common", helper).await {
         return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
 
     let pi = local_address_toward(server).await;
-    let output = sentryusb_shell::run_with_timeout(
-        std::time::Duration::from_secs(10),
-        SHOWMOUNT,
-        &["-e", "--no-headers", server],
-    )
-    .await;
-    let output = match output {
-        Ok(output) => output,
-        Err(e) => {
-            let detail = e.to_string();
-            tracing::warn!("[setup] Finding NFS shares on {} failed: {}", server, detail);
-            let message = if detail.contains("Unknown host") {
-                format!("Couldn't find {server} on the network. Check the server address.")
-            } else {
-                format!(
-                    "Couldn't reach the NFS service on {server}. Check the address and make sure NFS is turned on in your NAS settings."
-                )
+    let shares = match version {
+        sentryusb_config::NfsVersion::V3 => {
+            let output = sentryusb_shell::run_with_timeout(
+                std::time::Duration::from_secs(10),
+                SHOWMOUNT,
+                &["-e", "--no-headers", server],
+            )
+            .await;
+            let output = match output {
+                Ok(output) => output,
+                Err(e) => {
+                    let detail = e.to_string();
+                    tracing::warn!("[setup] Finding NFS shares on {} failed: {}", server, detail);
+                    let message = if detail.contains("Unknown host") {
+                        format!("Couldn't find {server} on the network. Check the server address.")
+                    } else {
+                        format!(
+                            "Couldn't reach the NFS service on {server}. Check the address and make sure NFS is turned on in your NAS settings."
+                        )
+                    };
+                    return find_shares_error(StatusCode::BAD_GATEWAY, "unreachable", &message, pi);
+                }
             };
-            return find_shares_error(StatusCode::BAD_GATEWAY, "unreachable", &message, pi);
+            let shares = rank_shares(parse_share_list(&output), pi);
+            if shares.is_empty() {
+                let message = match pi {
+                    Some(ip) => format!(
+                        "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this address to its allowed list: {ip}"
+                    ),
+                    None => "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this Pi's address to its allowed list.".to_string(),
+                };
+                return find_shares_error(StatusCode::NOT_FOUND, "no_shares", &message, pi);
+            }
+            shares
+        }
+        sentryusb_config::NfsVersion::V4_1 => {
+            let paths = match list_v4_shares(server.to_string()).await {
+                Ok(paths) => paths,
+                Err(failure) => {
+                    let (reason, message) = v4_failure_message(failure, server, pi);
+                    return find_shares_error(StatusCode::BAD_GATEWAY, reason, &message, pi);
+                }
+            };
+            if paths.is_empty() {
+                return find_shares_error(
+                    StatusCode::NOT_FOUND,
+                    "no_shares",
+                    "Your NAS accepted NFS version 4.1 but showed no shared folders. Type the share path by hand, or check which folders it shares over NFS.",
+                    pi,
+                );
+            }
+            // Version 4 has no client lists, so nothing can be said about this Pi.
+            paths
+                .into_iter()
+                .map(|path| FoundShare { path, clients: String::new(), allowed: None })
+                .collect()
         }
     };
 
-    let shares = rank_shares(parse_share_list(&output), pi);
-    if shares.is_empty() {
-        let message = match pi {
-            Some(ip) => format!(
-                "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this address to its allowed list: {ip}"
-            ),
-            None => "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this Pi's address to its allowed list.".to_string(),
-        };
-        return find_shares_error(StatusCode::NOT_FOUND, "no_shares", &message, pi);
-    }
-
-    info!("[setup] Found {} NFS share(s) on {}", shares.len(), server);
+    info!("[setup] Found {} NFS {} share(s) on {}", shares.len(), version.as_str(), server);
     (StatusCode::OK, Json(serde_json::json!({
         "shares": shares,
         "pi_address": pi.map(|ip| ip.to_string()),
+        "version": version.as_str(),
     })))
 }
 
@@ -1170,6 +1434,126 @@ mod tests {
         }));
         let (_, Json(body)) = find_shares_error(StatusCode::NOT_FOUND, "no_shares", "Nothing", None);
         assert_eq!(body["pi_address"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn nfs_mount_source_brackets_ipv6_addresses() {
+        assert_eq!(nfs_mount_source("192.168.1.143", "/"), "192.168.1.143:/");
+        assert_eq!(nfs_mount_source("nas.local", "/"), "nas.local:/");
+        assert_eq!(nfs_mount_source("fd00::10", "/"), "[fd00::10]:/");
+        // The host is what validate_share_server hands back, brackets removed.
+        assert_eq!(nfs_mount_source(validate_share_server("[fd00::10]").unwrap(), "/"), "[fd00::10]:/");
+    }
+
+    #[test]
+    fn mount_table_matches_the_exact_mount_point() {
+        let mounts = concat!(
+            "/dev/root / ext4 ro,noatime 0 0\n",
+            "192.168.1.143:/ /run/sentryusb-find-shares/root nfs4 ro,relatime,vers=4.1,soft 0 0\n",
+            "192.168.1.143:/USB /mnt/archive nfs4 rw,relatime,vers=4.1,sec=sys,local_lock=none 0 0\n",
+            "nas:/a /mnt/archive2 nfs rw,vers=3 0 0\n",
+        );
+        assert!(mount_table_has(mounts, "/run/sentryusb-find-shares/root"));
+        // Both kernel type names count: only the mount point is compared.
+        assert!(mount_table_has(mounts, "/mnt/archive"));
+        assert!(mount_table_has(mounts, "/mnt/archive2"));
+        assert!(!mount_table_has(mounts, "/run/sentryusb-find-shares"));
+        assert!(!mount_table_has(mounts, "/mnt/arch"));
+        assert!(!mount_table_has(mounts, "192.168.1.143:/"));
+        assert!(!mount_table_has("", "/mnt/archive"));
+    }
+
+    #[test]
+    fn v4_share_paths_are_top_level_folders_only() {
+        let entries = [
+            ("USB", true),
+            ("Tesla Cam", true),
+            (".snapshots", true),
+            ("@eaDir", true),
+            ("readme.txt", false),
+            (".hidden-file", false),
+            ("", true),
+            ("Backups", true),
+        ]
+        .map(|(name, is_dir)| (name.to_string(), is_dir));
+        assert_eq!(v4_share_paths(entries), vec!["/@eaDir", "/Backups", "/Tesla Cam", "/USB"]);
+        assert!(v4_share_paths(Vec::new()).is_empty());
+        assert!(v4_share_paths([("notes.txt".to_string(), false)]).is_empty());
+    }
+
+    #[test]
+    fn top_level_entries_report_folders_files_and_links() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("USB")).unwrap();
+        std::fs::create_dir_all(root.path().join("Media/Deeper")).unwrap();
+        std::fs::create_dir(root.path().join(".recycle")).unwrap();
+        std::fs::write(root.path().join("file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(root.path().join("USB"), root.path().join("link")).unwrap();
+        let mut entries = top_level_entries(root.path()).unwrap();
+        entries.sort();
+        assert_eq!(entries, vec![
+            (".recycle".to_string(), true),
+            ("Media".to_string(), true),
+            ("USB".to_string(), true),
+            ("file.txt".to_string(), false),
+            ("link".to_string(), false),
+        ]);
+        // Only real top-level folders become share paths.
+        assert_eq!(v4_share_paths(entries), vec!["/Media", "/USB"]);
+        assert!(top_level_entries(&root.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn v4_mount_failures_are_told_apart() {
+        use V4ListFailure::*;
+        for (stderr, expected) in [
+            ("mount.nfs: Protocol not supported", VersionRefused),
+            ("mount.nfs: requested NFS version or transport protocol is not supported", VersionRefused),
+            ("mount.nfs: access denied by server while mounting 192.168.1.143:/", NotAllowed),
+            ("mount.nfs: mounting 192.168.1.143:/ failed, reason given by server: No such file or directory", NotAllowed),
+            ("mount.nfs: Operation not permitted", NotAllowed),
+            ("mount.nfs: Failed to resolve server nas.local: Name or service not known", UnknownHost),
+            ("mount.nfs: Connection refused", Unreachable),
+            ("mount.nfs: Connection timed out", Unreachable),
+            ("mount.nfs: No route to host", Unreachable),
+            ("command timed out after 25s", Unreachable),
+            ("", Unreachable),
+        ] {
+            assert_eq!(classify_v4_mount_failure(stderr), expected, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn v4_failures_have_distinct_plain_messages() {
+        let pi = ip("192.168.1.39");
+        let (reason, message) = v4_failure_message(V4ListFailure::VersionRefused, "nas.local", pi);
+        assert_eq!(reason, "version_unsupported");
+        assert_eq!(message, "Your NAS didn't accept NFS version 4.1. Turn on 4.1 in your NAS settings, or choose version 3.");
+        let (reason, message) = v4_failure_message(V4ListFailure::NotAllowed, "nas.local", pi);
+        assert_eq!(reason, "not_allowed");
+        assert!(message.ends_with("Add this address to its NFS allowed list: 192.168.1.39"), "{message}");
+        let (_, message) = v4_failure_message(V4ListFailure::NotAllowed, "nas.local", None);
+        assert!(!message.contains("192.168"), "{message}");
+        let (reason, message) = v4_failure_message(V4ListFailure::Unreachable, "nas.local", pi);
+        assert_eq!(reason, "unreachable");
+        assert!(message.starts_with("Couldn't reach the NFS service on nas.local."), "{message}");
+        let (reason, message) = v4_failure_message(V4ListFailure::UnknownHost, "nas.local", pi);
+        assert_eq!(reason, "unreachable");
+        assert!(message.starts_with("Couldn't find nas.local on the network."), "{message}");
+        let (reason, _) = v4_failure_message(V4ListFailure::Local, "nas.local", pi);
+        assert_eq!(reason, "busy");
+    }
+
+    #[tokio::test]
+    async fn releasing_an_unmounted_listing_directory_removes_it() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("root");
+        std::fs::create_dir(&dir).unwrap();
+        // Nothing is mounted here, so the unmount attempt is a no-op.
+        assert!(release_listing_mount(dir.to_str().unwrap()).await);
+        assert!(!dir.exists());
+        // A directory that is already gone is fine too.
+        assert!(release_listing_mount(dir.to_str().unwrap()).await);
     }
 
     #[tokio::test]

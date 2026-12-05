@@ -73,6 +73,8 @@ fn validate_archive_config(env: &SetupEnv, system: ArchiveSystem) -> Result<()> 
         ArchiveSystem::Nfs => {
             require("SHARE_NAME")?;
             require("ARCHIVE_SERVER")?;
+            // Reject an unknown version instead of silently mounting with 3.
+            sentryusb_config::validate_nfs_version(&env.config).map_err(ConfigError)?;
         }
         ArchiveSystem::None => {}
     }
@@ -598,6 +600,17 @@ async fn ensure_pkg(pkg: &str, emitter: &SetupEmitter) -> Result<()> {
     Ok(())
 }
 
+/// True when an fstab line is the entry for `mount_point` of type `fstype`.
+/// Parsed fields are compared to avoid substring collisions. Setup writes NFS
+/// entries with the type `nfs` for every version, but a hand-written `nfs4`
+/// entry is the same mount and must be replaced with it, not left beside it.
+fn is_fstab_entry(line: &str, fstype: &str, mount_point: &str) -> bool {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    fields.len() >= 3
+        && fields[1] == mount_point
+        && (fields[2] == fstype || (fstype == "nfs" && fields[2] == "nfs4"))
+}
+
 /// Replaces one fstab entry identified by exact mount point and filesystem type.
 fn replace_fstab_entry(fstype: &str, mount_point: &str, new_line: &str) -> Result<()> {
     // Support standalone invocation on read-only-root systems.
@@ -608,11 +621,7 @@ fn replace_fstab_entry(fstype: &str, mount_point: &str, new_line: &str) -> Resul
     let existing = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
     let mut lines: Vec<String> = existing
         .lines()
-        .filter(|l| {
-            // Compare parsed fields to avoid substring collisions.
-            let fields: Vec<&str> = l.split_whitespace().collect();
-            !(fields.len() >= 3 && fields[1] == mount_point && fields[2] == fstype)
-        })
+        .filter(|l| !is_fstab_entry(l, fstype, mount_point))
         .map(|s| s.to_string())
         .collect();
     lines.push(new_line.to_string());
@@ -633,10 +642,7 @@ fn remove_fstab_entry(fstype: &str, mount_point: &str) -> Result<()> {
     let existing = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
     let kept: Vec<String> = existing
         .lines()
-        .filter(|l| {
-            let fields: Vec<&str> = l.split_whitespace().collect();
-            !(fields.len() >= 3 && fields[1] == mount_point && fields[2] == fstype)
-        })
+        .filter(|l| !is_fstab_entry(l, fstype, mount_point))
         .map(|s| s.to_string())
         .collect();
     if kept.len() == existing.lines().count() {
@@ -650,21 +656,33 @@ fn remove_fstab_entry(fstype: &str, mount_point: &str) -> Result<()> {
     Ok(())
 }
 
+/// One on-demand NFS fstab line. The type column stays `nfs` for every
+/// version: the `vers=` option selects the protocol, and the kernel reports
+/// a version 4 mount as `nfs4` on its own.
+fn nfs_fstab_entry(
+    server: &str,
+    share: &str,
+    mount_point: &str,
+    access: &str,
+    version: sentryusb_config::NfsVersion,
+) -> String {
+    format!("{server}:{share} {mount_point} nfs {access},noauto,{} 0 0", version.mount_options())
+}
+
 async fn configure_nfs_mount(env: &SetupEnv, emitter: &SetupEmitter) -> Result<()> {
     let server = env.get("ARCHIVE_SERVER", "");
     let share = env.get("SHARE_NAME", "");
     if server.is_empty() || share.is_empty() {
         return Ok(());
     }
+    // Version 3 over TCP is the default for the widest NAS compatibility;
+    // NFS_VERSION=4.1 is for a NAS that only offers that.
+    let version = sentryusb_config::validate_nfs_version(&env.config).map_err(ConfigError)?;
 
     ensure_pkg("nfs-common", emitter).await?;
     std::fs::create_dir_all("/mnt/archive").context("mkdir /mnt/archive")?;
 
-    // NFSv3 over TCP broadens NAS compatibility; archive I/O needs no NLM.
-    let line = format!(
-        "{}:{} /mnt/archive nfs rw,noauto,nolock,proto=tcp,vers=3 0 0",
-        server, share
-    );
+    let line = nfs_fstab_entry(&server, &share, "/mnt/archive", "rw", version);
     replace_fstab_entry("nfs", "/mnt/archive", &line)?;
     emitter.progress("Added NFS mount to /etc/fstab");
 
@@ -675,8 +693,7 @@ async fn configure_nfs_mount(env: &SetupEnv, emitter: &SetupEmitter) -> Result<(
         return Ok(());
     }
     std::fs::create_dir_all("/mnt/musicarchive").context("mkdir /mnt/musicarchive")?;
-    let music_line =
-        format!("{server}:{music_share} /mnt/musicarchive nfs ro,noauto,nolock,proto=tcp,vers=3 0 0");
+    let music_line = nfs_fstab_entry(&server, &music_share, "/mnt/musicarchive", "ro", version);
     replace_fstab_entry("nfs", "/mnt/musicarchive", &music_line)?;
     emitter.progress("Added NFS music mount to /etc/fstab");
     Ok(())
@@ -1118,14 +1135,84 @@ mod tests {
             share,
             "sanity: the CIFS helper does strip the leading slash"
         );
-        let nfs_line = format!(
-            "{}:{} /mnt/archive nfs rw,noauto,nolock,proto=tcp,vers=3 0 0",
-            "nas.local", share
+        let nfs_line = nfs_fstab_entry(
+            "nas.local", share, "/mnt/archive", "rw", sentryusb_config::NfsVersion::V3,
         );
         assert!(
             nfs_line.contains(":/volume1/TeslaCam "),
             "NFS export path must keep its leading slash"
         );
+    }
+
+    #[test]
+    fn nfs_fstab_lines_follow_the_chosen_version() {
+        use sentryusb_config::NfsVersion;
+        // Version 3 lines are byte-for-byte what setup wrote before the setting.
+        assert_eq!(
+            nfs_fstab_entry("nas.local", "/volume1/TeslaCam", "/mnt/archive", "rw", NfsVersion::V3),
+            "nas.local:/volume1/TeslaCam /mnt/archive nfs rw,noauto,nolock,proto=tcp,vers=3 0 0"
+        );
+        assert_eq!(
+            nfs_fstab_entry("nas.local", "/volume1/Music", "/mnt/musicarchive", "ro", NfsVersion::V3),
+            "nas.local:/volume1/Music /mnt/musicarchive nfs ro,noauto,nolock,proto=tcp,vers=3 0 0"
+        );
+        // Version 4.1 keeps the `nfs` type column and drops the v3 lock option.
+        assert_eq!(
+            nfs_fstab_entry("192.168.1.143", "/USB", "/mnt/archive", "rw", NfsVersion::V4_1),
+            "192.168.1.143:/USB /mnt/archive nfs rw,noauto,proto=tcp,vers=4.1 0 0"
+        );
+        assert_eq!(
+            nfs_fstab_entry("192.168.1.143", "/Music", "/mnt/musicarchive", "ro", NfsVersion::V4_1),
+            "192.168.1.143:/Music /mnt/musicarchive nfs ro,noauto,proto=tcp,vers=4.1 0 0"
+        );
+    }
+
+    #[test]
+    fn nfs_version_is_validated_with_the_other_nfs_settings() {
+        let nfs = |version: Option<&str>| {
+            let mut pairs = vec![
+                ("ARCHIVE_SYSTEM", "nfs"),
+                ("ARCHIVE_SERVER", "nas.local"),
+                ("SHARE_NAME", "/USB"),
+            ];
+            if let Some(v) = version {
+                pairs.push(("NFS_VERSION", v));
+            }
+            validate_archive_config(&env_with(&pairs), ArchiveSystem::Nfs)
+        };
+        for ok in [None, Some(""), Some("3"), Some("4.1")] {
+            assert!(nfs(ok).is_ok(), "{ok:?} must be accepted");
+        }
+        let err = nfs(Some("4")).unwrap_err();
+        assert!(
+            err.downcast_ref::<ConfigError>().is_some(),
+            "a bad NFS_VERSION must be a ConfigError, got: {err:?}"
+        );
+        // Other archive systems ignore a stale value.
+        let cifs = env_with(&[
+            ("SHARE_NAME", "TeslaCam"), ("SHARE_USER", "u"), ("SHARE_PASSWORD", "p"),
+            ("ARCHIVE_SERVER", "nas.local"), ("NFS_VERSION", "bogus"),
+        ]);
+        assert!(validate_archive_config(&cifs, ArchiveSystem::Cifs).is_ok());
+    }
+
+    #[test]
+    fn fstab_entries_match_by_mount_point_and_type_including_nfs4() {
+        let v3 = "nas:/a /mnt/archive nfs rw,noauto,nolock,proto=tcp,vers=3 0 0";
+        let v41 = "nas:/USB /mnt/archive nfs rw,noauto,proto=tcp,vers=4.1 0 0";
+        let typed_v4 = "nas:/USB /mnt/archive nfs4 rw,noauto 0 0";
+        let cifs = "//nas/a /mnt/archive cifs rw,noauto 0 0";
+        for line in [v3, v41, typed_v4] {
+            assert!(is_fstab_entry(line, "nfs", "/mnt/archive"), "{line}");
+            assert!(!is_fstab_entry(line, "nfs", "/mnt/musicarchive"), "{line}");
+            assert!(!is_fstab_entry(line, "cifs", "/mnt/archive"), "{line}");
+        }
+        assert!(is_fstab_entry(cifs, "cifs", "/mnt/archive"));
+        assert!(!is_fstab_entry(cifs, "nfs", "/mnt/archive"));
+        // A path that merely contains the mount point is another entry.
+        assert!(!is_fstab_entry("nas:/a /mnt/archive2 nfs rw 0 0", "nfs", "/mnt/archive"));
+        assert!(!is_fstab_entry("# nas:/a /mnt/archive nfs", "nfs", "/mnt/archive"));
+        assert!(!is_fstab_entry("", "nfs", "/mnt/archive"));
     }
 
     #[test]

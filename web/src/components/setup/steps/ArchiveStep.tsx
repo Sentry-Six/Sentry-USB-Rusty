@@ -32,8 +32,10 @@ type FoundShare = {
 }
 
 type ShareSearch = {
-  /** The server that was asked; results for another address are stale. */
+  /** The server and NFS version that were asked; results for another
+   *  address or version are stale. */
   server: string
+  version: string
   shares: FoundShare[]
   piAddress: string | null
   error: string | null
@@ -193,38 +195,46 @@ export function ArchiveStep({ data, onChange }: StepProps) {
   }
 
   const nfsServer = data.ARCHIVE_SERVER?.trim() ?? ""
+  // Unset means 3, which is what every install used before the choice existed.
+  const nfsVersion = data.NFS_VERSION?.trim() || "3"
 
   async function handleFindShares() {
     const server = nfsServer
+    const version = nfsVersion
     setFinding(true)
     setTestStage(null)
     setShareSearch(null)
     let found: ShareSearch
     try {
-      // Only the server is needed; the other fields stay in the browser.
+      // Only the server and version are needed; the other fields stay in
+      // the browser.
       const res = await fetch("/api/setup/find-shares", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: server }),
+        body: JSON.stringify({ ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: server, NFS_VERSION: version }),
       })
       const result = await res.json()
       found = {
         server,
+        version,
         shares: Array.isArray(result.shares) ? result.shares : [],
         piAddress: result.pi_address ?? null,
         error: result.error ?? (res.ok ? null : "Couldn't get the list of shares from your NAS"),
       }
     } catch {
-      found = { server, shares: [], piAddress: null, error: "Unable to connect to device" }
+      found = { server, version, shares: [], piAddress: null, error: "Unable to connect to device" }
     }
     setShareSearch(found)
     setFinding(false)
     setTestStage(null)
   }
 
-  // A list from one NAS says nothing about another, so hide it once the
-  // server address changes.
-  const shareList = shareSearch && shareSearch.server === nfsServer ? shareSearch : null
+  // A list from one NAS says nothing about another, and share paths differ
+  // between NFS versions, so hide it once the server address or the version
+  // changes.
+  const shareList = shareSearch && shareSearch.server === nfsServer && shareSearch.version === nfsVersion
+    ? shareSearch
+    : null
   const noneShared = !!shareList && !shareList.error && shareList.shares.every((s) => s.allowed === false)
 
   return (
@@ -329,37 +339,63 @@ export function ArchiveStep({ data, onChange }: StepProps) {
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="NFS Server" field="ARCHIVE_SERVER" placeholder="hostname or IP" data={data} onChange={onChange} error={req("ARCHIVE_SERVER", ["nfs"])} />
-            <Field
-              label="Export Path"
-              field="SHARE_NAME"
-              placeholder="/volume1/TeslaCam"
-              data={data}
-              onChange={onChange}
-              hint="Exact export path on the NAS"
-              error={req("SHARE_NAME", ["nfs"])}
-              action={
-                <button
-                  type="button"
-                  onClick={handleFindShares}
-                  disabled={busy || !nfsServer}
-                  className={cn(
-                    "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
-                    busy || !nfsServer
-                      ? "cursor-not-allowed border-white/5 text-slate-600"
-                      : "border-white/10 text-slate-300 hover:bg-white/5 hover:text-slate-100"
-                  )}
-                >
-                  {finding ? (
-                    <>
-                      <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />
-                      {testStage ?? "Finding shares..."}
-                    </>
-                  ) : (
-                    "Find shares"
-                  )}
-                </button>
-              }
-            />
+            <div>
+              <span className="mb-1 block text-sm font-medium text-slate-300">NFS Version</span>
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="NFS Version">
+                {["3", "4.1"].map((version) => (
+                  <button
+                    key={version}
+                    type="button"
+                    aria-pressed={nfsVersion === version}
+                    onClick={() => { onChange("NFS_VERSION", version); setTestResult(null); setShareSearch(null) }}
+                    className={cn(
+                      "rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                      nfsVersion === version
+                        ? "border-blue-500/40 bg-blue-500/10 text-blue-400"
+                        : "border-white/5 bg-white/[0.02] text-slate-300 hover:border-white/10 hover:bg-white/[0.04]"
+                    )}
+                  >
+                    {version}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-xs text-slate-600">
+                Use 4.1 only if your NAS requires it. The share path is usually different for 4.1.
+              </p>
+            </div>
+            <div className="sm:col-span-2">
+              <Field
+                label="Export Path"
+                field="SHARE_NAME"
+                placeholder="/volume1/TeslaCam"
+                data={data}
+                onChange={onChange}
+                hint="Exact export path on the NAS"
+                error={req("SHARE_NAME", ["nfs"])}
+                action={
+                  <button
+                    type="button"
+                    onClick={handleFindShares}
+                    disabled={busy || !nfsServer}
+                    className={cn(
+                      "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                      busy || !nfsServer
+                        ? "cursor-not-allowed border-white/5 text-slate-600"
+                        : "border-white/10 text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                    )}
+                  >
+                    {finding ? (
+                      <>
+                        <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />
+                        {testStage ?? "Finding shares..."}
+                      </>
+                    ) : (
+                      "Find shares"
+                    )}
+                  </button>
+                }
+              />
+            </div>
           </div>
 
           {shareList?.error && (

@@ -444,7 +444,7 @@ RuntimeWatchdogSec=15'
 apply_archive_mount_lock_scripts() {
     # Only CIFS/NFS archives mount /mnt/archive from fstab; rsync/rclone
     # (and archiveless) installs have nothing to lock.
-    if ! grep -qE '[[:space:]]/mnt/archive[[:space:]]+(cifs|nfs)[[:space:]]' /etc/fstab 2>/dev/null; then
+    if ! grep -qE '[[:space:]]/mnt/archive[[:space:]]+(cifs|nfs4?)[[:space:]]' /etc/fstab 2>/dev/null; then
         log "archive-mount-lock: no CIFS/NFS /mnt/archive fstab entry — not applicable"
         return 0
     fi
