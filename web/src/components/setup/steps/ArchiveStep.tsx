@@ -337,11 +337,11 @@ export function ArchiveStep({ data, onChange }: StepProps) {
 
       {system === "nfs" && (
         <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
             <Field label="NFS Server" field="ARCHIVE_SERVER" placeholder="hostname or IP" data={data} onChange={onChange} error={req("ARCHIVE_SERVER", ["nfs"])} />
             <div>
               <span className="mb-1 block text-sm font-medium text-slate-300">NFS Version</span>
-              <div className="grid grid-cols-2 gap-2" role="group" aria-label="NFS Version">
+              <div className="inline-flex gap-1 rounded-lg border border-white/5 bg-white/[0.02] p-1" role="group" aria-label="NFS Version">
                 {["3", "4.1"].map((version) => (
                   <button
                     key={version}
@@ -349,20 +349,20 @@ export function ArchiveStep({ data, onChange }: StepProps) {
                     aria-pressed={nfsVersion === version}
                     onClick={() => { onChange("NFS_VERSION", version); setTestResult(null); setShareSearch(null) }}
                     className={cn(
-                      "rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                      "min-w-12 rounded-md border px-3 py-1 text-sm font-medium transition-colors",
                       nfsVersion === version
                         ? "border-blue-500/40 bg-blue-500/10 text-blue-400"
-                        : "border-white/5 bg-white/[0.02] text-slate-300 hover:border-white/10 hover:bg-white/[0.04]"
+                        : "border-transparent text-slate-300 hover:bg-white/[0.04]"
                     )}
                   >
                     {version}
                   </button>
                 ))}
               </div>
-              <p className="mt-1 text-xs text-slate-600">
-                Use 4.1 only if your NAS requires it. The share path is usually different for 4.1.
-              </p>
             </div>
+            <p className="-mt-2 text-xs text-slate-600 sm:col-span-2">
+              Use 4.1 only if your NAS requires it. The share path is usually different for 4.1.
+            </p>
             <div className="sm:col-span-2">
               <Field
                 label="Export Path"
