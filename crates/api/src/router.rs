@@ -60,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/setup/run", post(crate::setup::run_setup))
         .route("/api/setup/phases", get(crate::setup::get_setup_phases))
         .route("/api/setup/test-archive", post(crate::setup::test_archive))
+        .route("/api/setup/find-shares", post(crate::setup::find_shares))
         .route("/api/setup/preflight", post(crate::setup::preflight))
         // Snapshots
         .route("/api/snapshots", get(crate::snapshots::list_snapshots))

@@ -107,3 +107,120 @@ test("driving-only belongs to Recent Clips, before Track Mode, and remains opt-i
     }
   } finally { win.close() }
 })
+
+test("Find shares is offered for NFS only and waits for a server address", () => {
+  const win = new Window()
+  try {
+    for (const system of ["cifs", "nfs", "rsync", "rclone", "none"]) {
+      for (const server of [undefined, "   ", "192.168.1.10"]) {
+        const data: Record<string, string> = { ARCHIVE_SYSTEM: system }
+        if (server !== undefined) data.ARCHIVE_SERVER = server
+        win.document.body.innerHTML = renderToStaticMarkup(createElement(ArchiveStep, {
+          data, onChange() {}, onBatchChange() {},
+        }))
+        const button = [...win.document.querySelectorAll("button")].find(node => node.textContent.trim() === "Find shares")
+        if (system !== "nfs") { assert.equal(button, undefined); continue }
+        assert.ok(button)
+        assert.equal(button.disabled, server !== "192.168.1.10")
+      }
+    }
+  } finally { win.close() }
+})
+
+test("Find shares lists what the NAS shares, fills the path on click, and explains failures", async () => {
+  const win = new Window({ url: "http://localhost/" })
+  const globals = { window: win, document: win.document, navigator: win.navigator, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  const { createRoot } = await import("react-dom/client")
+  const container = win.document.createElement("div")
+  win.document.body.append(container)
+  const root = createRoot(container)
+  const requests: Record<string, string>[] = []
+  let reply: () => Response = () => Response.json({})
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "/api/setup/find-shares")
+    assert.equal(options!.method, "POST")
+    requests.push(JSON.parse(options!.body as string))
+    return reply()
+  }
+  let data: Record<string, string> = {
+    ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: " 192.168.1.10 ", SHARE_NAME: "/volume/old/.data",
+    SHARE_PASSWORD: "left over from an SMB attempt",
+  }
+  const render = () => root.render(createElement(ArchiveStep, {
+    data, onBatchChange() {}, onChange(key, value) { data = { ...data, [key]: value }; render() },
+  }))
+  const findButton = () => [...container.querySelectorAll("button")].find(node => node.textContent.trim() === "Find shares")!
+  const shareButtons = () => [...container.querySelectorAll("li button")]
+  const pathInput = () => container.querySelector<HTMLInputElement>('input[placeholder="/volume1/TeslaCam"]')!
+  try {
+    await act(async () => render())
+    assert.equal(shareButtons().length, 0)
+
+    reply = () => Response.json({
+      shares: [
+        { path: "/var/nfs/shared/USB", clients: "192.168.1.39", allowed: true },
+        { path: "/var/nfs/named", clients: "garage-pi.local", allowed: null },
+        { path: "/var/nfs/private", clients: "192.168.1.50", allowed: false },
+      ],
+      pi_address: "192.168.1.39",
+    })
+    await act(async () => findButton().click())
+    assert.deepEqual(requests[0], { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "192.168.1.10" },
+      "only the server address is sent")
+    assert.deepEqual(shareButtons().map(node => node.textContent), [
+      "/var/nfs/shared/USB",
+      "/var/nfs/namedShared with garage-pi.local",
+      "/var/nfs/privateNot shared with this Pi",
+    ])
+    assert.doesNotMatch(container.textContent, /isn't sharing anything/)
+    assert.equal(data.SHARE_NAME, "/volume/old/.data", "finding shares alone leaves the typed path")
+
+    await act(async () => (shareButtons()[0] as HTMLButtonElement).click())
+    assert.equal(data.SHARE_NAME, "/var/nfs/shared/USB")
+    assert.equal(pathInput().value, "/var/nfs/shared/USB")
+    assert.ok(!pathInput().disabled && !pathInput().readOnly, "the path can still be typed by hand")
+
+    reply = () => Response.json({
+      shares: [{ path: "/var/nfs/private", clients: "192.168.1.50", allowed: false }],
+      pi_address: "192.168.1.39",
+    })
+    await act(async () => findButton().click())
+    assert.match(container.textContent,
+      /Your NAS isn't sharing anything with this Pi\. Add this address to its NFS allowed list: 192\.168\.1\.39/)
+    assert.equal(shareButtons().length, 1, "shares this Pi can't use are still listed")
+
+    reply = () => Response.json({
+      error: "Couldn't reach the NFS service on 192.168.1.10. Check the address and make sure NFS is turned on in your NAS settings.",
+      reason: "unreachable", pi_address: "192.168.1.39",
+    }, { status: 502 })
+    await act(async () => findButton().click())
+    assert.match(container.textContent, /Couldn't reach the NFS service on 192\.168\.1\.10/)
+    assert.doesNotMatch(container.textContent, /isn't sharing anything/)
+    assert.equal(shareButtons().length, 0)
+
+    reply = () => new Response("<html>502</html>", { status: 502 })
+    await act(async () => findButton().click())
+    assert.match(container.textContent, /Unable to connect to device/)
+
+    reply = () => Response.json({
+      shares: [{ path: "/var/nfs/shared/USB", clients: "*", allowed: true }], pi_address: "192.168.1.39",
+    })
+    await act(async () => findButton().click())
+    assert.equal(shareButtons().length, 1)
+    data = { ...data, ARCHIVE_SERVER: "192.168.1.11" }
+    await act(async () => render())
+    assert.equal(shareButtons().length, 0, "a list from one NAS is not shown for another address")
+    assert.equal(requests.length, 5)
+  } finally {
+    await act(async () => root.unmount())
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+    win.close()
+  }
+})

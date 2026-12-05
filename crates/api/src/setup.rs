@@ -343,6 +343,34 @@ pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_jso
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
 }
 
+// NFS and CIFS probes require their userspace helpers. Install them
+// idempotently and broadcast progress during the same request.
+async fn ensure_mount_helper(
+    hub: &sentryusb_ws::Hub,
+    pkg: &str,
+    helper_path: &str,
+) -> Result<(), String> {
+    if std::path::Path::new(helper_path).exists() {
+        return Ok(());
+    }
+    hub.broadcast(
+        "archive_test_status",
+        &serde_json::json!({ "stage": "installing", "package": pkg }),
+    );
+    // Wait for concurrent setup package work; bound the shell beyond apt's lock wait.
+    sentryusb_shell::run_with_timeout(
+        std::time::Duration::from_secs(240),
+        "apt-get",
+        &[
+            "-o", "DPkg::Lock::Timeout=180",
+            "install", "-y", "--no-install-recommends", pkg,
+        ],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("{} helper missing and apt-get install failed: {}", pkg, e))
+}
+
 /// POST /api/setup/test-archive
 ///
 /// Body: JSON map with keys matching sentryusb.conf entries:
@@ -362,34 +390,6 @@ pub async fn test_archive(
 
     let timeout = std::time::Duration::from_secs(15);
     let tmp_dir = "/tmp/sentryusb-archive-test";
-
-    // NFS and CIFS probes require their userspace mount helpers. Install them
-    // idempotently and broadcast progress during the same request.
-    async fn ensure_mount_helper(
-        hub: &sentryusb_ws::Hub,
-        pkg: &str,
-        helper_path: &str,
-    ) -> Result<(), String> {
-        if std::path::Path::new(helper_path).exists() {
-            return Ok(());
-        }
-        hub.broadcast(
-            "archive_test_status",
-            &serde_json::json!({ "stage": "installing", "package": pkg }),
-        );
-        // Wait for concurrent setup package work; bound the shell beyond apt's lock wait.
-        sentryusb_shell::run_with_timeout(
-            std::time::Duration::from_secs(240),
-            "apt-get",
-            &[
-                "-o", "DPkg::Lock::Timeout=180",
-                "install", "-y", "--no-install-recommends", pkg,
-            ],
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("{} helper missing and apt-get install failed: {}", pkg, e))
-    }
 
     let test_result: Result<(), String> = match system {
         "cifs" => {
@@ -539,6 +539,256 @@ pub async fn test_archive(
             })))
         }
     }
+}
+
+/// Lists a server's NFS shares; ships in `nfs-common` beside `mount.nfs`.
+const SHOWMOUNT: &str = "/usr/sbin/showmount";
+
+/// One share a NAS offers, and whether its client list covers this Pi.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct FoundShare {
+    path: String,
+    clients: String,
+    /// `None` when the list names hosts that cannot be judged from here.
+    allowed: Option<bool>,
+}
+
+/// Check a server address before it reaches a command line. Returns the bare
+/// host: `[...]` around an IPv6 address is accepted and removed.
+fn validate_share_server(raw: &str) -> Result<&str, &'static str> {
+    let server = raw.trim();
+    if server.is_empty() {
+        return Err("Enter the NFS server address first");
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
+    if server.len() > 253 || server.starts_with('-') || !server.chars().all(allowed) {
+        return Err("The NFS server address can only contain letters, numbers, dots, dashes, underscores and colons");
+    }
+    let host = match server.strip_prefix('[') {
+        Some(rest) => rest.strip_suffix(']').unwrap_or(""),
+        None => server,
+    };
+    if host.is_empty() || host.starts_with('-') || host.contains(['[', ']']) {
+        return Err("The NFS server address is not valid");
+    }
+    Ok(host)
+}
+
+/// Parse `showmount -e --no-headers` output. Each line is a share path, then
+/// whitespace, then a comma-separated client list. Paths can contain spaces
+/// and client lists cannot, so the split is on the last whitespace run.
+fn parse_share_list(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            // Share paths are absolute; anything else is a header or noise.
+            if !line.starts_with('/') {
+                return None;
+            }
+            Some(match line.rsplit_once(char::is_whitespace) {
+                Some((path, clients)) => (path.trim_end().to_string(), clients.to_string()),
+                None => (line.to_string(), String::new()),
+            })
+        })
+        .collect()
+}
+
+/// Whether one `network/prefix` or `network/netmask` entry contains `ip`.
+/// `None` when the entry is not a network range.
+fn network_contains(entry: &str, ip: std::net::IpAddr) -> Option<bool> {
+    use std::net::IpAddr;
+    let (network, mask) = entry.split_once('/')?;
+    let network: IpAddr = network.parse().ok()?;
+    match (network.to_canonical(), ip.to_canonical()) {
+        (IpAddr::V4(network), IpAddr::V4(ip)) => {
+            let bits = match mask.parse::<u32>() {
+                Ok(0) => 0,
+                Ok(prefix) if prefix <= 32 => u32::MAX << (32 - prefix),
+                Ok(_) => return None,
+                Err(_) => u32::from(mask.parse::<std::net::Ipv4Addr>().ok()?),
+            };
+            Some(u32::from(network) & bits == u32::from(ip) & bits)
+        }
+        (IpAddr::V6(network), IpAddr::V6(ip)) => {
+            let bits = match mask.parse::<u32>().ok()? {
+                0 => 0,
+                prefix if prefix <= 128 => u128::MAX << (128 - prefix),
+                _ => return None,
+            };
+            Some(u128::from(network) & bits == u128::from(ip) & bits)
+        }
+        // A range in the other address family cannot contain this address.
+        _ => Some(false),
+    }
+}
+
+/// Whether a share's client list covers this Pi: `Some(true)` for its exact
+/// address, `*`, `(everyone)` or a range containing it; `Some(false)` when
+/// every entry is an address or range that leaves it out; `None` when that
+/// cannot be told (hostnames, netgroups, or the Pi's address is unknown).
+fn clients_allow(clients: &str, pi: Option<std::net::IpAddr>) -> Option<bool> {
+    let mut unknown = false;
+    let mut judged = false;
+    for entry in clients.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry == "*" || entry == "(everyone)" {
+            return Some(true);
+        }
+        let covers = match pi {
+            None => None,
+            Some(pi) => match entry.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ip.to_canonical() == pi.to_canonical()),
+                Err(_) => network_contains(entry, pi),
+            },
+        };
+        match covers {
+            Some(true) => return Some(true),
+            Some(false) => judged = true,
+            None => unknown = true,
+        }
+    }
+    if unknown || !judged { None } else { Some(false) }
+}
+
+/// Judge every share against this Pi's address, then order them: shares the
+/// Pi can use first, then undecided ones, and deeper paths before their
+/// parents so the most specific folder leads.
+fn rank_shares(shares: Vec<(String, String)>, pi: Option<std::net::IpAddr>) -> Vec<FoundShare> {
+    let mut found: Vec<FoundShare> = shares
+        .into_iter()
+        .map(|(path, clients)| {
+            let allowed = clients_allow(&clients, pi);
+            FoundShare { path, clients, allowed }
+        })
+        .collect();
+    let depth = |path: &str| path.split('/').filter(|part| !part.is_empty()).count();
+    found.sort_by(|a, b| {
+        let rank = |share: &FoundShare| match share.allowed {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| depth(&b.path).cmp(&depth(&a.path)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found
+}
+
+/// The address this Pi would use to talk to `host`. Connecting a UDP socket
+/// only selects a route and source address; it sends nothing.
+async fn local_address_toward(host: &str) -> Option<std::net::IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host, 2049)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut targets: Vec<SocketAddr> = lookup.collect();
+    // NAS allowed lists are nearly always IPv4, so judge by that when both exist.
+    targets.sort_by_key(|addr| !addr.is_ipv4());
+    for target in targets {
+        let any: SocketAddr = if target.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let Ok(socket) = tokio::net::UdpSocket::bind(any).await else { continue };
+        if socket.connect(target).await.is_err() {
+            continue;
+        }
+        if let Ok(local) = socket.local_addr() {
+            if !local.ip().is_unspecified() {
+                return Some(local.ip().to_canonical());
+            }
+        }
+    }
+    None
+}
+
+/// Error body for a share search that could not produce a list. `reason`
+/// lets the wizard tell an unreachable NAS from one that shares nothing.
+fn find_shares_error(
+    status: StatusCode,
+    reason: &str,
+    message: &str,
+    pi: Option<std::net::IpAddr>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(serde_json::json!({
+        "error": message,
+        "reason": reason,
+        "pi_address": pi.map(|ip| ip.to_string()),
+    })))
+}
+
+/// POST /api/setup/find-shares
+///
+/// Body: JSON map like test-archive, using `ARCHIVE_SYSTEM` (only `nfs`) and
+/// `ARCHIVE_SERVER`. Asks the server which folders it shares over NFS version
+/// 3, the only version Sentry USB mounts, and reports for each whether its
+/// client list covers this Pi.
+pub async fn find_shares(
+    State(s): State<AppState>,
+    Json(params): Json<std::collections::HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let system = params
+        .get("ARCHIVE_SYSTEM")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if system != "nfs" {
+        return crate::json_error(StatusCode::BAD_REQUEST, "Finding shares only works for NFS");
+    }
+    let raw_server = params.get("ARCHIVE_SERVER").map(|s| s.as_str()).unwrap_or("");
+    let server = match validate_share_server(raw_server) {
+        Ok(server) => server,
+        Err(msg) => return crate::json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if let Err(e) = ensure_mount_helper(&s.hub, "nfs-common", SHOWMOUNT).await {
+        return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+
+    let pi = local_address_toward(server).await;
+    let output = sentryusb_shell::run_with_timeout(
+        std::time::Duration::from_secs(10),
+        SHOWMOUNT,
+        &["-e", "--no-headers", server],
+    )
+    .await;
+    let output = match output {
+        Ok(output) => output,
+        Err(e) => {
+            let detail = e.to_string();
+            tracing::warn!("[setup] Finding NFS shares on {} failed: {}", server, detail);
+            let message = if detail.contains("Unknown host") {
+                format!("Couldn't find {server} on the network. Check the server address.")
+            } else {
+                format!(
+                    "Couldn't reach the NFS service on {server}. Check the address and make sure NFS is turned on in your NAS settings."
+                )
+            };
+            return find_shares_error(StatusCode::BAD_GATEWAY, "unreachable", &message, pi);
+        }
+    };
+
+    let shares = rank_shares(parse_share_list(&output), pi);
+    if shares.is_empty() {
+        let message = match pi {
+            Some(ip) => format!(
+                "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this address to its allowed list: {ip}"
+            ),
+            None => "Your NAS answered, but it isn't sharing any folders over NFS. Turn on NFS for a folder in your NAS settings and add this Pi's address to its allowed list.".to_string(),
+        };
+        return find_shares_error(StatusCode::NOT_FOUND, "no_shares", &message, pi);
+    }
+
+    info!("[setup] Found {} NFS share(s) on {}", shares.len(), server);
+    (StatusCode::OK, Json(serde_json::json!({
+        "shares": shares,
+        "pi_address": pi.map(|ip| ip.to_string()),
+    })))
 }
 
 /// POST /api/setup/preflight
@@ -745,5 +995,186 @@ mod tests {
     #[test]
     fn never_started_does_not_resume() {
         assert!(!should_auto_resume(false, false, None));
+    }
+
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn share_server_accepts_hosts_and_addresses() {
+        assert_eq!(validate_share_server("192.168.1.10"), Ok("192.168.1.10"));
+        assert_eq!(validate_share_server("  nas.local "), Ok("nas.local"));
+        assert_eq!(validate_share_server("my_nas-2"), Ok("my_nas-2"));
+        assert_eq!(validate_share_server("fd00::10"), Ok("fd00::10"));
+        assert_eq!(validate_share_server("[fd00::10]"), Ok("fd00::10"));
+        assert_eq!(validate_share_server(&"a".repeat(253)).map(str::len), Ok(253));
+    }
+
+    #[test]
+    fn share_server_rejects_anything_a_command_could_misread() {
+        for bad in [
+            "", "   ", "-e", "--help", "[-e]", "nas local", "nas;reboot", "$(reboot)", "`id`",
+            "nas/share", "nas|cat", "nas&", "nas\n-e", "user@nas", "nas%eth0", "näs", "[]",
+            "[fd00::10", "fd00::10]", "[[fd00::10]]", "a[b]",
+        ] {
+            assert!(validate_share_server(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(validate_share_server(&"a".repeat(254)).is_err());
+    }
+
+    #[test]
+    fn parses_the_share_list_a_unifi_nas_returned() {
+        let output = "/var/nfs/shared/USB 192.168.1.39\n/var/nfs/shared     192.168.1.39\n";
+        assert_eq!(
+            parse_share_list(output),
+            vec![
+                ("/var/nfs/shared/USB".to_string(), "192.168.1.39".to_string()),
+                ("/var/nfs/shared".to_string(), "192.168.1.39".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn share_paths_keep_their_spaces() {
+        let output = concat!(
+            "/volume1/Tesla Cam Backups 192.168.1.0/24,10.0.0.5\n",
+            "/volume1/My  Files         (everyone)\n",
+            "/mnt/user/dashcam\t*\n",
+            "/export/noclients\n",
+        );
+        assert_eq!(
+            parse_share_list(output),
+            vec![
+                ("/volume1/Tesla Cam Backups".to_string(), "192.168.1.0/24,10.0.0.5".to_string()),
+                ("/volume1/My  Files".to_string(), "(everyone)".to_string()),
+                ("/mnt/user/dashcam".to_string(), "*".to_string()),
+                ("/export/noclients".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn share_list_skips_headers_and_blank_lines() {
+        assert!(parse_share_list("").is_empty());
+        assert!(parse_share_list("\n   \n").is_empty());
+        let output = "Export list for nas.local:\n\n/srv/cam *\r\n";
+        assert_eq!(parse_share_list(output), vec![("/srv/cam".to_string(), "*".to_string())]);
+    }
+
+    #[test]
+    fn open_shares_allow_any_pi() {
+        assert_eq!(clients_allow("*", ip("192.168.1.39")), Some(true));
+        assert_eq!(clients_allow("(everyone)", ip("192.168.1.39")), Some(true));
+        // Open shares need no address to judge.
+        assert_eq!(clients_allow("*", None), Some(true));
+        assert_eq!(clients_allow("10.0.0.5,*", None), Some(true));
+    }
+
+    #[test]
+    fn exact_addresses_decide_yes_or_no() {
+        assert_eq!(clients_allow("192.168.1.39", ip("192.168.1.39")), Some(true));
+        assert_eq!(clients_allow("192.168.1.40", ip("192.168.1.39")), Some(false));
+        assert_eq!(clients_allow("192.168.1.40,192.168.1.39", ip("192.168.1.39")), Some(true));
+        assert_eq!(clients_allow("192.168.1.40, 192.168.1.41", ip("192.168.1.39")), Some(false));
+        assert_eq!(clients_allow("fd00::39", ip("fd00::39")), Some(true));
+        assert_eq!(clients_allow("fd00::40", ip("192.168.1.39")), Some(false));
+        assert_eq!(clients_allow("::ffff:192.168.1.39", ip("192.168.1.39")), Some(true));
+    }
+
+    #[test]
+    fn ranges_decide_by_containment() {
+        let pi = ip("192.168.1.39");
+        assert_eq!(clients_allow("192.168.1.0/24", pi), Some(true));
+        assert_eq!(clients_allow("192.168.1.0/255.255.255.0", pi), Some(true));
+        assert_eq!(clients_allow("192.168.1.32/29", pi), Some(true));
+        assert_eq!(clients_allow("192.168.1.40/29", pi), Some(false));
+        assert_eq!(clients_allow("192.168.2.0/24", pi), Some(false));
+        assert_eq!(clients_allow("192.168.2.0/255.255.255.0", pi), Some(false));
+        assert_eq!(clients_allow("192.168.1.39/32", pi), Some(true));
+        assert_eq!(clients_allow("0.0.0.0/0", pi), Some(true));
+        assert_eq!(clients_allow("10.0.0.0/8,192.168.0.0/16", pi), Some(true));
+        assert_eq!(clients_allow("fd00::/64", pi), Some(false));
+        assert_eq!(clients_allow("fd00::/64", ip("fd00::39")), Some(true));
+        assert_eq!(clients_allow("fd00:1::/64", ip("fd00::39")), Some(false));
+        assert_eq!(clients_allow("::/0", ip("fd00::39")), Some(true));
+    }
+
+    #[test]
+    fn entries_that_cannot_be_judged_are_unknown_not_no() {
+        let pi = ip("192.168.1.39");
+        assert_eq!(clients_allow("sentryusb.local", pi), None);
+        assert_eq!(clients_allow("*.example.com", pi), None);
+        assert_eq!(clients_allow("@trusted", pi), None);
+        assert_eq!(clients_allow("192.168.1.0/33", pi), None);
+        assert_eq!(clients_allow("192.168.1.0/abc", pi), None);
+        assert_eq!(clients_allow("fd00::/129", ip("fd00::39")), None);
+        assert_eq!(clients_allow("", pi), None);
+        // A named host may be this Pi even though the address beside it is not.
+        assert_eq!(clients_allow("192.168.1.40,sentryusb.local", pi), None);
+        // A match still wins over an entry that cannot be judged.
+        assert_eq!(clients_allow("sentryusb.local,192.168.1.39", pi), Some(true));
+        // Without the Pi's address, addresses and ranges cannot be judged.
+        assert_eq!(clients_allow("192.168.1.39", None), None);
+        assert_eq!(clients_allow("192.168.1.0/24", None), None);
+    }
+
+    #[test]
+    fn shares_this_pi_can_use_come_first_and_deeper_paths_lead() {
+        let shares = parse_share_list(concat!(
+            "/var/nfs/shared      192.168.1.39\n",
+            "/var/nfs/other/deep  192.168.1.50\n",
+            "/var/nfs/named       nas-client.local\n",
+            "/var/nfs/shared/USB  192.168.1.39\n",
+            "/var/nfs/apple       192.168.1.0/24\n",
+        ));
+        let ranked = rank_shares(shares, ip("192.168.1.39"));
+        let order: Vec<(&str, Option<bool>)> =
+            ranked.iter().map(|s| (s.path.as_str(), s.allowed)).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("/var/nfs/shared/USB", Some(true)),
+                ("/var/nfs/apple", Some(true)),
+                ("/var/nfs/shared", Some(true)),
+                ("/var/nfs/named", None),
+                ("/var/nfs/other/deep", Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn found_shares_serialize_to_the_wizard_shape() {
+        let ranked = rank_shares(
+            parse_share_list("/a 192.168.1.39\n/b host.local\n/c 10.0.0.1\n"),
+            ip("192.168.1.39"),
+        );
+        assert_eq!(
+            serde_json::to_value(&ranked).unwrap(),
+            serde_json::json!([
+                { "path": "/a", "clients": "192.168.1.39", "allowed": true },
+                { "path": "/b", "clients": "host.local", "allowed": null },
+                { "path": "/c", "clients": "10.0.0.1", "allowed": false },
+            ])
+        );
+    }
+
+    #[test]
+    fn find_shares_error_names_its_reason_and_the_pi() {
+        let (status, Json(body)) = find_shares_error(
+            StatusCode::BAD_GATEWAY, "unreachable", "Couldn't reach it", ip("192.168.1.39"),
+        );
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body, serde_json::json!({
+            "error": "Couldn't reach it", "reason": "unreachable", "pi_address": "192.168.1.39",
+        }));
+        let (_, Json(body)) = find_shares_error(StatusCode::NOT_FOUND, "no_shares", "Nothing", None);
+        assert_eq!(body["pi_address"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn local_address_is_found_without_a_network_round_trip() {
+        // Loopback always routes; the socket is connected but never written to.
+        assert_eq!(local_address_toward("127.0.0.1").await, ip("127.0.0.1"));
     }
 }

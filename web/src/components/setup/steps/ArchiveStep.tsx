@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import {
   ArchiveIcon,
   CancelIcon,
@@ -6,6 +6,7 @@ import {
   HardDriveIcon,
   ProgressActivityIcon,
   SaveIcon,
+  WarningIcon,
 } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { SecretInput } from "../SecretInput"
@@ -21,6 +22,23 @@ const archiveSystems = [
   { id: "none", label: "None", desc: "No archiving, local storage only" },
 ]
 
+/** One folder the NAS shares, as returned by /api/setup/find-shares. */
+type FoundShare = {
+  path: string
+  /** Who the NAS shares it with, as the NAS reports it. */
+  clients: string
+  /** null when the Pi could not tell whether the list includes it. */
+  allowed: boolean | null
+}
+
+type ShareSearch = {
+  /** The server that was asked; results for another address are stale. */
+  server: string
+  shares: FoundShare[]
+  piAddress: string | null
+  error: string | null
+}
+
 function Field({
   label,
   field,
@@ -31,6 +49,7 @@ function Field({
   hint,
   error,
   errorText,
+  action,
 }: {
   label: string
   field: string
@@ -42,6 +61,8 @@ function Field({
   error?: boolean
   /** Shown in place of `hint`, in red. Also marks the input as invalid. */
   errorText?: string | null
+  /** A control shown to the right of the input. */
+  action?: ReactNode
 }) {
   const invalid = error || !!errorText
   const inputCls = cn(
@@ -62,6 +83,17 @@ function Field({
           placeholder={placeholder}
           className={cn(inputCls, "pr-8")}
         />
+      ) : action ? (
+        <div className="flex gap-2">
+          <input
+            type={type}
+            value={data[field] ?? ""}
+            onChange={(e) => onChange(field, e.target.value)}
+            placeholder={placeholder}
+            className={cn(inputCls, "min-w-0 flex-1")}
+          />
+          {action}
+        </div>
       ) : (
         <input
           type={type}
@@ -85,6 +117,8 @@ export function ArchiveStep({ data, onChange }: StepProps) {
   const [testing, setTesting] = useState(false)
   const [testStage, setTestStage] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<{ success: boolean; error?: string } | null>(null)
+  const [finding, setFinding] = useState(false)
+  const [shareSearch, setShareSearch] = useState<ShareSearch | null>(null)
   // Lifted to ArchiveStep so the displayed key survives switching between
   // archive systems (CIFS ↔ rsync) — the file on disk persists either way,
   // this just keeps the visible state sticky across the conditional render.
@@ -95,9 +129,11 @@ export function ArchiveStep({ data, onChange }: StepProps) {
   // nfs-common / cifs-utils when the userspace mount helper is missing.
   // Without this, the button just sits on "Testing..." for up to 4 minutes
   // (apt can wait on the dpkg frontend lock if setup is concurrently
-  // running) with no indication of what's actually happening.
+  // running) with no indication of what's actually happening. Find shares
+  // installs nfs-common the same way, so it listens too.
+  const busy = testing || finding
   useEffect(() => {
-    if (!testing) return
+    if (!busy) return
     let ws: WebSocket | null = null
     let cancelled = false
     try {
@@ -118,7 +154,7 @@ export function ArchiveStep({ data, onChange }: StepProps) {
       }
     } catch { /* ws unavailable — button stays on "Testing..." */ }
     return () => { cancelled = true; ws?.close() }
-  }, [testing])
+  }, [busy])
 
   const portError = system === "rsync" ? rsyncSshPortError(data.RSYNC_SSH_PORT) : null
 
@@ -155,6 +191,41 @@ export function ArchiveStep({ data, onChange }: StepProps) {
     setTesting(false)
     setTestStage(null)
   }
+
+  const nfsServer = data.ARCHIVE_SERVER?.trim() ?? ""
+
+  async function handleFindShares() {
+    const server = nfsServer
+    setFinding(true)
+    setTestStage(null)
+    setShareSearch(null)
+    let found: ShareSearch
+    try {
+      // Only the server is needed; the other fields stay in the browser.
+      const res = await fetch("/api/setup/find-shares", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: server }),
+      })
+      const result = await res.json()
+      found = {
+        server,
+        shares: Array.isArray(result.shares) ? result.shares : [],
+        piAddress: result.pi_address ?? null,
+        error: result.error ?? (res.ok ? null : "Couldn't get the list of shares from your NAS"),
+      }
+    } catch {
+      found = { server, shares: [], piAddress: null, error: "Unable to connect to device" }
+    }
+    setShareSearch(found)
+    setFinding(false)
+    setTestStage(null)
+  }
+
+  // A list from one NAS says nothing about another, so hide it once the
+  // server address changes.
+  const shareList = shareSearch && shareSearch.server === nfsServer ? shareSearch : null
+  const noneShared = !!shareList && !shareList.error && shareList.shares.every((s) => s.allowed === false)
 
   return (
     <div className="space-y-6">
@@ -255,9 +326,99 @@ export function ArchiveStep({ data, onChange }: StepProps) {
       )}
 
       {system === "nfs" && (
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="NFS Server" field="ARCHIVE_SERVER" placeholder="hostname or IP" data={data} onChange={onChange} error={req("ARCHIVE_SERVER", ["nfs"])} />
-          <Field label="Export Path" field="SHARE_NAME" placeholder="/volume1/TeslaCam" data={data} onChange={onChange} hint="Exact export path on the NAS" error={req("SHARE_NAME", ["nfs"])} />
+        <div className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="NFS Server" field="ARCHIVE_SERVER" placeholder="hostname or IP" data={data} onChange={onChange} error={req("ARCHIVE_SERVER", ["nfs"])} />
+            <Field
+              label="Export Path"
+              field="SHARE_NAME"
+              placeholder="/volume1/TeslaCam"
+              data={data}
+              onChange={onChange}
+              hint="Exact export path on the NAS"
+              error={req("SHARE_NAME", ["nfs"])}
+              action={
+                <button
+                  type="button"
+                  onClick={handleFindShares}
+                  disabled={busy || !nfsServer}
+                  className={cn(
+                    "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
+                    busy || !nfsServer
+                      ? "cursor-not-allowed border-white/5 text-slate-600"
+                      : "border-white/10 text-slate-300 hover:bg-white/5 hover:text-slate-100"
+                  )}
+                >
+                  {finding ? (
+                    <>
+                      <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />
+                      {testStage ?? "Finding shares..."}
+                    </>
+                  ) : (
+                    "Find shares"
+                  )}
+                </button>
+              }
+            />
+          </div>
+
+          {shareList?.error && (
+            <div className="flex items-start gap-1.5 text-sm text-red-400">
+              <CancelIcon className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{shareList.error}</span>
+            </div>
+          )}
+
+          {shareList && !shareList.error && (
+            <div className="space-y-2">
+              {noneShared && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2">
+                  <WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <p className="text-xs text-amber-300">
+                    {shareList.piAddress
+                      ? `Your NAS isn't sharing anything with this Pi. Add this address to its NFS allowed list: ${shareList.piAddress}`
+                      : "Your NAS isn't sharing anything with this Pi. Add this Pi's address to its NFS allowed list."}
+                  </p>
+                </div>
+              )}
+              {shareList.shares.length > 0 && (
+                <>
+                  <p className="text-xs text-slate-500">
+                    Shared by your NAS. Choose one to fill in the path.
+                  </p>
+                  <ul className="space-y-1.5">
+                    {shareList.shares.map((share) => {
+                      const selected = data.SHARE_NAME === share.path
+                      return (
+                        <li key={share.path}>
+                          <button
+                            type="button"
+                            onClick={() => { onChange("SHARE_NAME", share.path); setTestResult(null) }}
+                            className={cn(
+                              "flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-0.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                              selected
+                                ? "border-blue-500/40 bg-blue-500/10"
+                                : "border-white/5 bg-white/[0.02] hover:border-white/10 hover:bg-white/[0.04]"
+                            )}
+                          >
+                            <span className={cn("break-all font-mono text-sm", selected ? "text-blue-400" : "text-slate-300")}>
+                              {share.path}
+                            </span>
+                            {share.allowed === false && (
+                              <span className="text-xs text-amber-400">Not shared with this Pi</span>
+                            )}
+                            {share.allowed === null && share.clients && (
+                              <span className="break-all text-xs text-slate-500">Shared with {share.clients}</span>
+                            )}
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -266,10 +427,10 @@ export function ArchiveStep({ data, onChange }: StepProps) {
         <div className="flex items-center gap-3">
           <button
             onClick={handleTest}
-            disabled={testing || !canTest()}
+            disabled={busy || !canTest()}
             className={cn(
               "flex items-center gap-1.5 rounded-lg border px-4 py-2 text-sm font-medium transition-colors",
-              testing || !canTest()
+              busy || !canTest()
                 ? "cursor-not-allowed border-white/5 text-slate-600"
                 : "border-white/10 text-slate-300 hover:bg-white/5 hover:text-slate-100"
             )}
