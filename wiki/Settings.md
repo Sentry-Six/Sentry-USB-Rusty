@@ -28,12 +28,12 @@ Some settings are applied by running setup, which restarts the Pi. Those are mar
 
 - **Footage & archive:** the archive method and server, the drive sizes, **Music share**, the external data drive and the filesystem, and under **Advanced** the SMB options.
 - **Car:** the keep-awake method and its details, and **Sentry Mode**.
-- **Network & remote access:** the hostname and the WiFi access point.
+- **Network & remote access:** the WiFi access point.
 - **Display & units:** the time zone.
 - **Security & privacy:** the web login.
 - **System & maintenance:** the clock battery.
 
-Everything else is saved as soon as you change it. Which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute.
+Everything else is saved as soon as you change it. Which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute. A new **Device hostname** applies at once too: the Pi then answers at the new `<name>.local`, and the row links to it.
 
 A setting marked **Restart** isn't applied when you change it. It waits in a bar at the bottom of the page, which counts the changes and offers two buttons:
 

@@ -12,22 +12,40 @@ use crate::SetupEmitter;
 /// Sets the hostname and `/etc/hosts`, returning false when already configured.
 pub async fn configure_hostname(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
     let hostname = env.get("SENTRYUSB_HOSTNAME", "sentryusb");
+    if std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim() != hostname {
+        emitter.progress(&format!("Setting hostname to '{}'", hostname));
+    }
+    apply_hostname(&hostname).await
+}
+
+/// One DNS label: letters, digits and hyphens, 1 to 63 long, no hyphen at
+/// either end. What a name must be before it is applied outside a setup run.
+pub fn is_valid_hostname(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+/// Makes `hostname` the Pi's name now: `/etc/hostname`, the running system,
+/// `/etc/hosts`, and Avahi so `<name>.local` answers at once. Root must be
+/// writable. Returns false when it already has that name.
+pub async fn apply_hostname(hostname: &str) -> Result<bool> {
     let current = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
     let current = current.trim();
     if current == hostname {
         return Ok(false);
     }
 
-    emitter.progress(&format!("Setting hostname to '{}'", hostname));
     std::fs::write("/etc/hostname", format!("{}\n", hostname))?;
-    if sentryusb_shell::run("hostnamectl", &["set-hostname", &hostname]).await.is_err() {
-        sentryusb_shell::run("hostname", &[&hostname]).await?;
+    if sentryusb_shell::run("hostnamectl", &["set-hostname", hostname]).await.is_err() {
+        sentryusb_shell::run("hostname", &[hostname]).await?;
     }
 
     let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
     let new_hosts = if hosts.contains(current) && !current.is_empty() {
-        hosts.replace(current, &hostname)
-    } else if !hosts.contains(&hostname) {
+        hosts.replace(current, hostname)
+    } else if !hosts.contains(hostname) {
         format!("{}\n127.0.1.1\t{}\n", hosts.trim_end(), hostname)
     } else {
         hosts

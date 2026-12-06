@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
-import { SettingRow } from "@/components/settings/rows/SettingsRows"
+import { useState } from "react"
+import { RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { Pill } from "@/components/ui/Pill"
 import { Row } from "@/components/ui/StatusTile"
 import type { PiStatus } from "@/lib/api"
@@ -75,15 +76,48 @@ export function EthernetRow({ status }: { status: PiStatus | null }) {
   )
 }
 
-/** The name the Pi answers to on the network, as `<name>.local`. */
+/** A name the Pi can take: letters, digits and hyphens, no hyphen at either end. */
+function validHostname(name: string): boolean {
+  return /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)
+}
+
+/**
+ * The name the Pi answers to on the network, as `<name>.local`. Saved when
+ * the box is left, and the Pi takes the name at once, so this page then
+ * lives at the new address.
+ */
 export function HostnameRow() {
   const hostname = useSetting("SENTRYUSB_HOSTNAME")
+  const [typing, setTyping] = useState<string | null>(null)
+  /** The name this page just gave the Pi. */
+  const [renamed, setRenamed] = useState<string | null>(null)
+  const shown = typing ?? hostname.value
+  const bad = typing !== null && typing !== "" && !validHostname(typing)
+
+  function commit() {
+    if (typing === null) return
+    const next = typing.trim()
+    setTyping(null)
+    // An empty or invalid name is dropped: the box goes back to the saved one.
+    if (!validHostname(next) || next === hostname.value) return
+    hostname.set(next)
+    setRenamed(next)
+  }
+
   return (
-    <SettingRow id="hostname" settingKey="SENTRYUSB_HOSTNAME" label="Device hostname">
+    <SettingRow id="hostname" settingKey="SENTRYUSB_HOSTNAME" label="Device hostname"
+      below={bad ? <RowError>Letters, numbers and hyphens only.</RowError>
+        : renamed && renamed === hostname.value && (
+          <p className="t-sm text-slate-600">
+            Now at <a className="text-blue-400 hover:text-blue-300" href={`http://${renamed}.local`}>{renamed}.local</a>
+          </p>
+        )}>
       <span className="flex items-center gap-1.5">
-        <input type="text" aria-label="Device hostname" value={hostname.value} placeholder="sentryusb" disabled={!hostname.ready}
-          autoComplete="off" spellCheck={false} onChange={(event) => hostname.set(event.target.value)}
-          className={fieldClass(false, "w-[160px]")} />
+        <input type="text" aria-label="Device hostname" value={shown} placeholder="sentryusb" disabled={!hostname.ready}
+          autoComplete="off" spellCheck={false} aria-invalid={bad || undefined}
+          onChange={(event) => setTyping(event.target.value)} onBlur={commit}
+          onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur() }}
+          className={fieldClass(bad, "w-[160px]")} />
         <span className="t-xs">.local</span>
       </span>
     </SettingRow>

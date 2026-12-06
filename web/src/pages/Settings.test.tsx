@@ -335,3 +335,27 @@ test("a typed setting that saves at once is saved when its box is left, not on e
   assert.deepEqual(dom.writes, ["PUT /api/setup/config"])
   assert.equal(configDraft.getState().original.SNAPSHOT_INTERVAL, "1200")
 }))
+
+test("the hostname is checked, then saved at once when its box is left", async () => page(1400, async (dom) => {
+  await dom.render(settings("/settings?area=network"))
+  const box = dom.container.querySelector<HTMLInputElement>("input[aria-label='Device hostname']")!
+  const leave = async () => {
+    await act(async () => { box.dispatchEvent(new (dom.document.defaultView as unknown as { FocusEvent: typeof FocusEvent }).FocusEvent("focusout", { bubbles: true })) })
+    await dom.settle()
+  }
+
+  // A name the Pi could not take is flagged and never sent.
+  await dom.type(box, "my pi")
+  assert.ok(dom.text().includes("Letters, numbers and hyphens only."))
+  await leave()
+  assert.deepEqual(dom.writes, [])
+  assert.equal(box.value, "", "the box goes back to the saved name")
+
+  await dom.type(box, "garage-pi")
+  assert.deepEqual(dom.writes, [], "nothing is sent while typing")
+  await leave()
+  assert.deepEqual(dom.writes, ["PUT /api/setup/config"])
+  assert.equal(configDraft.getState().original.SENTRYUSB_HOSTNAME, "garage-pi")
+  assert.equal(dom.container.querySelector("[aria-label='Changes to apply']"), null, "no restart is needed")
+  assert.equal(dom.container.querySelector("a[href='http://garage-pi.local']")?.textContent, "garage-pi.local")
+}))

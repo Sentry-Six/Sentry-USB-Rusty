@@ -226,6 +226,7 @@ pub async fn save_setup_config(
     // without overwriting an explicit value.
     let body = mirror_archive_server(body);
 
+    let hostname = hostname_to_apply(&body, is_setup_finished());
     let config_path = sentryusb_config::find_config_path();
     let written = tokio::task::spawn_blocking(move || {
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
@@ -241,9 +242,39 @@ pub async fn save_setup_config(
         Ok(()) => {
             // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
             crate::integration::reload_setting(&s.auth);
+            apply_saved_hostname(hostname).await;
             crate::json_ok()
         }
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {}", e)),
+    }
+}
+
+/// The hostname a config save should apply at once: the saved name. None
+/// when no name is saved (a Pi renamed by hand keeps its name until a setup
+/// run), while the first setup is still to run (it sets the name itself),
+/// and for a name that is not a valid one, which is left for the user to
+/// correct.
+fn hostname_to_apply(body: &std::collections::HashMap<String, String>, setup_finished: bool) -> Option<String> {
+    if !setup_finished {
+        return None;
+    }
+    let name = body.get("SENTRYUSB_HOSTNAME").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+    sentryusb_setup::system::is_valid_hostname(name).then(|| name.to_string())
+}
+
+/// The hostname applies as soon as it is saved: the Pi answers at the new
+/// `<name>.local` without a restart. Nothing happens when it already has
+/// the name.
+async fn apply_saved_hostname(hostname: Option<String>) {
+    let Some(hostname) = hostname else { return };
+    if std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim() == hostname {
+        return;
+    }
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    match sentryusb_setup::system::apply_hostname(&hostname).await {
+        Ok(true) => info!("[setup] Hostname is now {hostname}"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("[setup] Could not apply hostname {hostname}: {e:#}"),
     }
 }
 
@@ -1356,6 +1387,23 @@ mod tests {
         let phases = dedup_phases("not json\n{\"id\":\"a\",\"label\":\"A\"}\n");
         assert_eq!(phases.len(), 1);
         assert_eq!(phases[0]["id"], "a");
+    }
+
+    #[test]
+    fn a_saved_hostname_applies_only_after_first_setup_and_only_when_valid() {
+        let body = |name: Option<&str>| -> std::collections::HashMap<String, String> {
+            name.map(|n| ("SENTRYUSB_HOSTNAME".to_string(), n.to_string())).into_iter().collect()
+        };
+        assert_eq!(hostname_to_apply(&body(Some("garage-pi")), true).as_deref(), Some("garage-pi"));
+        assert_eq!(hostname_to_apply(&body(Some(" garage-pi ")), true).as_deref(), Some("garage-pi"));
+        // No name saved: nothing to apply.
+        assert_eq!(hostname_to_apply(&body(None), true), None);
+        assert_eq!(hostname_to_apply(&body(Some("")), true), None);
+        // The first setup sets the name itself.
+        assert_eq!(hostname_to_apply(&body(Some("garage-pi")), false), None);
+        for bad in ["my pi", "pi.local", "-pi", "pi-", "pi_1", "pi;reboot", "$(reboot)", &"a".repeat(64)] {
+            assert_eq!(hostname_to_apply(&body(Some(bad)), true), None, "{bad}");
+        }
     }
 
     #[test]
