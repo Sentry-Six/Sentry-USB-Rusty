@@ -130,7 +130,7 @@ fn image_fs_type(file: &Path) -> Option<FsType> {
     if sector[510..512] != [0x55, 0xAA] {
         return None;
     }
-    let entry = sector[446..510].chunks_exact(16).find(|entry| entry[4] != 0)?;
+    let entry = sector[446..510].as_chunks::<16>().0.iter().find(|entry| entry[4] != 0)?;
     let start_lba = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
     if start_lba == 0 {
         return None;
