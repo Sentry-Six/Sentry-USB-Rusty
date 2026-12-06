@@ -8,13 +8,23 @@ fi
 
 if [ ! -L /sentryusb ]
 then
-  mount / -o remount,rw
-  rm -rf /sentryusb
   if [ -d /boot/firmware ] && findmnt --fstab /boot/firmware &> /dev/null
   then
-    ln -s /boot/firmware /sentryusb
+    _boot_dir=/boot/firmware
   else
-    ln -s /boot /sentryusb
+    _boot_dir=/boot
+  fi
+  # The installed binary may predate writable-root (first upgrade).
+  if [ -x /opt/sentryusb/sentryusb ] && /opt/sentryusb/sentryusb writable-root --help >/dev/null 2>&1
+  then
+    # Installed system: coordinate with every other writer, then relock.
+    /opt/sentryusb/sentryusb writable-root -- sh -c \
+      "rm -rf /sentryusb && ln -s $_boot_dir /sentryusb"
+  else
+    # Image build or first install: nothing else is running yet.
+    mount / -o remount,rw
+    rm -rf /sentryusb
+    ln -s "$_boot_dir" /sentryusb
   fi
 fi
 

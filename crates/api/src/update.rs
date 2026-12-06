@@ -413,9 +413,11 @@ async fn self_update(
         "update_status",
         serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}),
     );
-    let _ = sentryusb_shell::run("/root/bin/remountfs_rw", &[]).await;
-    let _ = sentryusb_shell::run("mount", &["-o", "remount,rw", "/"]).await;
-    let _ = sentryusb_shell::run("mount", &["/", "-o", "remount,rw"]).await;
+    // Writable until this function returns, whether it installed or failed.
+    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    if !rw.is_held() {
+        anyhow::bail!("Couldn't make the filesystem writable for the update. {UNCHANGED}");
+    }
 
     // Same-filesystem staging makes the final rename atomic across power loss.
     sentryusb_shell::run("mkdir", &["-p", "/opt/sentryusb"]).await?;

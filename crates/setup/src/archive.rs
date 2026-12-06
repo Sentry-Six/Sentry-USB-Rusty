@@ -249,9 +249,7 @@ where
     let had_usable_private_key = sentryusb_tesla_ble::keys::key_is_usable(&private_key);
 
     // Persist keys on read-only-root installations.
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     if sentryusb_shell::run("dpkg", &["-s", "bluez"]).await.is_err() {
         progress("Installing bluez...");
@@ -387,32 +385,8 @@ pub async fn ensure_rclone_config_on_mutable() -> Result<()> {
     }
 
     // Preserve the caller's root mount mode across a standalone migration.
-    let was_ro = root_mounted_readonly();
-    let _ = std::process::Command::new("bash")
-        .args([
-            "-c",
-            "/root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true",
-        ])
-        .status();
-
-    let result = migrate_rclone_config(link, target);
-
-    if was_ro {
-        let _ = std::process::Command::new("sh")
-            .args(["-c", "mount -o remount,ro / 2>/dev/null || true"])
-            .status();
-    }
-    result
-}
-
-fn root_mounted_readonly() -> bool {
-    std::process::Command::new("findmnt")
-        .args(["-no", "OPTIONS", "/"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|opts| opts.trim().split(',').any(|o| o == "ro"))
-        .unwrap_or(false)
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    migrate_rclone_config(link, target)
 }
 
 /// Migrates absent, real-directory, partial, and incorrect-symlink states.

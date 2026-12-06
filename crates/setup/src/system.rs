@@ -614,15 +614,8 @@ pub async fn ensure_timezone_resolved() {
     if current_timezone().as_deref() == Some(tz.as_str()) {
         return;
     }
-    // Remount only for the persistent timezone write.
-    let _ = sentryusb_shell::run(
-        "sh",
-        &[
-            "-c",
-            "/root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true",
-        ],
-    )
-    .await;
+    // Writable only for the persistent timezone write.
+    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
     if sentryusb_shell::run("timedatectl", &["set-timezone", &tz])
         .await
         .is_ok()
@@ -630,7 +623,7 @@ pub async fn ensure_timezone_resolved() {
         let _ = std::fs::write("/etc/timezone", format!("{}\n", tz));
         tracing::info!("timezone (auto) resolved on boot: {}", tz);
     }
-    let _ = sentryusb_shell::run("sh", &["-c", "mount -o remount,ro / 2>/dev/null || true"]).await;
+    drop(rw);
 }
 
 /// Translates legacy tzdata aliases to canonical IANA names.

@@ -104,9 +104,7 @@ fn read_setup_failure() -> Option<SetupFailure> {
 }
 
 fn write_setup_failure(f: &SetupFailure) {
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     let _ = std::fs::write(SETUP_ERROR_MARKER, f.to_json().to_string());
 }
 
@@ -202,14 +200,18 @@ pub async fn save_setup_config(
     State(s): State<AppState>,
     Json(body): Json<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let _ = sentryusb_shell::run("mount", &["/", "-o", "remount,rw"]).await;
-
     // Archive reachability probes consume ARCHIVE_SERVER; derive it for rsync
     // without overwriting an explicit value.
     let body = mirror_archive_server(body);
 
     let config_path = sentryusb_config::find_config_path();
-    match sentryusb_config::write_file(config_path, &body) {
+    let written = tokio::task::spawn_blocking(move || {
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        sentryusb_config::write_file(config_path, &body)
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("config write task failed: {e}")));
+    match written {
         Ok(()) => {
             // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
             crate::integration::reload_setting(&s.auth);
@@ -255,6 +257,20 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
     }
 
     tokio::spawn(async move {
+        // Setup writes everywhere; a settings save finishing meanwhile must
+        // not make root read-only under it. Held through the failure record
+        // and its log line below, released when this task ends.
+        let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        if !rw.is_held() {
+            SETUP_RUNNING.store(false, Ordering::SeqCst);
+            tracing::error!("[setup] Not starting: the filesystem could not be made writable safely");
+            hub.broadcast("setup", &serde_json::json!({
+                "status": "error",
+                "error": "The filesystem could not be made writable. Restart the Pi and try again.",
+                "kind": "transient",
+            }));
+            return;
+        }
         // A new attempt supersedes the prior failure.
         clear_setup_failure();
         hub.broadcast("setup_status", &serde_json::json!({"status": "running"}));
@@ -370,6 +386,9 @@ async fn ensure_mount_helper(
         "archive_test_status",
         &serde_json::json!({ "stage": "installing", "package": pkg }),
     );
+    // apt writes under /usr and /var on the root filesystem; read-only again
+    // when this returns.
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     // Wait for concurrent setup package work; bound the shell beyond apt's lock wait.
     sentryusb_shell::run_with_timeout(
         std::time::Duration::from_secs(240),

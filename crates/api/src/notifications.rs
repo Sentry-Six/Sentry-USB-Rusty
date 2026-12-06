@@ -94,9 +94,7 @@ fn get_or_create_credentials() -> Option<&'static NotificationCredentials> {
     let new = NotificationCredentials { device_id, device_secret };
 
     // Persist credentials on the normally read-only root filesystem.
-    let _ = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     if let Some(dir) = Path::new(CREDENTIALS_PATH).parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
@@ -164,9 +162,7 @@ async fn auto_enable_mobile_push_in_config() {
             return;
         }
         active.insert("MOBILE_PUSH_ENABLED".to_string(), "true".to_string());
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         match sentryusb_config::write_file(config_path, &active) {
             Ok(()) => info!("[notifications] Auto-enabled MOBILE_PUSH_ENABLED in config"),
             Err(e) => warn!("[notifications] Failed to enable MOBILE_PUSH_ENABLED in config: {}", e),

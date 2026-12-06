@@ -416,7 +416,8 @@ async fn run_install(hub: &sentryusb_ws::Hub, fw_path: &Path) -> anyhow::Result<
     }
 
     set_state(hub, "running", "backup", 45, "Backing up current firmware…");
-    let _ = sentryusb_shell::run("mount", &["-o", "remount,rw", "/"]).await;
+    // Writable for the backup and the install only, not the radio reload.
+    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
     std::fs::create_dir_all(BACKUP_DIR)?;
     let stock = format!("{}/stock.bin", BACKUP_DIR);
     // Only ever capture the *original* image, so repeated runs can't overwrite
@@ -431,6 +432,7 @@ async fn run_install(hub: &sentryusb_ws::Hub, fw_path: &Path) -> anyhow::Result<
     let pinned = pin_firmware(fw_path).await;
     std::fs::write(fw_path, &bytes)?;
     let _ = sentryusb_shell::run("sync", &[]).await;
+    drop(rw);
     if !pinned {
         warn!("[wifi-fw] firmware installed but not pinned — a package upgrade may revert it");
     }
@@ -469,9 +471,12 @@ async fn run_install(hub: &sentryusb_ws::Hub, fw_path: &Path) -> anyhow::Result<
         90,
         "Wi-Fi did not return — restoring previous firmware…",
     );
-    unpin_firmware(fw_path).await;
-    std::fs::copy(&stock, fw_path)?;
-    let _ = sentryusb_shell::run("sync", &[]).await;
+    {
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+        unpin_firmware(fw_path).await;
+        std::fs::copy(&stock, fw_path)?;
+        let _ = sentryusb_shell::run("sync", &[]).await;
+    }
     let _ = reload_radio().await;
     let recovered = wait_for_wifi().await;
     set_state(
@@ -564,12 +569,15 @@ pub async fn rollback(State(s): State<AppState>) -> (StatusCode, Json<serde_json
             40,
             "Restoring the previous firmware…",
         );
-        let _ = sentryusb_shell::run("mount", &["-o", "remount,rw", "/"]).await;
-        // Hand the path back to dpkg before restoring, so future upgrades of
-        // firmware-brcm80211 manage this file normally again.
-        unpin_firmware(&fw_path).await;
-        let ok = std::fs::copy(&stock, &fw_path).is_ok();
-        let _ = sentryusb_shell::run("sync", &[]).await;
+        let ok = {
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            // Hand the path back to dpkg before restoring, so future upgrades of
+            // firmware-brcm80211 manage this file normally again.
+            unpin_firmware(&fw_path).await;
+            let ok = std::fs::copy(&stock, &fw_path).is_ok();
+            let _ = sentryusb_shell::run("sync", &[]).await;
+            ok
+        };
         if ok {
             set_state(&hub, "running", "reload", 70, "Reloading the Wi-Fi radio…");
             let _ = reload_radio().await;
