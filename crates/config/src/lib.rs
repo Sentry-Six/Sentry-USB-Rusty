@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
+pub mod rootfs;
+
 /// Configuration variables as key-value pairs.
 pub type SetupConfig = HashMap<String, String>;
 

@@ -58,6 +58,12 @@ enum Command {
     },
     /// Restore LED triggers after an abnormal server exit (systemd cleanup).
     StatusLedRestore,
+    /// Run one command with root and boot writable, then put back whichever
+    /// was read-only, coordinated with every other writer on the Pi.
+    WritableRoot {
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Refresh only bundled archive scripts; does not restart services or run setup.
     RefreshArchiveScripts {
         #[arg(long, default_value = "/root/bin")]
@@ -625,7 +631,19 @@ async fn run_subcommand(cmd: Command) -> i32 {
             }
         }
         Command::StatusLedRestore => { sentryusb_status_led::restore(); 0 }
+        Command::WritableRoot { command } => {
+            let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+            if !rw.is_held() {
+                eprintln!("writable-root: could not make the filesystem writable safely; not running {}", command[0]);
+                return 75;
+            }
+            match std::process::Command::new(&command[0]).args(&command[1..]).status() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(error) => { eprintln!("writable-root: {}: {error}", command[0]); 127 }
+            }
+        }
         Command::RefreshArchiveScripts { directory } => {
+            let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             let result = sentryusb_setup::archive_runtime::refresh_configured(&directory);
             match result {
                 Ok(()) => 0,

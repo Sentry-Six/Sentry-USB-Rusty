@@ -13,6 +13,8 @@ Or via systemd: sentryusb-ble.service
 """
 
 import base64
+import contextlib
+import fcntl
 import dbus
 import dbus.exceptions
 import dbus.mainloop.glib
@@ -100,9 +102,10 @@ def maybe_install_dbus_policy():
         return
     log.warning('D-Bus policy missing — auto-installing and restarting daemon')
     try:
-        os.makedirs('/etc/dbus-1/system.d', exist_ok=True)
-        with open(_DBUS_POLICY_PATH, 'w') as f:
-            f.write(_DBUS_POLICY_XML)
+        with writable_root():
+            os.makedirs('/etc/dbus-1/system.d', exist_ok=True)
+            with open(_DBUS_POLICY_PATH, 'w') as f:
+                f.write(_DBUS_POLICY_XML)
         subprocess.run(['systemctl', 'reload', 'dbus'], timeout=10, check=False)
         import time; time.sleep(1)  # give dbus-daemon a moment to re-read config
         log.info('D-Bus policy installed — re-execing to claim com.sentryusb.ble')
@@ -201,9 +204,155 @@ def load_pin():
         return None
 
 
-def remount_root_rw():
-    """Root filesystem is read-only at runtime — remount rw before writing."""
-    subprocess.run(['/root/bin/remountfs_rw'], capture_output=True, timeout=5)
+# Same protocol as sentryusb_config::rootfs (see there): the last writer in
+# any process restores read-only, and only what was read-only before.
+ROOTFS_LOCK = '/run/sentryusb-rootfs.lock'
+ROOTFS_HOLDERS = '/run/sentryusb-rootfs.holders'
+ROOTFS_STATE = '/run/sentryusb-rootfs.state'
+ROOTFS_BOOT_CANDIDATES = ('/sentryusb', '/teslausb', '/boot/firmware', '/boot')
+
+
+def _proc_mounts():
+    try:
+        with open('/proc/self/mounts') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def _remount(mount_point, read_only):
+    """True when the remount worked."""
+    try:
+        if read_only:
+            subprocess.run(['sync', '-f', mount_point], capture_output=True, timeout=30)
+        r = subprocess.run(['mount', '-o', 'remount,ro' if read_only else 'remount,rw', mount_point],
+                           capture_output=True, timeout=30)
+        ok = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok:
+        log.warning(f'could not make {mount_point} {"read-only" if read_only else "writable"}')
+    return ok
+
+
+def _write_restore(left_root, left_boot):
+    tmp = ROOTFS_STATE + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write(f"root={'ro' if left_root else 'rw'}\nboot={left_boot or ''}\n")
+    os.replace(tmp, ROOTFS_STATE)
+
+
+def _mount_options(mounts, mount_point):
+    for line in reversed(mounts.splitlines()):
+        f = line.split()
+        if len(f) >= 4 and f[1] == mount_point:
+            return f[3]
+    return None
+
+
+def _read_only(mounts, mount_point):
+    opts = _mount_options(mounts, mount_point)
+    return opts is not None and 'ro' in opts.split(',')
+
+
+def _boot_mount(mounts):
+    for c in ROOTFS_BOOT_CANDIDATES:
+        p = os.path.realpath(c)
+        if os.path.exists(c) and p != '/' and _mount_options(mounts, p) is not None:
+            return p
+    return None
+
+
+def _decode_restore(text):
+    root, boot = False, None
+    for line in text.splitlines():
+        k, _, v = line.partition('=')
+        if k == 'root':
+            root = v == 'ro'
+        elif k == 'boot' and v:
+            boot = v
+    return root, boot
+
+
+@contextlib.contextmanager
+def writable_root():
+    """Root and boot stay writable inside the block; read-only comes back
+    after the last writer in any process leaves."""
+    try:
+        lock = open(ROOTFS_LOCK, 'a+')
+    except OSError:
+        lock = None
+    try:
+        holder = open(ROOTFS_HOLDERS, 'a+') if lock else None
+    except OSError:
+        holder = None
+    if holder is None:
+        # Fail closed, as sentryusb_config::rootfs does: unlocking without a
+        # way to relock is the bug this guard fixes. The write fails instead.
+        if lock:
+            lock.close()
+        log.warning('rootfs lock files unavailable; leaving the filesystem as it is')
+        yield
+        return
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as e:
+        lock.close()
+        holder.close()
+        log.warning(f'could not take the rootfs lock ({e}); leaving the filesystem as it is')
+        yield
+        return
+    try:
+        try:
+            mounts = _proc_mounts()
+            boot = _boot_mount(mounts)
+            recorded = os.path.exists(ROOTFS_STATE)
+            if not recorded:
+                # Recorded before remounting, so a crash in between keeps it.
+                try:
+                    _write_restore(_read_only(mounts, '/'), boot if boot and _read_only(mounts, boot) else None)
+                    recorded = True
+                except OSError as e:
+                    # Without a record nobody could restore: fail closed.
+                    log.warning(f'could not record the read-only state ({e}); leaving the filesystem as it is')
+            if recorded:
+                # Registered as a holder before anything is unlocked.
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                for mp in ['/'] + ([boot] if boot else []):
+                    if _read_only(mounts, mp):
+                        _remount(mp, False)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            holder.close()
+            with open(ROOTFS_HOLDERS, 'a+') as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass  # another writer is still inside; it restores
+                else:
+                    try:
+                        with open(ROOTFS_STATE) as f:
+                            root, boot = _decode_restore(f.read())
+                    except FileNotFoundError:
+                        root, boot = False, None
+                    # Boot first: it may be mounted under /.
+                    left_boot = boot and not _remount(boot, True)
+                    left_root = root and not _remount('/', True)
+                    if left_root or left_boot:
+                        pass  # keep the whole record; the next writer relocks all of it
+                    else:
+                        try:
+                            os.remove(ROOTFS_STATE)
+                        except FileNotFoundError:
+                            pass
+        except OSError as e:
+            log.warning(f'read-only restore failed: {e}')
+        finally:
+            lock.close()
 
 
 def write_private_file(path, text):
@@ -228,19 +377,19 @@ def save_pin_binding(creds):
 def save_pin(pin, creds):
     """Save a new BLE passcode, bound to the web login `creds` it was
     claimed under."""
-    remount_root_rw()
-    os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
-    # Binding first: a crash between the two writes leaves the Pi
-    # unclaimed with a stale binding, which the next claim overwrites.
-    save_pin_binding(creds)
-    with open(PIN_FILE, 'w') as f:
-        f.write(pin)
-    # Also write to boot partition for easy reset
-    try:
-        with open(BOOT_PIN_FILE, 'w') as f:
+    with writable_root():
+        os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
+        # Binding first: a crash between the two writes leaves the Pi
+        # unclaimed with a stale binding, which the next claim overwrites.
+        save_pin_binding(creds)
+        with open(PIN_FILE, 'w') as f:
             f.write(pin)
-    except Exception:
-        pass
+        # Also write to boot partition for easy reset
+        try:
+            with open(BOOT_PIN_FILE, 'w') as f:
+                f.write(pin)
+        except Exception:
+            pass
     log.info(f'BLE passcode set (length={len(pin)})')
 
 
@@ -248,17 +397,14 @@ def reset_claim(reason):
     """Forget the BLE claim: the PIN, its binding, and every authenticated
     peer. Claiming again needs the current web login."""
     authenticated_peers.clear()
-    try:
-        remount_root_rw()
-    except Exception as e:
-        log.error(f'BLE claim reset: remount failed: {e}')
-    for path in (PIN_FILE, BOOT_PIN_FILE, PIN_BINDING_FILE):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            log.error(f'BLE claim reset: could not remove {path}: {e}')
+    with writable_root():
+        for path in (PIN_FILE, BOOT_PIN_FILE, PIN_BINDING_FILE):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.error(f'BLE claim reset: could not remove {path}: {e}')
     log.warning(f'BLE claim reset: {reason}')
 
 
@@ -293,8 +439,8 @@ def enforce_web_auth_binding():
         if not _legacy_binding_attempted:
             _legacy_binding_attempted = True
             try:
-                remount_root_rw()
-                save_pin_binding(creds)
+                with writable_root():
+                    save_pin_binding(creds)
                 log.info('BLE claim bound to the current web login')
             except Exception as e:
                 log.error(f'Could not bind existing BLE claim: {e}')
@@ -666,13 +812,12 @@ def update_avahi_service_name(name):
                     return
         except FileNotFoundError:
             pass
-        # Root filesystem is read-only at runtime — remount rw before writing.
-        subprocess.run(['/root/bin/remountfs_rw'], capture_output=True, timeout=5)
-        os.makedirs(os.path.dirname(AVAHI_SERVICE_PATH), exist_ok=True)
-        tmp = AVAHI_SERVICE_PATH + '.tmp'
-        with open(tmp, 'w') as f:
-            f.write(service_xml)
-        os.replace(tmp, AVAHI_SERVICE_PATH)
+        with writable_root():
+            os.makedirs(os.path.dirname(AVAHI_SERVICE_PATH), exist_ok=True)
+            tmp = AVAHI_SERVICE_PATH + '.tmp'
+            with open(tmp, 'w') as f:
+                f.write(service_xml)
+            os.replace(tmp, AVAHI_SERVICE_PATH)
         # Restart avahi to pick up the change
         subprocess.run(['systemctl', 'restart', 'avahi-daemon'],
                        capture_output=True, timeout=10)
@@ -731,24 +876,24 @@ def configure_wifi(ssid, password, hostname=None):
     """Configure WiFi via NetworkManager and optionally set hostname."""
     result = {'connected': False, 'ip': '', 'error': ''}
     try:
-        # Set hostname if provided (needs rw filesystem)
-        if hostname:
-            subprocess.run(['/root/bin/remountfs_rw'], capture_output=True, timeout=5)
-            subprocess.run(['hostnamectl', 'set-hostname', hostname], capture_output=True, timeout=5)
-
-        # Delete any stale connection profile for this SSID — avoids
-        # "802-11-wireless-security.key-mgmt: property is missing" errors
-        # when a previous connection attempt left a broken profile.
-        subprocess.run(['nmcli', 'connection', 'delete', ssid],
-                       capture_output=True, timeout=5)
-
-        # Connect via NetworkManager
         cmd = ['nmcli', 'device', 'wifi', 'connect', ssid]
         if password:
             cmd += ['password', password]
-        connect_result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30
-        )
+        # The hostname and NetworkManager's saved profile both live on root.
+        with writable_root():
+            if hostname:
+                subprocess.run(['hostnamectl', 'set-hostname', hostname], capture_output=True, timeout=5)
+
+            # Delete any stale connection profile for this SSID — avoids
+            # "802-11-wireless-security.key-mgmt: property is missing" errors
+            # when a previous connection attempt left a broken profile.
+            subprocess.run(['nmcli', 'connection', 'delete', ssid],
+                           capture_output=True, timeout=5)
+
+            # Connect via NetworkManager
+            connect_result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=30
+            )
         if connect_result.returncode != 0:
             err_msg = connect_result.stderr.strip() or connect_result.stdout.strip()
             result['error'] = err_msg or 'nmcli connect failed'

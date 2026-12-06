@@ -266,19 +266,14 @@ pub async fn ble_pair(State(s): State<AppState>, body: String) -> (StatusCode, J
     (StatusCode::OK, Json(serde_json::json!({"status": "pairing_started"})))
 }
 
-/// Remounts the protected root filesystem before persistent writes.
-fn remount_root_rw() {
-    if let Err(e) = std::process::Command::new("bash")
-        .args(["-c", "/root/bin/remountfs_rw"])
-        .status()
-    {
-        tracing::warn!("remountfs_rw failed to run: {e}");
-    }
+/// Keeps the protected root filesystem writable while the guard is held.
+fn remount_root_rw() -> sentryusb_config::rootfs::WritableRoot {
+    sentryusb_config::rootfs::WritableRoot::acquire()
 }
 
 /// Persists pairing state on the read-only-root image after remounting.
 fn set_ble_paired_marker(paired: bool) {
-    remount_root_rw();
+    let _rw = remount_root_rw();
     // Missing markers are already unpaired.
     let ignore_missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     if paired {
@@ -304,7 +299,7 @@ pub async fn ble_reset_pair(State(_s): State<AppState>) -> (StatusCode, Json<ser
     let removed = remove_phone_bonds().await;
 
     // Clear the app PIN so a fresh claim can succeed.
-    remount_root_rw();
+    let rw = remount_root_rw();
     let mut pin_cleared = false;
     for p in ["/root/.sentryusb/ble-pin", "/boot/firmware/BLE_PIN"] {
         match std::fs::remove_file(p) {
@@ -319,6 +314,7 @@ pub async fn ble_reset_pair(State(_s): State<AppState>) -> (StatusCode, Json<ser
             tracing::warn!("ble-reset: failed to remove web login binding: {e}");
         }
     }
+    drop(rw);
 
     // Restart only the phone-facing GATT server.
     let restarted = sentryusb_shell::run_with_timeout(
@@ -694,12 +690,7 @@ pub async fn get_ssh_pubkey(State(_s): State<AppState>) -> impl IntoResponse {
 
 /// POST /api/system/ssh-keygen
 pub async fn generate_ssh_key(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    // Remount protected images; retain a fallback for development images.
-    let _ = sentryusb_shell::run(
-        "bash",
-        &["-c", "/root/bin/remountfs_rw 2>/dev/null || mount -o remount,rw / 2>/dev/null || true"],
-    )
-    .await;
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
 
     let key_path = "/root/.ssh/id_ed25519";
     let _ = std::fs::remove_file(key_path);

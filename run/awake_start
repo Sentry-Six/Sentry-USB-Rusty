@@ -194,11 +194,17 @@ else
     fi
     if [ -n "$_suffix" ]; then
       _url="https://github.com/Sentry-Six/Sentry-USB-Rusty/releases/latest/download/sentryusb-ble-action-${_suffix}"
-      mkdir -p /root/bin
       if curl -fsSL --max-time 60 "$_url" -o /tmp/sentryusb-ble-action.fetch; then
         chmod +x /tmp/sentryusb-ble-action.fetch
-        mv /tmp/sentryusb-ble-action.fetch /root/bin/sentryusb-ble-action
-        log "Tesla BLE: Successfully fetched sentryusb-ble-action from $_url"
+        # Root is read-only at rest; writable just for the install.
+        if /opt/sentryusb/sentryusb writable-root -- sh -c \
+          'mkdir -p /root/bin && mv /tmp/sentryusb-ble-action.fetch /root/bin/sentryusb-ble-action'
+        then
+          log "Tesla BLE: Successfully fetched sentryusb-ble-action from $_url"
+        else
+          log "Tesla BLE: could not install sentryusb-ble-action"
+          rm -f /tmp/sentryusb-ble-action.fetch
+        fi
       else
         log "Tesla BLE: Failed to fetch sentryusb-ble-action from $_url — keep-awake BLE calls will continue to fail. Re-run the in-app update or wget the binary manually."
         rm -f /tmp/sentryusb-ble-action.fetch

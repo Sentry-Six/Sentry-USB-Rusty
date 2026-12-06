@@ -6,6 +6,8 @@ use crate::update_attempt::{self, Attempt};
 pub(super) struct Staged {
     files: Vec<(PathBuf, PathBuf)>,
     binary: PathBuf,
+    // Last, so Drop's cleanup below still runs while root is writable.
+    _rw: sentryusb_config::rootfs::WritableRoot,
 }
 
 impl Drop for Staged {
@@ -102,7 +104,10 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
         .map_err(|e| anyhow::anyhow!("Couldn't read release {} from GitHub: {}", a.target, e.sentence()))?;
     ensure!(!release.draft && !release.prerelease && release.tag == a.target,
         "Selected release is no longer a published stable release");
-    sentryusb_shell::run("/root/bin/remountfs_rw", &[]).await?;
+    // Writable for as long as the staged update exists; dropped on failure,
+    // cancel, or after the commit.
+    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
+    ensure!(rw.is_held(), "Could not make the filesystem writable for the update");
     let free = sentryusb_shell::run("df", &["-Pk", "/opt/sentryusb"]).await?;
     let available = free.lines().nth(1).and_then(|l| l.split_whitespace().nth(3))
         .and_then(|v| v.parse::<u64>().ok()).context("Could not check update free space")?;
@@ -150,7 +155,7 @@ pub(super) async fn stage(hub: &sentryusb_ws::Hub, a: &Attempt) -> Result<Staged
     std::fs::File::open(&version)?.sync_all()?;
     files.push((version, PathBuf::from("/opt/sentryusb/version")));
     stage_archive_runtime(&dir, Path::new("/root/bin"), &a.id, system, &mut files)?;
-    Ok(Staged { files, binary })
+    Ok(Staged { files, binary, _rw: rw })
 }
 
 fn stage_archive_runtime(

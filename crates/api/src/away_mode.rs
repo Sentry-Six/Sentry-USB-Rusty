@@ -159,8 +159,7 @@ async fn detect_sta_channel() -> Option<(u32, &'static str)> {
 
 /// Updates hostapd to match the station channel before bringing up `ap0`.
 fn update_hostapd_channel(channel: u32, hw_mode: &str) -> Result<(), String> {
-    // The helper is safe when root is already writable.
-    let _ = std::process::Command::new("/root/bin/remountfs_rw").status();
+    let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
     let content = std::fs::read_to_string(HOSTAPD_CONF)
         .map_err(|e| format!("read {}: {}", HOSTAPD_CONF, e))?;
     let mut new = String::new();
@@ -1228,9 +1227,7 @@ pub async fn set_mode(
             "AWAY_MODE_AUTO_ENABLED".to_string(),
             if want_auto { "yes" } else { "no" }.to_string(),
         );
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })
@@ -1345,9 +1342,7 @@ pub async fn config_set(
             let r = r.clamp(20.0, 2000.0).round() as i64;
             active.insert("AWAY_MODE_HOME_RADIUS_M".to_string(), r.to_string());
         }
-        let _ = std::process::Command::new("bash")
-            .args(["-c", "/root/bin/remountfs_rw"])
-            .status();
+        let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         sentryusb_config::write_file(config_path, &active)?;
         Ok(())
     })
