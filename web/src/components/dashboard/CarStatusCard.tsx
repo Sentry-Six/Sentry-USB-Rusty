@@ -276,7 +276,7 @@ export function CarStatusCard({
               {healthPresentation.guidance}
               {healthPresentation.repairRequired && (
                 <Link
-                  to="/settings?tab=Car%20%26%20Network"
+                  to="/settings?area=car"
                   className="ml-1 whitespace-nowrap font-medium text-rose-300 hover:text-rose-200"
                 >
                   Open settings <ChevronRightIcon className="inline h-3 w-3" />

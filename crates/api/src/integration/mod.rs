@@ -50,7 +50,7 @@ pub const STATUS_PATH: &str = "/api/integration/v1/status";
 pub const CHECK_UPDATE_PATH: &str = "/api/integration/v1/check-update";
 
 pub const TURNED_OFF: &str = "The Home Assistant integration is turned off on this Sentry USB. \
-     Turn it on in Settings > System > Setup Wizard > Security.";
+     Turn it on in Settings > Integrations.";
 const KEY_MISSING: &str = "An access key is needed. Sign in to this Sentry USB from Home Assistant.";
 const KEY_WRONG: &str = "This access key is not valid any more. Sign in to this Sentry USB again from Home Assistant.";
 const NOT_READY: &str = "This Sentry USB's storage isn't ready yet. Try again in a moment.";

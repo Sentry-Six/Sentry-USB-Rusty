@@ -160,7 +160,7 @@ export function NetworkStep({ data, onChange, onBatchChange }: StepProps) {
             </div>
 
             {/* Away Mode acknowledgement — informational only. The actual
-                geofence setup lives in Settings → Car & Network. */}
+                geofence setup lives in Settings → Network & remote access. */}
             <div className="mt-3 rounded-lg border border-blue-500/20 bg-blue-500/5 p-3">
               <div className="flex items-start gap-2.5">
                 <InfoIcon className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />
@@ -168,7 +168,7 @@ export function NetworkStep({ data, onChange, onBatchChange }: StepProps) {
                   <p className="font-medium text-slate-200">Away Mode has two modes</p>
                   <p className="mt-1">
                     Configure it later in{" "}
-                    <span className="font-medium text-slate-300">Settings → Car &amp; Network</span>:
+                    <span className="font-medium text-slate-300">Settings → Network &amp; remote access</span>:
                   </p>
                   <ul className="mt-1 list-disc space-y-1 pl-4">
                     <li>

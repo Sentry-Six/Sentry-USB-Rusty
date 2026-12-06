@@ -25,7 +25,7 @@ export function ConnectionBanner() {
             Settings.
           </p>
           <div className="flex gap-3">
-            <Link to="/settings?tab=System" className="inline-block text-xs underline">
+            <Link to="/settings?area=footage" className="inline-block text-xs underline">
               Open Repair Storage
             </Link>
             <Link to="/logs?tab=diagnostics" className="inline-block text-xs underline">

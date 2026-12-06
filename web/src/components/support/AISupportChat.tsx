@@ -31,6 +31,7 @@ import type {
   SupportTransport,
   SupportUiAction,
 } from "@/api/support"
+import { LOCAL_UI_ACTIONS } from "./uiActions"
 
 const DISCORD_URL = "https://discord.gg/9QZEzVwdnt"
 const DEFAULT_STORAGE_KEY = "sentryusb_ai_support_conversation"
@@ -71,129 +72,6 @@ type UiActionViewState = {
   phase: "idle" | "working" | "success" | "error"
   detail?: string
   requiresReboot?: boolean
-}
-
-const LOCAL_UI_ACTIONS: Record<string, {
-  kind: "navigate" | "setting" | "operation"
-  label: string
-  path?: string
-  endpoint?: string
-  confirmation?: string
-}> = {
-  "open-dashboard": { kind: "navigate", label: "Open Dashboard", path: "/" },
-  "open-viewer": { kind: "navigate", label: "Open Viewer", path: "/viewer" },
-  "open-files": { kind: "navigate", label: "Open Files", path: "/files" },
-  "open-snapshots": { kind: "navigate", label: "Open Snapshots", path: "/snapshots" },
-  "open-drives": { kind: "navigate", label: "Open Drives", path: "/drives" },
-  "open-charging": { kind: "navigate", label: "Open Charging", path: "/charging" },
-  "open-safety-score": { kind: "navigate", label: "Open Safety Score", path: "/safety" },
-  "open-fsd-analytics": { kind: "navigate", label: "Open FSD Analytics", path: "/fsd" },
-  "open-community": { kind: "navigate", label: "Open Community", path: "/community" },
-  "open-lock-chimes": { kind: "navigate", label: "Open Lock Chimes", path: "/community?view=chimes" },
-  "open-notifications": { kind: "navigate", label: "Open Notifications", path: "/notifications" },
-  "open-terminal": { kind: "navigate", label: "Open Terminal", path: "/terminal" },
-  "open-archiveloop-log": {
-    kind: "navigate", label: "Open Archiveloop log", path: "/logs?tab=archiveloop",
-  },
-  "open-bluetooth-log": {
-    kind: "navigate", label: "Open Bluetooth log", path: "/logs?tab=bluetooth",
-  },
-  "open-setup-log": { kind: "navigate", label: "Open Setup log", path: "/logs?tab=setup" },
-  "open-diagnostics-log": {
-    kind: "navigate", label: "Open Diagnostics", path: "/logs?tab=diagnostics",
-  },
-  "open-device-settings": {
-    kind: "navigate", label: "Open Device settings", path: "/settings?tab=Device",
-  },
-  "open-car-network-settings": {
-    kind: "navigate", label: "Open Car & Network settings", path: "/settings?tab=Car+%26+Network",
-  },
-  "open-travel-mode": {
-    kind: "navigate", label: "Open Travel Mode", path: "/settings?tab=Car+%26+Network&travel=1",
-  },
-  "open-notifications-settings": {
-    kind: "navigate", label: "Open Notifications & Community", path: "/settings?tab=Notifications+%26+Community",
-  },
-  "open-system-settings": {
-    kind: "navigate", label: "Open System settings", path: "/settings?tab=System",
-  },
-  "open-archive-settings": {
-    kind: "navigate", label: "Open Archive settings", path: "/settings?tab=System&wizard=archive",
-  },
-  "open-welcome-setup": {
-    kind: "navigate", label: "Open Setup Wizard welcome", path: "/settings?tab=System&wizard=welcome",
-  },
-  "open-privacy-setup": {
-    kind: "navigate", label: "Open Privacy setup", path: "/settings?tab=System&wizard=privacy",
-  },
-  "open-network-setup": {
-    kind: "navigate", label: "Open Network setup", path: "/settings?tab=System&wizard=network",
-  },
-  "open-storage-setup": {
-    kind: "navigate", label: "Open Storage setup", path: "/settings?tab=System&wizard=storage",
-  },
-  "open-community-setup": {
-    kind: "navigate", label: "Open Community setup", path: "/settings?tab=System&wizard=community",
-  },
-  "open-keep-awake-setup": {
-    kind: "navigate", label: "Open Keep Awake setup", path: "/settings?tab=System&wizard=keepawake",
-  },
-  "open-notifications-setup": {
-    kind: "navigate", label: "Open Notifications setup", path: "/settings?tab=System&wizard=notifications",
-  },
-  "open-security-setup": {
-    kind: "navigate", label: "Open Security setup", path: "/settings?tab=System&wizard=security",
-  },
-  "open-advanced-setup": {
-    kind: "navigate", label: "Open Advanced setup", path: "/settings?tab=System&wizard=advanced",
-  },
-  "open-review-setup": {
-    kind: "navigate", label: "Open Setup review", path: "/settings?tab=System&wizard=review",
-  },
-  "run-archive-sync": {
-    kind: "operation",
-    label: "Run Archive Sync",
-    endpoint: "/api/system/trigger-sync",
-    confirmation: "Trigger Archive Sync now? This starts a local archive cycle using your current archive configuration.",
-  },
-  "set-archive-sentry-without-recent": {
-    kind: "setting",
-    label: "Use Sentry Clips, not Recent Clips",
-    confirmation:
-      "Enable Sentry Clips archiving and disable Recent Clips archiving? Saved Clips and Track Mode will stay unchanged. The configuration will be saved locally and requires a Pi restart before the archive service uses it.",
-  },
-  "enable-archive-saved": {
-    kind: "setting", label: "Enable Saved Clips archiving",
-    confirmation: "Enable Saved Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "disable-archive-saved": {
-    kind: "setting", label: "Disable Saved Clips archiving",
-    confirmation: "Disable Saved Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "enable-archive-sentry": {
-    kind: "setting", label: "Enable Sentry Clips archiving",
-    confirmation: "Enable Sentry Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "disable-archive-sentry": {
-    kind: "setting", label: "Disable Sentry Clips archiving",
-    confirmation: "Disable Sentry Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "enable-archive-recent": {
-    kind: "setting", label: "Enable Recent Clips archiving",
-    confirmation: "Enable Recent Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "disable-archive-recent": {
-    kind: "setting", label: "Disable Recent Clips archiving",
-    confirmation: "Disable Recent Clips archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "enable-archive-track-mode": {
-    kind: "setting", label: "Enable Track Mode archiving",
-    confirmation: "Enable Track Mode archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
-  "disable-archive-track-mode": {
-    kind: "setting", label: "Disable Track Mode archiving",
-    confirmation: "Disable Track Mode archiving? Other archive categories will stay unchanged. The saved configuration requires a Pi restart.",
-  },
 }
 
 function localUiAction(action: SupportUiAction) {

@@ -94,7 +94,7 @@ export function CloudStatusBar() {
 
   if (!status) return null
 
-  const linkTo = "/settings?tab=Car%20%26%20Network"
+  const linkTo = "/settings?area=network"
 
   if (!status.paired) {
     if (dismissed) return null

@@ -74,7 +74,10 @@ const STATE_META: Record<HealthState, { label: string; tone: string }> = {
  * footage partition). Destructive `xfs_repair -L` requires explicit
  * confirmation. The latest outcome is restored from the server on load.
  */
-export function StorageRepairCard() {
+export function StorageRepairCard({ onRunSetup }: {
+  /** Starts a setup run, which recreates missing drive images. */
+  onRunSetup?: () => void
+} = {}) {
   const [health, setHealth] = useState<StorageHealth | null>(null)
   const [phase, setPhase] = useState<Phase>("idle")
   const [lines, setLines] = useState<string[]>([])
@@ -406,8 +409,11 @@ export function StorageRepairCard() {
       {health?.state === "missing_images" && phase === "idle" && (
         <p className="text-[11px] text-amber-300/90">
           The filesystem is healthy but <span className="font-mono">cam_disk.bin</span> is
-          missing. Re-run the Setup Wizard to recreate the backing files —
+          missing. Run setup to recreate the backing files —
           repair won't bring the images back.
+          {onRunSetup && (
+            <button type="button" onClick={onRunSetup} className="ml-1.5 font-medium text-blue-400 hover:text-blue-300">Run setup now</button>
+          )}
         </p>
       )}
 

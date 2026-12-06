@@ -38,6 +38,7 @@ impl axum::extract::FromRef<AppState> for sentryusb_ws::Hub {
 pub fn build_router(state: AppState) -> Router {
     crate::status::start_network_sampler(state.net_sampler.clone());
     crate::live_status::spawn(state.clone());
+    crate::update_file::spawn_housekeeping();
     let api = Router::new()
         // Status & config
         .route("/api/health", get(crate::status::liveness))
@@ -144,6 +145,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/system/check-update", post(crate::update::check_for_update))
         .route("/api/system/after-archive", post(crate::auto_update::after_archive))
         .route("/api/system/update-status", get(crate::update::get_update_status))
+        // Install from a file. The upload handler streams the zip to
+        // /mutable and caps the body itself.
+        .route(
+            "/api/system/update-file",
+            get(crate::update_file::status)
+                .delete(crate::update_file::discard)
+                .merge(post(crate::update_file::upload).layer(DefaultBodyLimit::disable())),
+        )
+        .route("/api/system/update-file/install", post(crate::update_file::install))
         .route("/api/system/block-devices", get(crate::devices::list_block_devices))
         // Wi-Fi radio firmware (CYW43455 on the Pi 5)
         .route("/api/system/wifi-firmware", get(crate::wifi_firmware::get_status))

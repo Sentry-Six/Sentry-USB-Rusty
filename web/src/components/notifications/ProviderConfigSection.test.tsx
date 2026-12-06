@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { act, createElement, StrictMode } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { Window } from 'happy-dom'
 import { ProviderConfigSection } from './ProviderConfigSection.tsx'
 
@@ -11,7 +12,7 @@ async function mount(run: (container: HTMLElement, win: Window) => Promise<void>
   const { createRoot } = await import('react-dom/client')
   const container = win.document.createElement('div'); win.document.body.append(container)
   const root = createRoot(container)
-  try { await act(async () => root.render(createElement(StrictMode, {}, createElement(ProviderConfigSection)))); await run(container as unknown as HTMLElement, win) }
+  try { await act(async () => root.render(createElement(StrictMode, {}, createElement(MemoryRouter, {}, createElement(ProviderConfigSection))))); await run(container as unknown as HTMLElement, win) }
   finally {
     await act(async () => root.unmount())
     for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }

@@ -4,6 +4,7 @@ import { MenuIcon } from "@/components/icons"
 import { Sidebar } from "./Sidebar"
 import { MobileNav } from "./MobileNav"
 import { ConnectionBanner } from "./ConnectionBanner"
+import { HolidayLights, HolidayTheme } from "./Holiday"
 import { cn } from "@/lib/utils"
 import { KeepAwakeProvider } from "@/hooks/useKeepAwake"
 import { AwayModeProvider } from "@/hooks/useAwayMode"
@@ -78,7 +79,10 @@ export function AppShell() {
 
           <MobileNav open={mobileNavOpen} onClose={() => setMobileNavOpen(false)} />
 
+          <HolidayTheme />
+
           <main
+            data-holiday-cards={fullBleed ? undefined : ""}
             className={cn(
               "flex-1 overflow-y-auto transition-all duration-300",
               "md:ml-56",
@@ -87,6 +91,7 @@ export function AppShell() {
             )}
           >
             <div className="sticky top-0 z-[500] flex h-14 items-center gap-3 border-b border-white/5 bg-slate-950/80 px-4 backdrop-blur-md md:hidden">
+              <HolidayLights />
               <button
                 onClick={() => setMobileNavOpen(true)}
                 className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-slate-200"
@@ -96,10 +101,16 @@ export function AppShell() {
               <span className="text-sm font-semibold text-slate-100" style={{ fontFamily: '"Inter", -apple-system, system-ui, sans-serif' }}>Sentry USB</span>
             </div>
 
+            {!fullBleed && (
+              <div className="relative hidden h-0 md:block">
+                <HolidayLights />
+              </div>
+            )}
+
             {/* Bound card width on wide or zoomed-out viewports. The Viewer is
                 a video player, not a page of cards: it takes the whole window,
                 less whatever the connection banner needs while it is up. */}
-            <div className={cn("mx-auto w-full pb-safe", fullBleed ? "flex min-h-0 flex-1 flex-col p-2 md:p-3" : "max-w-[1280px] p-4 md:p-6")}>
+            <div className={cn("w-full pb-safe", fullBleed ? "mx-auto flex min-h-0 flex-1 flex-col p-2 md:p-3" : "max-w-[1280px] p-4 md:p-6")}>
               <ConnectionBanner />
               <Outlet />
             </div>

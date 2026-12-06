@@ -44,7 +44,8 @@ async function load() {
   if (loading) return
   loading = true
   try {
-    const res = await fetch("/api/setup/config")
+    // Never from the browser cache: the Pi lets this reply be reused for 30 s.
+    const res = await fetch("/api/setup/config", { cache: "no-store" })
     const cfg = res.ok ? await res.json() : {}
     const t = readActive(cfg.TEMPERATURE_UNIT)
     const s = readActive(cfg.SYSTEM_TEMPERATURE_UNIT)
@@ -79,12 +80,21 @@ function subscribe(cb: () => void): () => void {
   }
 }
 
+/** The sentryusb.conf keys this store mirrors. */
+export const UNIT_KEYS: readonly string[] = ["TEMPERATURE_UNIT", "SYSTEM_TEMPERATURE_UNIT", "DRIVE_MAP_UNIT", "PRESSURE_UNIT", TIRE_BANDS_KEY]
+
+/** Reads the units again after another part of the app has saved one of `UNIT_KEYS`. */
+export function refreshUnits(): void {
+  if (listeners.size > 0) void load()
+}
+
 // Apply updates optimistically and restore the prior snapshot on failure.
 async function writeKeys(updates: Record<string, string>, optimistic: Partial<UnitState>): Promise<boolean> {
   const prev = state
   set(optimistic)
   try {
-    const res = await fetch("/api/setup/config")
+    // Fresh: the browser may hold a 30-second-old copy, and writing it back would undo a recent save.
+    const res = await fetch("/api/setup/config", { cache: "no-store" })
     const cfg = res.ok ? await res.json() : {}
     for (const [k, v] of Object.entries(updates)) cfg[k] = { value: v, active: true }
     const flat: Record<string, string> = {}

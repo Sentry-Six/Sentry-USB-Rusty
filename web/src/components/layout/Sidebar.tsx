@@ -1,4 +1,3 @@
-import { useState, useEffect } from "react"
 import { NavLink } from "react-router-dom"
 import {
   BrushIcon,
@@ -25,6 +24,8 @@ import {
   WifiIcon,
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
+import { VersionLabel } from "./DeveloperBuild"
+import { BrandHolidayHat, HolidayLights, HolidayOrnaments, SidebarDrift } from "./Holiday"
 import { useAwayMode } from "@/hooks/useAwayMode"
 import { useKeepAwake } from "@/hooks/useKeepAwake"
 import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
@@ -79,15 +80,7 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
   const { state: connState } = useConnectionStatus()
   const { authRequired, logout } = useAuth()
   const { mode: communityMode } = useCommunityPrefs()
-  const [version, setVersion] = useState<string | null>(null)
   const navItems = buildNavItems(communityMode)
-
-  useEffect(() => {
-    fetch("/api/system/version")
-      .then(r => r.json())
-      .then(data => setVersion(data.version || null))
-      .catch(() => {})
-  }, [])
 
   return (
     <aside
@@ -96,20 +89,19 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
         collapsed ? "w-16" : "w-56"
       )}
     >
+      <HolidayLights />
+      {!collapsed && <HolidayOrnaments />}
       <div className="flex min-h-16 items-center gap-3 px-4 py-3">
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-500/20">
+        <div className="holiday-brand-tile relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-500/20">
           <ShieldIcon className="h-5 w-5 text-blue-400" />
+          <BrandHolidayHat />
         </div>
         {!collapsed && (
           <div>
             <span className="text-lg font-semibold tracking-tight text-slate-100" style={{ fontFamily: '"Inter", -apple-system, system-ui, sans-serif' }}>
               Sentry USB
             </span>
-            {version && (
-              <p className="text-[10px] leading-tight text-slate-600">
-                {version}
-              </p>
-            )}
+            <VersionLabel />
           </div>
         )}
       </div>
@@ -263,6 +255,7 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
       >
         {collapsed ? <ChevronRightIcon className="h-3 w-3" /> : <ChevronLeftIcon className="h-3 w-3" />}
       </button>
+      <SidebarDrift />
     </aside>
   )
 }

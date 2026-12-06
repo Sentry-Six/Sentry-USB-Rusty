@@ -4777,6 +4777,10 @@ Copyright (c) 2017 Alexey Galakhov
 Copyright (c) 2016 Jason Housley
 MIT: the standard text in "Standard licence texts: MIT", above.
 
+typed-path (MIT OR Apache-2.0)
+https://github.com/chipsenkbeil/typed-path
+MIT: the standard text in "Standard licence texts: MIT", above.
+
 typenum (MIT OR Apache-2.0)
 https://github.com/paholg/typenum
 Copyright (c) 2014 Paho Lurie-Gregg
@@ -5085,6 +5089,11 @@ zerovec: LICENSE: the same text as icu_collections: LICENSE, above.
 zerovec-derive (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 zerovec-derive: LICENSE: the same text as icu_collections: LICENSE, above.
+
+zip (MIT)
+https://github.com/zip-rs/zip2
+Copyright (c) 2014 Mathijs van de Nes
+MIT: the standard text in "Standard licence texts: MIT", above.
 
 zlib-rs (Zlib)
 https://github.com/trifectatechfoundation/zlib-rs

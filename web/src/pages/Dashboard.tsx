@@ -513,7 +513,7 @@ export default function Dashboard() {
       sub: "Go to Settings to install",
       action: (
         <Link
-          to="/settings?tab=Device"
+          to="/settings?area=updates"
           className="action-chip action-chip--accent shrink-0"
         >
           Install <ChevronRightIcon className="h-3.5 w-3.5" />
@@ -652,7 +652,7 @@ function SystemTile({
           label="Web app keep-awake"
           value={
             <Link
-              to="/settings?tab=Device"
+              to="/settings?area=car"
               className="text-blue-400 hover:text-blue-300"
             >
               Off

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { Link } from "react-router-dom"
 import { NotificationsStep } from "@/components/setup/steps/NotificationsStep"
 import { requiredByProvider } from "@/components/setup/notificationFields"
 
@@ -68,7 +69,7 @@ export function ProviderConfigSection() {
   return <section className="glass-card p-5" aria-label="Notification providers">
     {loading ? <p role="status" className="text-sm text-slate-400">Loading delivery settings…</p> : original && (
       <fieldset disabled={saving} className="min-w-0">
-        {!editable && <p role="status" className="mb-4 text-sm text-slate-400">View only on this device version. Use the Setup Wizard to change providers, or update the Pi to enable editing here.</p>}
+        {!editable && <p role="status" className="mb-4 text-sm text-slate-400">View only on this device version. Change providers in <Link to="/settings?area=notifications" className="text-blue-400 hover:text-blue-300">Settings › Notifications</Link>, or update the Pi to enable editing here.</p>}
         <NotificationsStep setupAlreadyFinished readOnly={!editable} data={values} onChange={(key, value) => { setValues(previous => ({ ...previous, [key]: value })); setMessage("") }}
           onBatchChange={changes => setValues(previous => ({ ...previous, ...changes }))} />
       </fieldset>

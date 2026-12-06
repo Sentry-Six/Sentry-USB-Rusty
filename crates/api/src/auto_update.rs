@@ -136,7 +136,7 @@ async fn latest_stable(current: &str) -> Result<Option<String>> {
     let tag = v.get("tag_name").and_then(|v| v.as_str()).context("Release has no tag")?;
     let draft = v.get("draft").and_then(|v| v.as_bool()).context("Release draft flag missing")?;
     let pre = v.get("prerelease").and_then(|v| v.as_bool()).context("Release prerelease flag missing")?;
-    ensure!(numeric_version(current).is_some() && numeric_version(tag).is_some(), "Unrecognized version format");
+    ensure!(installed_version(current).is_some() && numeric_version(tag).is_some(), "Unrecognized version format");
     Ok(stable_target_is_newer(current, tag, draft, pre).then(|| tag.to_owned()))
 }
 
@@ -373,10 +373,20 @@ fn numeric_version(value: &str) -> Option<[u64; 3]> {
     Some(version)
 }
 
+/// The installed version's numbers, and whether it is a developer build of
+/// them (`2026.49.5d`, installed from a file).
+fn installed_version(value: &str) -> Option<([u64; 3], bool)> {
+    if let Some(version) = numeric_version(value) { return Some((version, false)); }
+    let developer = crate::update::is_developer_build(value).then(|| value.trim().strip_suffix('d')).flatten()?;
+    numeric_version(developer).map(|version| (version, true))
+}
+
 fn stable_target_is_newer(installed: &str, candidate: &str, draft: bool, prerelease: bool) -> bool {
     if draft || prerelease { return false; }
-    match (numeric_version(installed), numeric_version(candidate)) {
-        (Some(current), Some(target)) => target > current,
+    match (installed_version(installed), numeric_version(candidate)) {
+        // The official release of a developer build's own number replaces it.
+        (Some((current, true)), Some(target)) => target >= current,
+        (Some((current, false)), Some(target)) => target > current,
         _ => false,
     }
 }
@@ -509,6 +519,27 @@ mod tests {
             assert_eq!(stable_target_is_newer(current, candidate, draft, pre), expected,
                 "{current} -> {candidate}, draft={draft}, prerelease={pre}");
         }
+    }
+    #[test]
+    fn a_developer_build_is_replaced_by_the_stable_release_of_its_number_or_a_later_one() {
+        for (current, candidate, expected) in [
+            ("2026.49.5d", "v2026.49.5", true),
+            ("v2026.49.5d", "v2026.49.5", true),
+            ("2026.49.5d", "v2026.49.6", true),
+            ("2026.49.5d", "v2026.50.0", true),
+            ("2026.49.5d", "v2026.49.4", false),
+            ("2026.49.5d", "v2026.49.5d", false),
+            ("2026.49.5dd", "v2026.50.0", false),
+        ] {
+            assert_eq!(stable_target_is_newer(current, candidate, false, false), expected, "{current} -> {candidate}");
+        }
+        // Still only a published stable release.
+        assert!(!stable_target_is_newer("2026.49.5d", "v2026.49.5", false, true));
+        assert!(!stable_target_is_newer("2026.49.5d", "v2026.49.5", true, false));
+        // The check itself accepts a developer build as the installed version.
+        assert_eq!(installed_version("2026.49.5d\n"), Some(([2026, 49, 5], true)));
+        assert_eq!(installed_version("v2026.49.5"), Some(([2026, 49, 5], false)));
+        assert_eq!(installed_version("v2026.49.5-beta.1"), None);
     }
     #[test]
     fn next_cycle_can_retry_immediately_but_the_same_cycle_cannot() {

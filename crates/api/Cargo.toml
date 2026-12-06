@@ -25,6 +25,9 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 # Direct SQLite access for telemetry sample handlers.
 rusqlite = { version = "0.43", features = ["bundled", "chrono", "blob"] }
+# Reads an update zip uploaded through Settings (update_file.rs). Inflates
+# with the flate2 build the binaries already carry.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 sentryusb-config = { path = "../config", package = "sentryusb-config" }
 sentryusb-vehicle-profile = { path = "../vehicle_profile", package = "sentryusb-vehicle-profile" }
@@ -44,8 +47,6 @@ sentryusb-tesla-ble = { path = "../tesla_ble", package = "sentryusb-tesla-ble" }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-# Test-only ZIP reader for streaming-writer validation.
-zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

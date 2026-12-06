@@ -9,7 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version embedded in unpublished release artifacts (for example v3.24.8)'
+        description: 'Version embedded in unpublished release artifacts (for example v3.24.8); also packs them into the sentryusb-update-zip artifact'
+        required: false
+        type: string
+      update_note:
+        description: 'Note shown before the update zip is installed (what this build is for)'
         required: false
         type: string
 
@@ -354,6 +358,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test release artifact extraction
         run: python3 -m unittest discover -s .github/scripts -p test_extract_release_artifacts.py
+      - name: Test update zip tool
+        run: python3 test/make-update-zip.test.py
       - name: Test archive runtime and notifications
         run: |
           bash -n run/archiveloop setup/pi/apply-runtime-patches.sh
@@ -471,6 +477,31 @@ jobs:
 
       - name: List release files
         run: ls -lh release/
+
+      # A manual run for an unpublished version also packs its binaries into
+      # one zip for Settings > Updates > Install from a file (BUILD.md,
+      # "Developer builds"). It is written outside release/, so a tagged
+      # release publishes exactly the files it did before.
+      - name: Build update zip
+        if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+        env:
+          UPDATE_VERSION: ${{ inputs.release_version }}
+          UPDATE_NOTE: ${{ inputs.update_note }}
+        run: |
+          python3 -I tools/make-update-zip.py \
+            --programs release \
+            --version "$UPDATE_VERSION" \
+            --note "${UPDATE_NOTE:-Built by GitHub Actions run $GITHUB_RUN_ID}" \
+            --commit "${GITHUB_SHA::12}" \
+            --out "$RUNNER_TEMP/update-zip"
+
+      - name: Upload update zip
+        if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sentryusb-update-zip
+          path: ${{ runner.temp }}/update-zip/*.zip
+          if-no-files-found: error
 
       # Preserve an existing manual pre-release flag; abort unexpected gh errors.
       - name: Read existing pre-release flag

@@ -116,7 +116,7 @@ export function PrivacyStep({ data, onChange, setupAlreadyFinished, setupStatusK
           Share a pseudonymous device ID (a salted hash of the board serial) and running
           software version so we can count devices without counting reinstalls twice. We
           keep the first and last report times. Nothing is sent unless you choose Yes.
-          Change this any time in Settings → System.
+          Change this any time in Settings → Security &amp; privacy.
         </p>
 
         <div className="mt-4 flex flex-col gap-2 sm:flex-row" role="group" aria-label="Share installation analytics">

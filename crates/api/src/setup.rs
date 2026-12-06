@@ -1089,8 +1089,9 @@ pub async fn find_shares(
 
 /// POST /api/setup/preflight
 ///
-/// Body: JSON map of `*_SIZE` keys (CAM_SIZE, MUSIC_SIZE, etc.) as
-/// human-readable size strings ("40G", "4GB", "100M").
+/// Body: the proposed config. The `*_SIZE` keys (CAM_SIZE, MUSIC_SIZE, etc.)
+/// are read as human-readable size strings ("40G", "4GB", "100M") and
+/// `USE_EXFAT` as the filesystem the drive images should hold.
 ///
 /// Returns whether the proposed sizes will fit on the backingfiles
 /// partition with the runtime safety reserve. Used by the wizard to
@@ -1136,9 +1137,10 @@ pub async fn preflight(
     }
 
     // Setup skips the disk-image step when every image already exists at its
-    // requested size, so nothing new has to fit. Asking for that much free
-    // space anyway blocked re-running setup on any drive that had filled up.
-    if sentryusb_setup::disk_images::images_already_match(|key| body.get(key).cloned().unwrap_or_default()) {
+    // requested size with the requested filesystem, so nothing new has to
+    // fit. Asking for that much free space anyway blocked re-running setup
+    // on any drive that had filled up.
+    if sentryusb_setup::disk_images::images_already_match(|key| body.get(key).cloned().unwrap_or_default()).await {
         return (StatusCode::OK, Json(serde_json::json!({
             "ok": true,
             "checked": true,

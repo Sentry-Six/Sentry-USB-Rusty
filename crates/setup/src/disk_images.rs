@@ -4,7 +4,8 @@
 //! drives in /backingfiles/. Wraps & License Plates live as folders on the
 //! cam drive — no dedicated partition.
 
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -80,44 +81,133 @@ async fn available_space_kb() -> Result<u64> {
     Ok(total.saturating_sub(padding))
 }
 
-/// Check if an existing image file matches the requested size (within 10MB).
-fn image_matches(file: &str, requested_kb: u64) -> bool {
-    if requested_kb == 0 {
-        return !Path::new(file).exists();
+/// The filesystem inside a drive image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsType {
+    Fat32,
+    Exfat,
+}
+
+impl FsType {
+    fn from_use_exfat(use_exfat: bool) -> Self {
+        if use_exfat { FsType::Exfat } else { FsType::Fat32 }
     }
-    if let Ok(meta) = std::fs::metadata(file) {
-        let current_kb = meta.len() / 1024;
-        let diff = (current_kb as i64 - requested_kb as i64).unsigned_abs();
-        diff < 10240
+
+    fn name(self) -> &'static str {
+        match self {
+            FsType::Fat32 => "FAT32",
+            FsType::Exfat => "exFAT",
+        }
+    }
+}
+
+/// The filesystem a boot sector announces: exFAT carries its name at
+/// offset 3, FAT32 at offset 82.
+fn boot_sector_fs(sector: &[u8; 512]) -> Option<FsType> {
+    if &sector[3..11] == b"EXFAT   " {
+        Some(FsType::Exfat)
+    } else if &sector[82..90] == b"FAT32   " {
+        Some(FsType::Fat32)
     } else {
-        false
+        None
     }
+}
+
+/// Read the filesystem type out of an existing drive image, `None` when it
+/// can't be told. `create_drive` has `sfdisk` write an MBR with a single
+/// partition and formats that partition, so the type is in the first sector
+/// of the first MBR partition (512-byte sectors, as `sfdisk` uses for a
+/// regular file). Read from the image itself rather than a remembered
+/// setting, so it is right for images made by any earlier version.
+fn image_fs_type(file: &Path) -> Option<FsType> {
+    let mut image = std::fs::File::open(file).ok()?;
+    let mut sector = [0u8; 512];
+    image.read_exact(&mut sector).ok()?;
+    // An image formatted without a partition table.
+    if let Some(fs) = boot_sector_fs(&sector) {
+        return Some(fs);
+    }
+    if sector[510..512] != [0x55, 0xAA] {
+        return None;
+    }
+    let entry = sector[446..510].chunks_exact(16).find(|entry| entry[4] != 0)?;
+    let start_lba = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
+    if start_lba == 0 {
+        return None;
+    }
+    image.seek(SeekFrom::Start(start_lba * 512)).ok()?;
+    image.read_exact(&mut sector).ok()?;
+    boot_sector_fs(&sector)
+}
+
+/// Check if an existing image file matches the requested size (within 10MB)
+/// and holds the wanted filesystem. An image whose filesystem can't be read
+/// counts as matching: it is never recreated on a guess.
+fn image_matches(file: &Path, requested_kb: u64, wanted: FsType) -> bool {
+    if requested_kb == 0 {
+        return !file.exists();
+    }
+    let Ok(meta) = std::fs::metadata(file) else {
+        return false;
+    };
+    let current_kb = meta.len() / 1024;
+    let diff = (current_kb as i64 - requested_kb as i64).unsigned_abs();
+    if diff >= 10240 {
+        return false;
+    }
+    image_fs_type(file).is_none_or(|found| found == wanted)
+}
+
+/// A drive image setup has been asked for: name, label, size in KB, file.
+type RequestedImage = (&'static str, &'static str, u64, PathBuf);
+
+/// The image each `*_SIZE` setting asks for. `requested` returns the value
+/// of a setting, empty when unset.
+fn requested_images(dir: &Path, requested: impl Fn(&str) -> String) -> Result<Vec<RequestedImage>> {
+    DRIVE_SPECS
+        .iter()
+        .map(|spec| {
+            let raw = requested(spec.config_key);
+            let size_kb = if raw.contains('%') {
+                dehumanize(spec.default_fallback)?
+            } else {
+                dehumanize(&raw)?
+            };
+            Ok((spec.name, spec.label, size_kb, dir.join(format!("{}_disk.bin", spec.name))))
+        })
+        .collect()
+}
+
+fn all_images_match(images: &[RequestedImage], wanted: FsType) -> bool {
+    images.iter().all(|(_, _, size_kb, file)| image_matches(file, *size_kb, wanted))
+}
+
+/// Whether the kernel can mount exFAT. Without it setup makes FAT32 images
+/// whatever `USE_EXFAT` says.
+async fn exfat_kernel_support() -> bool {
+    sentryusb_shell::run(
+        "bash", &["-c", "grep -q exfat /proc/filesystems || modprobe -n exfat"],
+    ).await.is_ok()
 }
 
 /// Whether setup will leave the disk images alone: every requested image
-/// already exists at its requested size, and no legacy wraps disk is waiting
-/// to be removed. `create_disk_images` skips all its work on the same test,
-/// so a caller can tell beforehand that the images need no free space.
-/// `requested` returns the value of a `*_SIZE` setting, empty when unset.
-pub fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
-    images_already_match_in(Path::new(BACKINGFILES), requested)
+/// already exists at its requested size with the requested filesystem, and
+/// no legacy wraps disk is waiting to be removed. `create_disk_images` skips
+/// all its work on the same test, so a caller can tell beforehand that the
+/// images need no free space. `requested` returns the value of a setting
+/// (`*_SIZE`, `USE_EXFAT`), empty when unset.
+pub async fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
+    // Same reading of the setting as `SetupEnv::get_bool("USE_EXFAT", false)`.
+    let use_exfat = requested("USE_EXFAT") == "true" && exfat_kernel_support().await;
+    images_already_match_in(Path::new(BACKINGFILES), requested, FsType::from_use_exfat(use_exfat))
 }
 
-fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String) -> bool {
+fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String, wanted: FsType) -> bool {
     if dir.join("wraps_disk.bin").exists() {
         return false;
     }
-    DRIVE_SPECS.iter().all(|spec| {
-        let raw = requested(spec.config_key);
-        let size_kb = if raw.contains('%') {
-            dehumanize(spec.default_fallback)
-        } else {
-            dehumanize(&raw)
-        };
-        let file = dir.join(format!("{}_disk.bin", spec.name));
-        // An unreadable size is left for the real check to report.
-        size_kb.is_ok_and(|kb| image_matches(&file.to_string_lossy(), kb))
-    })
+    // An unreadable size is left for the real check to report.
+    requested_images(dir, requested).is_ok_and(|images| all_images_match(&images, wanted))
 }
 
 /// Create a single drive image file with a partition table and filesystem.
@@ -218,12 +308,7 @@ async fn ensure_exfat_tools(use_exfat: bool, emitter: &SetupEmitter) -> Result<b
         return Ok(false);
     }
 
-    // Check kernel support
-    let has_kernel = sentryusb_shell::run(
-        "bash", &["-c", "grep -q exfat /proc/filesystems || modprobe -n exfat"],
-    ).await.is_ok();
-
-    if !has_kernel {
+    if !exfat_kernel_support().await {
         // Surface to the wizard log — a silent fallback would let the
         // user think they got an exFAT cam disk when they actually
         // got FAT32 (and FAT32's 4 GB per-file cap silently truncates
@@ -265,17 +350,7 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     // Calculate requested sizes first (before any heavy work) so we can
     // short-circuit when everything already matches.
-    let mut sizes: Vec<(String, String, u64, String)> = Vec::new();
-    for spec in DRIVE_SPECS {
-        let raw = env.get(spec.config_key, "0");
-        let size_kb = if raw.contains('%') {
-            dehumanize(spec.default_fallback)?
-        } else {
-            dehumanize(&raw)?
-        };
-        let filename = format!("{}/{}_disk.bin", BACKINGFILES, spec.name);
-        sizes.push((spec.name.to_string(), spec.label.to_string(), size_kb, filename));
-    }
+    let sizes = requested_images(Path::new(BACKINGFILES), |key| env.get(key, "0"))?;
 
     // Reclaim the 4 GB the dedicated wraps disk used to occupy. Runs before
     // the all-match early exit so a pre-migration install gets cleaned up
@@ -288,8 +363,11 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
         purge_legacy_wraps_disk();
     }
 
-    let all_match = sizes.iter().all(|(_, _, sz, f)| image_matches(f, *sz));
-    if all_match && !legacy_wraps {
+    // An image is kept only when it also holds the requested filesystem.
+    // Without kernel exFAT the images are made FAT32, so a FAT32 image is
+    // what this setting gives here and is not recreated on every run.
+    let wanted_cfg = FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await);
+    if all_images_match(&sizes, wanted_cfg) && !legacy_wraps {
         return Ok(false);
     }
 
@@ -298,6 +376,32 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     let use_exfat = ensure_exfat_tools(use_exfat_cfg, emitter).await?;
     ensure_vfat_tools(emitter).await?;
+
+    // What the images will really be formatted as. When the exFAT tools
+    // could not be installed either, FAT32 images are already what this run
+    // would make.
+    let wanted = FsType::from_use_exfat(use_exfat);
+    if wanted != wanted_cfg && all_images_match(&sizes, wanted) && !legacy_wraps {
+        emitter.progress("Drive images kept as FAT32.");
+        return Ok(false);
+    }
+
+    for (name, _, size_kb, filename) in &sizes {
+        if *size_kb == 0 || !filename.exists() {
+            continue;
+        }
+        match image_fs_type(filename) {
+            None => emitter.progress(&format!(
+                "WARNING: could not read the filesystem type of the {} drive image — keeping it as it is",
+                name,
+            )),
+            Some(found) if found != wanted => emitter.progress(&format!(
+                "Filesystem type of the {} drive changes from {} to {}.",
+                name, found.name(), wanted.name(),
+            )),
+            Some(_) => {}
+        }
+    }
 
     // Space check. teslausb auto-shrinks because it has no UI to ask
     // the user; we have a UI, so we reject explicitly with a clear
@@ -322,9 +426,9 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     release_all_images().await;
 
     // Create/update each drive
-    let cam_changed = !image_matches(&sizes[0].3, sizes[0].2);
+    let cam_changed = !image_matches(&sizes[0].3, sizes[0].2, wanted);
     for (name, label, size_kb, filename) in &sizes {
-        if image_matches(filename, *size_kb) {
+        if image_matches(filename, *size_kb, wanted) {
             continue;
         }
         emitter.progress(&format!("Recreating {} drive ({}K)...", name, size_kb));
@@ -355,35 +459,174 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn image(dir: &Path, name: &str, mib: u64) {
         std::fs::File::create(dir.join(name)).unwrap().set_len(mib * 1024 * 1024).unwrap();
     }
 
-    #[test]
-    fn existing_images_at_the_requested_sizes_need_no_work() {
-        let dir = std::env::temp_dir().join(format!("sentryusb-images-{}", std::process::id()));
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sentryusb-images-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn boot_sector(fs: FsType) -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        match fs {
+            FsType::Exfat => sector[3..11].copy_from_slice(b"EXFAT   "),
+            FsType::Fat32 => {
+                sector[3..11].copy_from_slice(b"mkfs.fat");
+                sector[82..90].copy_from_slice(b"FAT32   ");
+            }
+        }
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    /// An image laid out as `create_drive` leaves it: an MBR whose one
+    /// partition starts at sector 2048, and that partition's boot sector.
+    /// `fs: None` leaves the partition blank.
+    fn formatted(dir: &Path, name: &str, mib: u64, fs: Option<FsType>) {
+        let mut file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_len(mib * 1024 * 1024).unwrap();
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = if fs == Some(FsType::Exfat) { 0x07 } else { 0x0c };
+        mbr[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&((mib * 2048 - 2048) as u32).to_le_bytes());
+        mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
+        file.write_all(&mbr).unwrap();
+        if let Some(fs) = fs {
+            file.seek(SeekFrom::Start(2048 * 512)).unwrap();
+            file.write_all(&boot_sector(fs)).unwrap();
+        }
+    }
+
+    fn cam(size: &'static str) -> impl Fn(&str) -> String {
+        move |key: &str| if key == "CAM_SIZE" { size.to_string() } else { String::new() }
+    }
+
+    #[test]
+    fn existing_images_at_the_requested_sizes_need_no_work() {
+        let dir = scratch("sizes");
         image(&dir, "cam_disk.bin", 64);
-        let cam = |size: &'static str| move |key: &str| if key == "CAM_SIZE" { size.to_string() } else { String::new() };
+        let fat = FsType::Fat32;
 
         // A full drive is fine when the image is already there at that size.
-        assert!(images_already_match_in(&dir, cam("64M")));
-        assert!(images_already_match_in(&dir, cam("64MB")));
+        assert!(images_already_match_in(&dir, cam("64M"), fat));
+        assert!(images_already_match_in(&dir, cam("64MB"), fat));
         // A different size means the image would be recreated.
-        assert!(!images_already_match_in(&dir, cam("128M")));
+        assert!(!images_already_match_in(&dir, cam("128M"), fat));
         // So does asking for an image that doesn't exist yet,
-        assert!(!images_already_match_in(&dir, |key| if key == "MUSIC_SIZE" { "4G".into() } else { "64M".into() }));
+        assert!(!images_already_match_in(&dir, |key| if key == "MUSIC_SIZE" { "4G".into() } else { "64M".into() }, fat));
         // or having one that is no longer wanted.
         image(&dir, "music_disk.bin", 16);
-        assert!(!images_already_match_in(&dir, cam("64M")));
+        assert!(!images_already_match_in(&dir, cam("64M"), fat));
         std::fs::remove_file(dir.join("music_disk.bin")).unwrap();
         // A size that can't be read is left for the real check.
-        assert!(!images_already_match_in(&dir, cam("lots")));
+        assert!(!images_already_match_in(&dir, cam("lots"), fat));
         // The legacy wraps disk still has to be removed.
         image(&dir, "wraps_disk.bin", 1);
-        assert!(!images_already_match_in(&dir, cam("64M")));
+        assert!(!images_already_match_in(&dir, cam("64M"), fat));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_filesystem_type_is_read_from_the_image() {
+        let dir = scratch("detect");
+        formatted(&dir, "exfat.bin", 4, Some(FsType::Exfat));
+        formatted(&dir, "fat32.bin", 4, Some(FsType::Fat32));
+        formatted(&dir, "blank.bin", 4, None);
+        image(&dir, "zeros.bin", 4);
+        std::fs::write(dir.join("short.bin"), [0u8; 100]).unwrap();
+        // A partition table that points past the end of the file.
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x07;
+        mbr[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
+        std::fs::write(dir.join("truncated.bin"), mbr).unwrap();
+        // Formatted with no partition table at all.
+        std::fs::write(dir.join("bare.bin"), boot_sector(FsType::Fat32)).unwrap();
+
+        assert_eq!(image_fs_type(&dir.join("exfat.bin")), Some(FsType::Exfat));
+        assert_eq!(image_fs_type(&dir.join("fat32.bin")), Some(FsType::Fat32));
+        assert_eq!(image_fs_type(&dir.join("bare.bin")), Some(FsType::Fat32));
+        for unreadable in ["blank.bin", "zeros.bin", "short.bin", "truncated.bin", "missing.bin"] {
+            assert_eq!(image_fs_type(&dir.join(unreadable)), None, "{unreadable}");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_kept_only_with_the_requested_filesystem() {
+        let dir = scratch("fstype");
+        let kb = 64 * 1024;
+        let file = dir.join("cam_disk.bin");
+
+        // The same type keeps the image; the other type recreates it.
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Exfat));
+        assert!(image_matches(&file, kb, FsType::Exfat));
+        assert!(!image_matches(&file, kb, FsType::Fat32));
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Fat32));
+        assert!(image_matches(&file, kb, FsType::Fat32));
+        assert!(!image_matches(&file, kb, FsType::Exfat));
+        // A size change still recreates it whatever it holds.
+        assert!(!image_matches(&file, 2 * kb, FsType::Fat32));
+
+        // A type that can't be read never costs the image.
+        formatted(&dir, "cam_disk.bin", 64, None);
+        assert!(image_matches(&file, kb, FsType::Exfat));
+        assert!(image_matches(&file, kb, FsType::Fat32));
+
+        // A removed drive is still a removed drive.
+        assert!(!image_matches(&file, 0, FsType::Fat32));
+        assert!(image_matches(&dir.join("music_disk.bin"), 0, FsType::Exfat));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_filesystem_change_is_work_for_the_preflight_too() {
+        let dir = scratch("preflight");
+        let sizes = |key: &str| match key {
+            "CAM_SIZE" => "64M".to_string(),
+            "MUSIC_SIZE" => "16M".to_string(),
+            _ => String::new(),
+        };
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Exfat));
+        formatted(&dir, "music_disk.bin", 16, Some(FsType::Exfat));
+
+        for wanted in [FsType::Exfat, FsType::Fat32] {
+            // The answer the preflight gets is the one setup acts on.
+            let images = requested_images(&dir, sizes).unwrap();
+            assert_eq!(images_already_match_in(&dir, sizes, wanted), all_images_match(&images, wanted));
+            assert_eq!(images_already_match_in(&dir, sizes, wanted), wanted == FsType::Exfat);
+        }
+        // One image of the other type is enough.
+        formatted(&dir, "music_disk.bin", 16, Some(FsType::Fat32));
+        assert!(!images_already_match_in(&dir, sizes, FsType::Exfat));
+        assert!(!images_already_match_in(&dir, sizes, FsType::Fat32));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fat32_images_made_because_exfat_was_unavailable_are_kept() {
+        let dir = scratch("fallback");
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Fat32));
+
+        // USE_EXFAT=true where exFAT can't be made asks for FAT32, which is
+        // what the earlier run left behind: nothing to do, run after run.
+        let (use_exfat_cfg, exfat_available) = (true, false);
+        let wanted = FsType::from_use_exfat(use_exfat_cfg && exfat_available);
+        assert_eq!(wanted, FsType::Fat32);
+        assert!(images_already_match_in(&dir, cam("64M"), wanted));
+        assert!(images_already_match_in(&dir, cam("64M"), wanted));
+        // Once exFAT works the setting takes effect.
+        assert!(!images_already_match_in(&dir, cam("64M"), FsType::from_use_exfat(true)));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

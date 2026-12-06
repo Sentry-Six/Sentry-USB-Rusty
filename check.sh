@@ -2,7 +2,7 @@
 
 shopt -s globstar nullglob extglob
 
-# Record the ShellCheck version used by CI.
+# Record the ShellCheck version in use.
 shellcheck -V
 
 # Runtime-sourced files are absent in the checkout.

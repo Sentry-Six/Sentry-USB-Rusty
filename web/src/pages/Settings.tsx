@@ -1,346 +1,311 @@
-import { useEffect, useRef, useState, lazy, Suspense } from "react"
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSearchParams } from "react-router-dom"
-import {
-  CachedIcon,
-  PowerOffIcon,
-  ProgressActivityIcon,
-  RotateLeftIcon,
-  SpeedIcon,
-  StethoscopeIcon,
-} from "@/components/icons"
-import { api } from "@/lib/api"
-import { HeaderStrip } from "@/components/settings/HeaderStrip"
-import { ActionsRail, type ActionChipProps } from "@/components/settings/ActionsRail"
-import { TabBar } from "@/components/ui/TabBar"
+import { ChevronLeftIcon, CloseIcon, ProgressActivityIcon } from "@/components/icons"
+import { SectionErrorBoundary } from "@/components/ErrorBoundary"
+import { AreaScopeContext, type AreaScope } from "@/components/settings/rows/rowContext"
+import { RowButton } from "@/components/settings/rows/SettingsRows"
+import { SetupRunScreen } from "@/components/setup/SetupRunScreen"
+import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
 import { useVersion } from "@/hooks/useVersion"
-import type { RawConfigEntry } from "@/components/settings/sections/RawConfigEditor"
-import type { PiStatus } from "@/lib/api"
+import { api, type PiStatus } from "@/lib/api"
+import { AREA_NAMES, DEFAULT_AREA, areaFromParams, wizardStepTarget, type AreaId } from "@/lib/settings/areas"
+import { pendingChanges, reviewDraft, reviewView, useConfigDraft } from "@/lib/settings/configDraft"
+import { searchRows, type AreaMatches } from "@/lib/settings/search"
+import { areaSummaries } from "@/lib/settings/summaries"
+import { useUnits } from "@/lib/units"
+import { cn } from "@/lib/utils"
+import { AreaNav } from "./settings/AreaNav"
+import { PendingBar } from "./settings/PendingBar"
+import { ReviewDialog } from "./settings/ReviewDialog"
+import { AREAS, areaDef, type AreaDef } from "./settings/registry"
+import { SettingsShellContext, type SettingsShell } from "./settings/shellContext"
+import { useApplyFlow } from "./settings/useApplyFlow"
+import { useRowLink } from "./settings/useRowLink"
+import { useWideLayout } from "./settings/useWideLayout"
 
-// Load settings sections when opened.
-const DeviceTab = lazy(() => import("@/pages/settings/DeviceTab").then(m => ({ default: m.DeviceTab })))
-const NetworkTab = lazy(() => import("@/pages/settings/NetworkTab").then(m => ({ default: m.NetworkTab })))
-const NotificationsTab = lazy(() => import("@/pages/settings/NotificationsTab").then(m => ({ default: m.NotificationsTab })))
-const SystemTab = lazy(() => import("@/pages/settings/SystemTab").then(m => ({ default: m.SystemTab })))
-
-// Modals are only mounted while open — defer their bundles entirely
-// until the user opens them. SetupWizard alone pulls in several
-// step components + the BLE pairing flow.
-const SetupWizard = lazy(() => import("@/components/setup/SetupWizard").then(m => ({ default: m.SetupWizard })))
-const RawConfigEditor = lazy(() => import("@/components/settings/sections/RawConfigEditor").then(m => ({ default: m.RawConfigEditor })))
-const HealthCheckModal = lazy(() => import("@/components/settings/sections/HealthCheckModal").then(m => ({ default: m.HealthCheckModal })))
-const SpeedTestModal = lazy(() => import("@/components/settings/sections/SpeedTestModal").then(m => ({ default: m.SpeedTestModal })))
-
-const TABS = [
-  "Device",
-  "Car & Network",
-  "Community",
-  "System",
-] as const
-type TabName = (typeof TABS)[number]
-
-function isTab(s: string | null): s is TabName {
-  return !!s && (TABS as readonly string[]).includes(s)
-}
-
+/**
+ * Settings: the nine areas on the left with search above them, the open
+ * area on the right. On a narrow screen the list is the first screen and
+ * an area opens over it. The open area lives in the link (`?area=`).
+ */
 export default function Settings() {
   const [params, setParams] = useSearchParams()
-  const requestedTab = params.get("tab") === "Notifications & Community" ? "Community" : params.get("tab")
-  const activeTab: TabName = isTab(requestedTab) ? requestedTab : "Device"
-
-  const [status, setStatus] = useState<PiStatus | null>(null)
-  const [piConfig, setPiConfig] = useState<{
-    uses_ble?: string
-    SENTRYUSB_HOSTNAME?: string
-  } | null>(null)
-  const [confirmReboot, setConfirmReboot] = useState(false)
-  const [drivesConnected, setDrivesConnected] = useState<boolean | null>(null)
-  // Local 1s tick so the header strip uptime advances between status polls
-  // (status itself only refreshes every 4s — too jumpy for a wall clock).
-  const [tickOffset, setTickOffset] = useState(0)
-
-  // Modal state
-  const [wizardOpen, setWizardOpen] = useState(false)
-  const [wizardInitialData, setWizardInitialData] = useState<
-    Record<string, string> | undefined
-  >(undefined)
-  const [wizardInitialStep, setWizardInitialStep] = useState<string | undefined>(undefined)
-  const handledWizardDeepLink = useRef<string | null>(null)
-  const travelModeDeepLink = params.get("travel") === "1"
-  const [rawConfigOpen, setRawConfigOpen] = useState(false)
-  const [rawConfig, setRawConfig] = useState<Record<string, RawConfigEntry> | null>(null)
-  const [healthOpen, setHealthOpen] = useState(false)
-  const [speedOpen, setSpeedOpen] = useState(false)
-
-  // Version is included in the Export Config file header so the receiver
-  // knows which schema produced it. HeaderStrip fetches its own copy via
-  // the same hook — the underlying request is cheap and the hook caches
-  // nothing across mounts, but /api/system/version itself is a static
-  // string so duplicate calls are harmless.
+  const wide = useWideLayout()
+  const linked = areaFromParams(params)
+  const store = useConfigDraft()
+  const flow = useApplyFlow()
   const version = useVersion()
+  const { tempF, systemTempF, km, pressureBar } = useUnits()
+  const { available: updateAvailable } = useUpdateAvailable()
+  const [query, setQuery] = useState("")
+  const searchRef = useRef<HTMLInputElement>(null)
 
-  // Status poll (drives the actions rail USB toggle + header strip uptime)
+  // ── Device status, for the summaries and the areas that show it ──
+  const [status, setStatus] = useState<PiStatus | null>(null)
+  const refreshStatus = useCallback(async () => {
+    try {
+      setStatus(await api.getStatus())
+    } catch {
+      /* keep the last reply */
+    }
+  }, [])
   useEffect(() => {
     let mounted = true
-    async function poll() {
-      try {
-        const data = await api.getStatus()
-        if (mounted) {
-          setStatus(data)
-          setDrivesConnected(data.drives_active === "yes")
-          setTickOffset(0) // reset local tick when we get a fresh server value
-        }
-      } catch {
-        /* ignore */
-      }
-    }
+    const poll = () => api.getStatus().then((data) => { if (mounted) setStatus(data) }).catch(() => {})
     poll()
     const id = setInterval(poll, 4000)
-    const tickId = setInterval(() => setTickOffset((t) => t + 1), 1000)
     return () => {
       mounted = false
       clearInterval(id)
-      clearInterval(tickId)
     }
   }, [])
 
-  // Pi config (uses_ble, SENTRYUSB_HOSTNAME). SBC model now comes from the
-  // status payload (which already detects Pi 5 reliably) — the previous
-  // rtc-status flag only flipped to is_pi5=true when a battery was present,
-  // so a Pi 5 without an RTC battery was mis-labelled as "Pi 4 / earlier".
+  // ── Old links: `?tab=` becomes the area that took its place, `?wizard=<step>` the area (and row) holding that step ──
   useEffect(() => {
-    fetch("/api/config")
-      .then((r) => r.json())
-      .then((data) => setPiConfig(data))
-      .catch(() => {})
-  }, [])
-
-  const sbc = status?.sbc_model || null
-  // /api/config returns each key as { value, active } OR as a raw string,
-  // depending on shape — handle both.
-  const hostnameEntry = piConfig?.SENTRYUSB_HOSTNAME as
-    | { value?: string; active?: boolean }
-    | string
-    | undefined
-  const hostname =
-    typeof hostnameEntry === "string"
-      ? hostnameEntry
-      : hostnameEntry?.active
-      ? hostnameEntry.value || null
-      : null
-
-  function setTab(next: TabName) {
-    const p = new URLSearchParams(params)
-    p.set("tab", next)
-    setParams(p, { replace: true })
-  }
-
-  async function handleReboot(): Promise<string | void> {
-    // First press arms the confirm; the parent re-renders the chip's label
-    // ("Restart Pi" → "Confirm Restart"). Returning "confirm" tells the chip
-    // not to flash a success state — the label change is the feedback.
-    if (!confirmReboot) {
-      setConfirmReboot(true)
-      setTimeout(() => setConfirmReboot(false), 10000)
-      return "confirm"
-    }
-    const res = await fetch("/api/system/reboot", { method: "POST" })
-    setConfirmReboot(false)
-    if (!res.ok) throw new Error("Reboot failed")
-    return "Rebooting…"
-  }
-
-  async function handleToggleDrives(): Promise<string> {
-    const res = await fetch("/api/system/toggle-drives", { method: "POST" })
-    if (!res.ok) throw new Error("Toggle failed")
-    // Eagerly refresh status so the chip label updates to the new state
-    // ("USB · Connected" / "USB · Disconnected") on the next render.
-    try {
-      const data = await api.getStatus()
-      setDrivesConnected(data.drives_active === "yes")
-    } catch {
-      /* non-critical */
-    }
-    return "Toggled"
-  }
-
-  async function handleArchiveSync(): Promise<string> {
-    const res = await fetch("/api/system/trigger-sync", { method: "POST" })
-    if (!res.ok) throw new Error("Sync failed")
-    return "Triggered"
-  }
-
-  async function handleOpenRawConfig() {
-    try {
-      const res = await fetch("/api/setup/config")
-      if (!res.ok) return
-      const data = await res.json()
-      setRawConfig(data)
-      setRawConfigOpen(true)
-    } catch {
-      /* ignore */
-    }
-  }
-
-  async function handleOpenWizard(initialStepId?: string) {
-    setWizardInitialStep(initialStepId)
-    try {
-      const res = await fetch("/api/setup/config")
-      if (res.ok) {
-        const data = await res.json()
-        const flat: Record<string, string> = {}
-        for (const [k, v] of Object.entries(data)) {
-          const entry = v as { value: string; active: boolean }
-          if (entry.active) flat[k] = entry.value
-        }
-        setWizardInitialData(flat)
-      }
-    } catch {
-      /* ignore */
-    }
-    setWizardOpen(true)
-  }
-
-  const requestedWizardStep = params.get("wizard")
-  useEffect(() => {
-    if (!requestedWizardStep || handledWizardDeepLink.current === requestedWizardStep) return
-    handledWizardDeepLink.current = requestedWizardStep
-    void handleOpenWizard(requestedWizardStep)
+    const step = params.get("wizard")
+    if (step === null && !params.has("tab")) return
     const next = new URLSearchParams(params)
+    next.delete("tab")
     next.delete("wizard")
+    next.delete("area")
+    next.delete("row")
+    const target = step !== null ? wizardStepTarget(step) : { area: linked }
+    if (target.area) next.set("area", target.area)
+    if (target.area && target.row) next.set("row", target.row)
     setParams(next, { replace: true })
-  }, [requestedWizardStep, params, setParams])
+  }, [params, linked, setParams])
 
-  function handleTravelModeClose() {
+  const selectArea = useCallback((area: AreaId | null) => {
+    setQuery("")
+    const next = new URLSearchParams(params)
+    next.delete("row")
+    if (area) next.set("area", area)
+    else next.delete("area")
+    // On a narrow screen an area opens over the list, so Back returns to it.
+    setParams(next, { replace: wide })
+    document.querySelector("main")?.scrollTo?.({ top: 0 })
+  }, [params, setParams, wide])
+
+  const clearTravelModeRequest = useCallback(() => {
     const next = new URLSearchParams(params)
     next.delete("travel")
     setParams(next, { replace: true })
-  }
+  }, [params, setParams])
 
-  const actions: ActionChipProps[] = [
-    {
-      icon: CachedIcon,
-      label: "Archive Sync",
-      onClick: handleArchiveSync,
-    },
-    {
-      icon: StethoscopeIcon,
-      label: "Health Check",
-      onClick: () => setHealthOpen(true),
-    },
-    {
-      icon: SpeedIcon,
-      label: "Speed Test",
-      onClick: () => setSpeedOpen(true),
-    },
-    {
-      icon: PowerOffIcon,
-      label:
-        drivesConnected === null
-          ? "Toggle USB"
-          : drivesConnected
-          ? "USB · Connected"
-          : "USB · Disconnected",
-      onClick: handleToggleDrives,
-    },
-  ]
-  const dangerActions: ActionChipProps[] = [
-    {
-      icon: RotateLeftIcon,
-      label: confirmReboot ? "Confirm Restart" : "Restart Pi",
-      variant: "danger",
-      onClick: handleReboot,
-    },
-  ]
-
-  const uptimeSec = status ? parseFloat(status.uptime) + tickOffset : null
-
-  // ⚠️ Mobile / tab-bar — switch to scrollable variant under 640px.
-  const [isMobile, setIsMobile] = useState(
-    typeof window !== "undefined" && window.innerWidth < 640
-  )
+  // "/" jumps to search, unless something is being typed or a dialog is open.
   useEffect(() => {
-    const onResize = () => setIsMobile(window.innerWidth < 640)
-    window.addEventListener("resize", onResize)
-    return () => window.removeEventListener("resize", onResize)
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='dialog']")) return
+      if (!searchRef.current) return
+      event.preventDefault()
+      searchRef.current.focus()
+    }
+    document.addEventListener("keydown", onKey)
+    return () => document.removeEventListener("keydown", onKey)
   }, [])
 
+  const hostname = store.original.SENTRYUSB_HOSTNAME || null
+  const travelModeRequested = params.get("travel") === "1"
+  const { runNow, busy: setupBusy } = flow
+  const shell = useMemo<SettingsShell>(() => ({
+    status, refreshStatus, version, hostname, runSetup: () => { void runNow() }, setupBusy,
+    travelModeRequested, clearTravelModeRequest,
+  }), [status, refreshStatus, version, hostname, runNow, setupBusy, travelModeRequested, clearTravelModeRequest])
+
+  const summaries = useMemo(() => areaSummaries({
+    config: store.original, prefs: store.prefs, status, version, updateAvailable,
+    units: { tempF, systemTempF, km, pressureBar },
+  }), [store.original, store.prefs, status, version, updateAvailable, tempF, systemTempF, km, pressureBar])
+
+  const pending = useMemo(() => pendingChanges(store.original, store.draft), [store.original, store.draft])
+  const pendingCounts = useMemo(() => {
+    const counts: Partial<Record<AreaId, number>> = {}
+    for (const change of pending) counts[change.area] = (counts[change.area] ?? 0) + 1
+    return counts
+  }, [pending])
+
+  const matches = useMemo(() => searchRows(AREAS.map((area) => ({ area: area.id, rows: area.rows })), query), [query])
+  const searching = query.trim() !== ""
+  // A wide screen always has an area open; a narrow one opens it from the list.
+  const open: AreaId | null = linked ?? (wide ? DEFAULT_AREA : null)
+  const toast = store.error ?? (flow.open ? null : flow.error)
+  useRowLink(params, setParams, !searching && open !== null && open === linked)
+
+  const nav = (
+    <AreaNav selected={searching ? null : open} summaries={summaries} pendingCounts={pendingCounts}
+      query={query} onQuery={setQuery} onSelect={selectArea} searchRef={searchRef} searchOnly={!wide && searching} />
+  )
+  const body = searching
+    ? <SearchResults query={query} matches={matches} />
+    : open && <AreaPane key={open} area={areaDef(open)} summary={summaries[open]} />
+
   return (
-    <div className="space-y-3">
-      <HeaderStrip
-        hostname={hostname}
-        sbc={sbc}
-        uptimeSec={uptimeSec}
-      />
-
-      <ActionsRail actions={actions} danger={dangerActions} />
-
-      <TabBar tabs={TABS} active={activeTab} onSelect={setTab} scrollable={isMobile} />
-
-      <Suspense fallback={<TabFallback />}>
-        {activeTab === "Device" && <DeviceTab onOpenWizard={() => { void handleOpenWizard() }} />}
-        {activeTab === "Car & Network" && (
-          <NetworkTab
-            status={status}
-            onOpenWizard={() => { void handleOpenWizard() }}
-            openTravelMode={travelModeDeepLink}
-            onTravelModeClose={handleTravelModeClose}
-          />
+    <SettingsShellContext.Provider value={shell}>
+      {/* As tall as the window, so the pending bar rests at its bottom edge. */}
+      <div className="flex min-h-[calc(100dvh-5.5rem)] flex-col md:min-h-[calc(100dvh-3rem)]">
+        {store.status === "error" && (
+          <div role="alert" className="banner banner--error mb-3">
+            <div className="banner-body"><div className="banner-title text-red-300">{store.loadError}</div></div>
+            <RowButton onClick={() => { void store.load() }}>Retry</RowButton>
+          </div>
         )}
-        {activeTab === "Community" && <NotificationsTab />}
-        {activeTab === "System" && (
-          <SystemTab
-            onOpenRawConfig={handleOpenRawConfig}
-            onOpenWizard={() => { void handleOpenWizard() }}
-            version={version}
-            hostname={hostname}
-          />
-        )}
-      </Suspense>
 
-      {/* Modals — each wrapped in its own Suspense so a slow chunk for
-          one doesn't block the rest of the page. */}
-      {wizardOpen && (
-        <Suspense fallback={null}>
-          <SetupWizard
-            initialData={wizardInitialData}
-            initialStepId={wizardInitialStep}
-            onClose={() => {
-              setWizardOpen(false)
-              setWizardInitialData(undefined)
-              setWizardInitialStep(undefined)
-            }}
-          />
-        </Suspense>
+        {wide ? (
+          // Starts at the page's left edge, like every other page; the area
+          // stops at 760px so a label stays near its control.
+          <div className="grid grid-cols-[270px_minmax(0,760px)] items-start gap-[22px]">
+            <div className="sticky top-4">{nav}</div>
+            <div className="min-w-0">{body}</div>
+          </div>
+        ) : searching ? (
+          <div>
+            {nav}
+            <div className="mt-2">{body}</div>
+          </div>
+        ) : open ? (
+          <div>
+            <button type="button" onClick={() => selectArea(null)} className="mb-2.5 inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-300">
+              <ChevronLeftIcon className="h-3.5 w-3.5" /> Settings
+            </button>
+            {body}
+          </div>
+        ) : (
+          <div>
+            <h1 className="mb-3 text-xl font-semibold tracking-[-0.01em] text-slate-100">Settings</h1>
+            {nav}
+          </div>
+        )}
+
+        {(toast || pending.length > 0) && (
+          <div className={cn("pointer-events-none sticky bottom-3.5 z-40 mt-auto flex flex-col gap-2 pt-6 [&>*]:pointer-events-auto",
+            wide && "ml-[292px] max-w-[760px]")}>
+            {toast && (
+              <div role="alert" className="mx-auto flex w-full max-w-[760px] items-center gap-3 rounded-[14px] border border-red-400/30 bg-[rgba(16,20,27,0.97)] px-4 py-2.5 text-[12.5px] text-red-200 shadow-[0_14px_50px_rgba(0,0,0,0.6)]">
+                <span className="min-w-0 flex-1">{toast}</span>
+                <button type="button" aria-label="Dismiss" onClick={() => { store.clearError(); flow.dismissError() }}
+                  className="rounded-lg p-1 text-slate-600 hover:bg-white/10 hover:text-slate-100">
+                  <CloseIcon className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+            {pending.length > 0 && (
+              <PendingBar count={pending.length} busy={flow.busy && !flow.open} onDiscard={store.discard} onReview={() => { void flow.review() }} />
+            )}
+          </div>
+        )}
+      </div>
+
+      {flow.open && flow.phase === "idle" && pending.length > 0 && (
+        <ReviewDialog view={reviewView(reviewDraft(store.original, store.draft), flow.spaceRejection)} busy={flow.busy} error={flow.error}
+          onClose={flow.close} onSkipDestructive={() => { void flow.skipDestructive() }} onApply={() => { void flow.apply() }} />
       )}
-      {rawConfigOpen && rawConfig && (
-        <Suspense fallback={null}>
-          <RawConfigEditor
-            config={rawConfig}
-            onClose={() => {
-              setRawConfigOpen(false)
-              setRawConfig(null)
-            }}
-          />
-        </Suspense>
+      {flow.phase !== "idle" && (
+        <SetupRunScreen phase={flow.phase} message={flow.setupMessage} deviceIp={flow.deviceIp}
+          onClose={flow.finish} onBack={flow.finish} onRetry={() => { void flow.retry() }}
+          doneLabel="Done" backLabel="Back to Settings" />
       )}
-      {healthOpen && (
-        <Suspense fallback={null}>
-          <HealthCheckModal onClose={() => setHealthOpen(false)} />
-        </Suspense>
-      )}
-      {speedOpen && (
-        <Suspense fallback={null}>
-          <SpeedTestModal onClose={() => setSpeedOpen(false)} />
-        </Suspense>
-      )}
-    </div>
+    </SettingsShellContext.Provider>
   )
 }
 
-function TabFallback() {
+function AreaFallback() {
   return (
     <div className="flex h-32 items-center justify-center">
       <ProgressActivityIcon className="h-5 w-5 animate-spin text-slate-500" />
     </div>
   )
+}
+
+/** The right pane: the area's heading, then the area itself, loaded on demand. */
+function AreaPane({ area, summary }: { area: AreaDef; summary: string }) {
+  // The heading's slot for the buttons the area supplies with <AreaActions>.
+  const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null)
+  const scope = useMemo<AreaScope>(() => ({ area: area.id, filter: null, actionsSlot }), [area.id, actionsSlot])
+  return (
+    <section aria-labelledby="settings-area-title">
+      <div className="flex flex-wrap items-start gap-3">
+        <span className={cn(`halo-${area.halo}`, "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px]")}>
+          <area.icon className="h-4 w-4" />
+        </span>
+        <div className="min-w-[200px] flex-1">
+          <h2 id="settings-area-title" className="text-xl font-semibold leading-7 tracking-[-0.01em] text-slate-100">{area.name}</h2>
+          <div className="t-sm text-slate-600">{summary || " "}</div>
+        </div>
+        <div ref={setActionsSlot} className="flex flex-wrap gap-1.5 empty:hidden" />
+      </div>
+      <AreaScopeContext.Provider value={scope}>
+        <SectionErrorBoundary>
+          <Suspense fallback={<AreaFallback />}>
+            <area.Component />
+          </Suspense>
+        </SectionErrorBoundary>
+      </AreaScopeContext.Provider>
+    </section>
+  )
+}
+
+/** Search results: the rows that match, under the name of the area they belong to. */
+function SearchResults({ query, matches }: { query: string; matches: AreaMatches[] }) {
+  // Rows count themselves once drawn: a row its area is not showing right
+  // now (a field of another archive type, say) is not a result.
+  const [counts, setCounts] = useState<Partial<Record<AreaId, number>>>({})
+  const [loaded, setLoaded] = useState<Partial<Record<AreaId, boolean>>>({})
+  const [counters] = useState(() => new Map<AreaId, () => () => void>())
+  const counterFor = (area: AreaId) => {
+    let counter = counters.get(area)
+    if (!counter) {
+      const add = (delta: number) => setCounts((current) => ({ ...current, [area]: (current[area] ?? 0) + delta }))
+      counter = () => {
+        add(1)
+        return () => add(-1)
+      }
+      counters.set(area, counter)
+    }
+    return counter
+  }
+  const onLoaded = useCallback((area: AreaId) => setLoaded((current) => (current[area] ? current : { ...current, [area]: true })), [])
+  const total = matches.reduce((sum, match) => sum + (counts[match.area] ?? 0), 0)
+  const loading = total === 0 && matches.some((match) => !loaded[match.area])
+  return (
+    <section aria-label="Search results">
+      <h2 aria-live="polite" className="text-xl font-semibold tracking-[-0.01em] text-slate-100">
+        {loading ? "\u00a0" : `${total} result${total === 1 ? "" : "s"}`}
+      </h2>
+      {matches.map((match) => (
+        <AreaResults key={match.area} area={areaDef(match.area)} query={query} ids={match.ids}
+          shown={(counts[match.area] ?? 0) > 0} countRow={counterFor(match.area)} onLoaded={onLoaded} />
+      ))}
+    </section>
+  )
+}
+
+function AreaResults({ area, query, ids, shown, countRow, onLoaded }: {
+  area: AreaDef; query: string; ids: string[]; shown: boolean; countRow: () => () => void; onLoaded: (area: AreaId) => void
+}) {
+  const key = ids.join("\n")
+  const scope = useMemo<AreaScope>(
+    () => ({ area: area.id, filter: { query, ids: new Set(key.split("\n")) }, actionsSlot: null, countRow }),
+    [area.id, query, key, countRow],
+  )
+  return (
+    <section aria-label={AREA_NAMES[area.id]}>
+      <h3 className={cn("section-label mb-1.5 mt-4", !shown && "hidden")}>{AREA_NAMES[area.id]}</h3>
+      <AreaScopeContext.Provider value={scope}>
+        <SectionErrorBoundary>
+          <Suspense fallback={<AreaFallback />}>
+            <area.Component />
+            <Loaded area={area.id} onLoaded={onLoaded} />
+          </Suspense>
+        </SectionErrorBoundary>
+      </AreaScopeContext.Provider>
+    </section>
+  )
+}
+
+/** Drawn with an area's rows, so the results know the area has loaded. */
+function Loaded({ area, onLoaded }: { area: AreaId; onLoaded: (area: AreaId) => void }) {
+  useEffect(() => onLoaded(area), [area, onLoaded])
+  return null
 }

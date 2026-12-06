@@ -15,11 +15,11 @@ test('unavailable controls stay inert while feature help and the setup action re
   let setup = 0
   try {
     await act(async () => root.render(createElement(StrictMode, {}, createElement(PrefCard, {
-      icon: null, title: 'Keep Accessory', disabled: { reason: 'Not configured', cta: { label: 'Open Setup Wizard', onClick: () => { setup++ } } },
+      icon: null, title: 'Keep Accessory', disabled: { reason: 'Not configured', cta: { label: 'Set up', onClick: () => { setup++ } } },
       help: createElement(InfoButton, { title: 'Accessory power', children: 'Help content' }), children: createElement('input', { 'aria-label': 'Unavailable value' }),
     }))))
     const help = container.querySelector<HTMLButtonElement>('[aria-label="About accessory power"]')!
-    const cta = [...container.querySelectorAll('button')].find(button => button.textContent === 'Open Setup Wizard')!
+    const cta = [...container.querySelectorAll('button')].find(button => button.textContent === 'Set up')!
     assert.equal(help.closest('[aria-disabled="true"], [inert]'), null)
     assert.equal(cta.closest('[aria-disabled="true"], [inert]'), null)
     assert.ok(container.querySelector('input')?.closest('[inert][hidden]'))

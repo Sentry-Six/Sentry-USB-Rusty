@@ -1,0 +1,91 @@
+import type { ReactNode } from "react"
+import { SettingRow } from "@/components/settings/rows/SettingsRows"
+import { Pill } from "@/components/ui/Pill"
+import { Row } from "@/components/ui/StatusTile"
+import type { PiStatus } from "@/lib/api"
+import { useSetting } from "@/lib/settings/configDraft"
+import { fieldClass } from "./fieldStyles"
+
+type Adapter = NonNullable<PiStatus["wifi_adapters"]>[number]
+
+function Details({ children }: { children: ReactNode }) {
+  return <div className="grid gap-x-6 gap-y-0.5 sm:grid-cols-2">{children}</div>
+}
+
+function AdapterDetails({ adapter }: { adapter: Adapter }) {
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="t-xs font-medium text-slate-300">
+          {adapter.device === "wlan0" ? "Internal Wi-Fi" : "USB Wi-Fi"} ({adapter.device})
+        </span>
+        <Pill kind={adapter.connected ? "accent" : "slate"}>{adapter.connected ? "Connected" : "Not connected"}</Pill>
+      </div>
+      {adapter.connected && (
+        <Details>
+          <Row label="Network" value={adapter.ssid || "—"} />
+          <Row label="IP" value={<span className="t-mono">{adapter.ip || "—"}</span>} />
+          <Row label="Signal" value={adapter.signal_dbm != null ? `${adapter.signal_dbm} dBm` : adapter.strength || "—"} />
+          {adapter.band && <Row label="Band" value={adapter.band} />}
+          {adapter.channel != null && <Row label="Channel" value={adapter.channel} />}
+        </Details>
+      )}
+    </div>
+  )
+}
+
+/** Wi-Fi: every adapter the Pi reports and what it is connected to. */
+export function WifiRow({ status }: { status: PiStatus | null }) {
+  const adapters = status?.wifi_adapters
+  const connected = adapters ? adapters.some((adapter) => adapter.connected) : !!status?.wifi_ssid
+  let below: ReactNode = null
+  if (adapters?.length) {
+    below = <div className="space-y-3">{adapters.map((adapter) => <AdapterDetails key={adapter.device} adapter={adapter} />)}</div>
+  } else if (connected && status) {
+    below = (
+      <Details>
+        <Row label="Network" value={status.wifi_ssid} />
+        <Row label="IP" value={<span className="t-mono">{status.wifi_ip || "—"}</span>} />
+        {status.wifi_strength && <Row label="Signal" value={status.wifi_strength} />}
+      </Details>
+    )
+  }
+  return (
+    <SettingRow id="wifi" label="Wi-Fi" hint="WiFi is configured during SD card imaging" below={below}>
+      {status && <Pill kind={connected ? "accent" : "slate"}>{connected ? "Connected" : "Not connected"}</Pill>}
+    </SettingRow>
+  )
+}
+
+/** Ethernet: the link and its address. */
+export function EthernetRow({ status }: { status: PiStatus | null }) {
+  const connected = !!status?.ether_speed && status.ether_speed !== "Unknown!"
+  return (
+    <SettingRow id="ethernet" label="Ethernet"
+      below={connected && status && (
+        <Details>
+          <Row label="IP" value={<span className="t-mono">{status.ether_ip || "—"}</span>} />
+          <Row label="Link" value={status.ether_speed} />
+        </Details>
+      )}>
+      {status && (connected
+        ? <Pill kind="accent">{status.ether_speed}</Pill>
+        : <span className="t-xs">Not connected</span>)}
+    </SettingRow>
+  )
+}
+
+/** The name the Pi answers to on the network, as `<name>.local`. */
+export function HostnameRow() {
+  const hostname = useSetting("SENTRYUSB_HOSTNAME")
+  return (
+    <SettingRow id="hostname" settingKey="SENTRYUSB_HOSTNAME" label="Device hostname">
+      <span className="flex items-center gap-1.5">
+        <input type="text" aria-label="Device hostname" value={hostname.value} placeholder="sentryusb" disabled={!hostname.ready}
+          autoComplete="off" spellCheck={false} onChange={(event) => hostname.set(event.target.value)}
+          className={fieldClass(false, "w-[160px]")} />
+        <span className="t-xs">.local</span>
+      </span>
+    </SettingRow>
+  )
+}

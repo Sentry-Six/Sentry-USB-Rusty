@@ -6,6 +6,10 @@
 //! times, from the download link and from the REST API's asset endpoint, which
 //! is served separately, and a failure names its cause instead of claiming the
 //! release has no binary.
+//!
+//! A [`Source`] can also be a file inside an update zip uploaded through
+//! Settings (`update_file.rs`), so the installer in `update.rs` takes its
+//! files from GitHub or from that zip through the same calls.
 
 use std::future::Future;
 use std::path::Path;
@@ -50,12 +54,15 @@ pub enum FetchError {
     Integrity(String),
     /// Writing the file on the Pi failed; retrying will not help.
     Local(String),
+    /// A file in an uploaded update zip is missing, damaged or not what its
+    /// manifest says.
+    Upload(String),
     Other(String),
 }
 
 impl FetchError {
     fn retryable(&self) -> bool {
-        !matches!(self, FetchError::NotFound | FetchError::Local(_))
+        !matches!(self, FetchError::NotFound | FetchError::Local(_) | FetchError::Upload(_))
     }
 
     /// One plain clause describing what happened.
@@ -69,7 +76,7 @@ impl FetchError {
             FetchError::Dns => "the Pi couldn't look up github.com".into(),
             FetchError::Connect(d) => format!("the Pi couldn't connect to GitHub ({d})"),
             FetchError::Tls(d) => format!("the secure connection to GitHub failed ({d})"),
-            FetchError::Integrity(d) | FetchError::Local(d) => d.clone(),
+            FetchError::Integrity(d) | FetchError::Local(d) | FetchError::Upload(d) => d.clone(),
             FetchError::Other(d) => format!("the download failed ({d})"),
         }
     }
@@ -91,6 +98,7 @@ impl FetchError {
                 "Check that the Pi is connected to Wi-Fi with internet access, then try again."
             }
             FetchError::Tls(_) => "Check that the Pi's date and time are correct, then try again.",
+            FetchError::Upload(_) => "Upload the file again.",
             FetchError::NotFound | FetchError::Http(_) | FetchError::Local(_) => "",
         }
     }
@@ -211,6 +219,7 @@ impl Release {
             size: (asset.size > 0).then_some(asset.size),
             sha256: asset.sha256.clone(),
             listed: true,
+            zip: None,
         })
     }
 }
@@ -222,12 +231,32 @@ pub struct Source {
     sha256: Option<String>,
     /// The release listing names this file, so a 404 is a GitHub glitch.
     listed: bool,
+    /// Set when the file is an entry of an update zip on the Pi rather than
+    /// a download: the zip and the entry's name.
+    zip: Option<(std::path::PathBuf, String)>,
 }
 
 impl Source {
     /// A file known only by URL, used when the release listing is unavailable.
     pub fn url(url: String) -> Source {
-        Source { urls: vec![url], size: None, sha256: None, listed: false }
+        Source { urls: vec![url], size: None, sha256: None, listed: false, zip: None }
+    }
+
+    /// The entry `name` of the update zip at `zip`, with the size and
+    /// SHA-256 its manifest gives.
+    pub fn zip_entry(zip: &Path, name: &str, size: u64, sha256: &str) -> Source {
+        Source {
+            urls: Vec::new(),
+            size: Some(size),
+            sha256: Some(sha256.to_ascii_lowercase()),
+            listed: true,
+            zip: Some((zip.to_path_buf(), name.to_string())),
+        }
+    }
+
+    /// True for a file taken from an uploaded update zip.
+    pub fn is_local(&self) -> bool {
+        self.zip.is_some()
     }
 
     /// The release-download link for `name`; `tag: None` means latest.
@@ -334,8 +363,15 @@ async fn probe_once(url: String) -> Result<(), FetchError> {
     if resp.status().is_success() { Ok(()) } else { Err(status_error(resp.status(), resp.headers())) }
 }
 
-/// Confirms that GitHub will serve `source`, without downloading it.
+/// Confirms that GitHub will serve `source`, without downloading it. For a
+/// file in an update zip, confirms the zip is still on the Pi.
 pub async fn probe(source: &Source, notify: &(dyn Fn(&str) + Sync)) -> Result<(), FetchError> {
+    if let Some((zip, _)) = &source.zip {
+        return match tokio::fs::metadata(zip).await {
+            Ok(meta) if meta.is_file() => Ok(()),
+            _ => Err(FetchError::Upload("the uploaded update file is no longer on the Pi".into())),
+        };
+    }
     with_retries(&source.urls, source.listed, &RETRY_DELAYS, notify, probe_once).await
 }
 
@@ -414,18 +450,48 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Downloads `source` to `dest`, verifying size and checksum when GitHub
-/// lists them. `progress` hears (bytes so far, total if known).
+/// lists them. `progress` hears (bytes so far, total if known). A file in an
+/// update zip is unpacked to `dest` instead, and must match its manifest's
+/// size and checksum.
 pub async fn download(
     source: &Source,
     dest: &Path,
     notify: &(dyn Fn(&str) + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<(), FetchError> {
-    let result = download_with_delays(source, dest, &RETRY_DELAYS, notify, progress).await;
+    let result = match &source.zip {
+        Some((zip, name)) => unpack(zip, name, source, dest, progress).await,
+        None => download_with_delays(source, dest, &RETRY_DELAYS, notify, progress).await,
+    };
     if result.is_err() {
         let _ = tokio::fs::remove_file(dest).await;
     }
     result
+}
+
+/// Unpacks one entry of an update zip to `dest` off the async threads,
+/// relaying its progress.
+async fn unpack(
+    zip: &Path,
+    name: &str,
+    source: &Source,
+    dest: &Path,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<(), FetchError> {
+    let (Some(size), Some(sha256)) = (source.size, source.sha256.clone()) else {
+        return Err(FetchError::Upload("the update file's manifest gives no size or checksum".into()));
+    };
+    let (sent, mut done) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let (zip, name, dest) = (zip.to_path_buf(), name.to_string(), dest.to_path_buf());
+    let work = tokio::task::spawn_blocking(move || {
+        crate::update_file::unpack_entry(&zip, &name, size, &sha256, &dest, &mut |bytes| {
+            let _ = sent.send(bytes);
+        })
+    });
+    while let Some(bytes) = done.recv().await {
+        progress(bytes, Some(size));
+    }
+    work.await.map_err(|e| FetchError::Local(e.to_string()))?
 }
 
 async fn download_with_delays(
@@ -536,7 +602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("out");
         let source = Source { urls: vec![url], size: Some(5), sha256: Some(
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into()), listed: true };
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into()), listed: true, zip: None };
         let notes = std::sync::Mutex::new(Vec::new());
         let notify = |m: &str| notes.lock().unwrap().push(m.to_string());
         let mut seen = 0;
@@ -556,7 +622,7 @@ mod tests {
         let url = serve(vec![OK_SHORT, OK_SHORT]).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("out");
-        let source = Source { urls: vec![url], size: Some(5), sha256: None, listed: true };
+        let source = Source { urls: vec![url], size: Some(5), sha256: None, listed: true, zip: None };
         let err = download_with_delays(&source, &dest, &[Duration::ZERO], &|_| {}, &mut |_, _| {})
             .await
             .unwrap_err();

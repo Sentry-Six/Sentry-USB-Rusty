@@ -79,7 +79,7 @@ export default function Community() {
             Community features are disabled. Enable Wraps or Lock Chimes from Settings to use this section.
           </p>
           <Link
-            to="/settings"
+            to="/settings?area=integrations"
             className="rounded-lg bg-blue-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-600"
           >
             Open Settings

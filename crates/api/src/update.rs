@@ -32,6 +32,11 @@ pub(crate) async fn acquire_update() -> anyhow::Result<UpdateGuard> {
     }
 }
 
+/// True while a manual or automatic install holds the update lock.
+pub(crate) fn update_running() -> bool {
+    UPDATE_RUNNING.load(Ordering::SeqCst)
+}
+
 /// Keep fixed to preserve pseudonymous fingerprint continuity.
 const TELEMETRY_SALT: &str = "SENTRYUSB_2026_PROD";
 
@@ -97,11 +102,38 @@ pub async fn check_internet(State(_s): State<AppState>) -> (StatusCode, Json<ser
     (StatusCode::OK, Json(serde_json::json!({"connected": connected})))
 }
 
+/// Where an install gets its files.
+pub(crate) enum Origin {
+    /// A GitHub release; `None` installs the latest.
+    Release(Option<String>),
+    /// An update zip uploaded through Settings (`update_file.rs`).
+    File(crate::update_file::Staged),
+}
+
 /// Starts an OTA update. An optional `{"version":"vX.Y.Z"}` body selects a
 /// release; an empty body installs the latest release.
 pub async fn run_update(
     State(s): State<AppState>,
     body: String,
+) -> (StatusCode, Json<serde_json::Value>) {
+    // The client omits the body when installing the latest release.
+    let target_version: Option<String> = if body.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
+            .filter(|s| !s.is_empty())
+    };
+    start_install(&s.hub, Origin::Release(target_version)).await
+}
+
+/// Takes the update lock and installs from `origin` in the background,
+/// reporting on the `update_status` topic and rebooting when it is done.
+/// Shared by the GitHub update and the install from an uploaded file.
+pub(crate) async fn start_install(
+    hub: &sentryusb_ws::Hub,
+    origin: Origin,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let guard = match acquire_update().await {
         Ok(guard) => guard,
@@ -118,22 +150,12 @@ pub async fn run_update(
         _ => {},
     }
 
-    // The client omits the body when installing the latest release.
-    let target_version: Option<String> = if body.trim().is_empty() {
-        None
-    } else {
-        serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
-            .filter(|s| !s.is_empty())
-    };
-
-    let hub = s.hub.clone();
+    let hub = hub.clone();
     tokio::spawn(async move {
         let _guard = guard;
         hub.broadcast("update_status", serde_json::json!({"status": "running"}));
 
-        let result = self_update(&hub, target_version).await;
+        let result = self_update(&hub, &origin).await;
 
         match result {
             Ok(msg) => {
@@ -142,6 +164,11 @@ pub async fn run_update(
                 if let Err(e) = crate::update_attempt::clear_after_manual_repair(&crate::update_attempt::current_path()) {
                     hub.broadcast("update_status", serde_json::json!({"status":"error", "error":format!("Installed files but could not clear superseded recovery state: {e}")}));
                     return;
+                }
+                // The upload is installed; what the startup migration needs
+                // from it is already beside the programs.
+                if let Origin::File(staged) = &origin {
+                    staged.discard();
                 }
                 hub.broadcast("update_status", serde_json::json!({
                     "status": "complete",
@@ -321,7 +348,7 @@ async fn download_with_progress(
                 "update_status",
                 serde_json::json!({
                     "status": "downloading",
-                    "message": "Downloading update…",
+                    "message": if source.is_local() { "Unpacking update…" } else { "Downloading update…" },
                     "percent": percent,
                     "bytes_done": done,
                     "bytes_total": total,
@@ -353,58 +380,137 @@ async fn fetch_optional(
     }
 }
 
-async fn self_update(
-    hub: &sentryusb_ws::Hub,
-    target_version: Option<String>,
-) -> anyhow::Result<String> {
+/// The directories an install writes to. Tests point them at a temporary
+/// directory; `live` is false there, which leaves the root mount and
+/// systemd alone.
+struct Layout {
+    /// `/opt/sentryusb`: the programs, the version file and update staging.
+    opt: std::path::PathBuf,
+    /// `/root/bin`: the links to the companion programs.
+    root_bin: std::path::PathBuf,
+    /// `/usr/local/bin`: the runtime-patches helper.
+    local_bin: std::path::PathBuf,
+    live: bool,
+}
+
+impl Layout {
+    fn system() -> Layout {
+        Layout {
+            opt: "/opt/sentryusb".into(),
+            root_bin: "/root/bin".into(),
+            local_bin: "/usr/local/bin".into(),
+            live: true,
+        }
+    }
+
+    fn opt(&self, name: &str) -> String {
+        self.opt.join(name).to_string_lossy().into_owned()
+    }
+}
+
+/// The files of one install: a GitHub release, or an uploaded update zip.
+enum Files<'a> {
+    GitHub {
+        repo: String,
+        /// `None` when the listing was unavailable and release links are used.
+        release: Option<crate::release_download::Release>,
+        tag: Option<String>,
+    },
+    Zip(&'a crate::update_file::Staged),
+}
+
+impl Files<'_> {
+    /// Where to get `name`, or `None` when this install doesn't include it.
+    fn source(&self, name: &str) -> Option<crate::release_download::Source> {
+        use crate::release_download::Source;
+        match self {
+            Files::GitHub { repo, release: Some(r), .. } => r.source(repo, name),
+            Files::GitHub { repo, release: None, tag } => Some(Source::release_link(repo, tag.as_deref(), name)),
+            Files::Zip(staged) => staged.source(name),
+        }
+    }
+
+    /// The version this install records, when it is known up front.
+    fn tag(&self) -> Option<String> {
+        match self {
+            Files::GitHub { tag, .. } => tag.clone(),
+            Files::Zip(staged) => Some(staged.version().to_string()),
+        }
+    }
+}
+
+async fn self_update(hub: &sentryusb_ws::Hub, origin: &Origin) -> anyhow::Result<String> {
     hub.broadcast(
         "update_status",
-        serde_json::json!({"status": "checking", "message": "Checking release…"}),
+        serde_json::json!({"status": "checking", "message": match origin {
+            Origin::Release(_) => "Checking release…",
+            Origin::File(_) => "Checking update file…",
+        }}),
     );
+    let suffix = detect_release_suffix().await?;
+    install(hub, origin, &suffix, &Layout::system()).await
+}
+
+/// Installs the build for `suffix` from `origin`: stages each program beside
+/// its destination, checks the main one runs, swaps it in, refreshes the
+/// scripts and records the version. The caller reboots.
+async fn install(
+    hub: &sentryusb_ws::Hub,
+    origin: &Origin,
+    suffix: &str,
+    layout: &Layout,
+) -> anyhow::Result<String> {
     use crate::release_download::{self as rd, FetchError};
 
-    let suffix = detect_release_suffix().await?;
-    let repo = update_repo();
     let checking = |message: &str| {
         hub.broadcast("update_status", serde_json::json!({"status": "checking", "message": message}));
     };
 
-    // The release listing pins every file to one tag (even for "latest"),
-    // says which files the release has, and supplies the API download links
-    // tried when GitHub's release links fail. A requested version supports
-    // both prerelease installs and stable reverts.
-    let release = match rd::lookup_release(&repo, target_version.as_deref(), &checking).await {
-        Ok(r) => Some(r),
-        Err(FetchError::NotFound) => anyhow::bail!(match &target_version {
-            Some(v) => format!("GitHub has no release {v}. Check for updates again to see the current releases."),
-            None => "GitHub has no published release to update to.".to_string(),
-        }),
-        Err(e) => {
-            // The plain release links may still work.
-            tracing::warn!("update: release listing unavailable ({}); using release links", e.reason());
-            None
+    let files = match origin {
+        Origin::Release(target_version) => {
+            let repo = update_repo();
+            // The release listing pins every file to one tag (even for "latest"),
+            // says which files the release has, and supplies the API download links
+            // tried when GitHub's release links fail. A requested version supports
+            // both prerelease installs and stable reverts.
+            let release = match rd::lookup_release(&repo, target_version.as_deref(), &checking).await {
+                Ok(r) => Some(r),
+                Err(FetchError::NotFound) => anyhow::bail!(match target_version {
+                    Some(v) => format!("GitHub has no release {v}. Check for updates again to see the current releases."),
+                    None => "GitHub has no published release to update to.".to_string(),
+                }),
+                Err(e) => {
+                    // The plain release links may still work.
+                    tracing::warn!("update: release listing unavailable ({}); using release links", e.reason());
+                    None
+                }
+            };
+            let tag = release.as_ref().map(|r| r.tag.clone()).or_else(|| target_version.clone());
+            Files::GitHub { repo, release, tag }
         }
+        Origin::File(staged) => Files::Zip(staged),
     };
-    let file_tag = release.as_ref().map(|r| r.tag.clone()).or_else(|| target_version.clone());
-    let source_for = |name: &str| match &release {
-        Some(r) => r.source(&repo, name),
-        None => Some(rd::Source::release_link(&repo, file_tag.as_deref(), name)),
-    };
+    let file_tag = files.tag();
+    let source_for = |name: &str| files.source(name);
+    let from_file = matches!(files, Files::Zip(_));
 
     const UNCHANGED: &str = "Your installed version wasn't changed.";
     let main_name = format!("sentryusb-{suffix}");
     let missing_build = || {
-        let release = match &file_tag {
-            Some(t) => format!("Release {t}"),
-            None => "The latest release".to_string(),
+        let release = match (&files, &file_tag) {
+            (Files::Zip(_), _) => "This update file".to_string(),
+            (_, Some(t)) => format!("Release {t}"),
+            (_, None) => "The latest release".to_string(),
         };
         anyhow::anyhow!("{release} doesn't include a build for this board ({main_name}). {UNCHANGED}")
     };
     let main = source_for(&main_name).ok_or_else(missing_build)?;
-    // Fail before remounting anything if GitHub can't serve the binary.
+    // Fail before remounting anything if GitHub can't serve the binary, or
+    // the uploaded file is gone.
     match rd::probe(&main, &checking).await {
         Ok(()) => {}
         Err(FetchError::NotFound) => return Err(missing_build()),
+        Err(e) if from_file => anyhow::bail!("Couldn't read the update file. {} {UNCHANGED}", e.sentence()),
         Err(e) => anyhow::bail!("Couldn't reach the update on GitHub. {} {UNCHANGED}", e.sentence()),
     }
 
@@ -414,17 +520,21 @@ async fn self_update(
         serde_json::json!({"status": "remounting", "message": "Preparing filesystem…"}),
     );
     // Writable until this function returns, whether it installed or failed.
-    let rw = sentryusb_config::rootfs::WritableRoot::acquire();
-    if !rw.is_held() {
+    let rw = layout.live.then(sentryusb_config::rootfs::WritableRoot::acquire);
+    if rw.as_ref().is_some_and(|rw| !rw.is_held()) {
         anyhow::bail!("Couldn't make the filesystem writable for the update. {UNCHANGED}");
     }
 
     // Same-filesystem staging makes the final rename atomic across power loss.
-    sentryusb_shell::run("mkdir", &["-p", "/opt/sentryusb"]).await?;
-    let tmp = "/opt/sentryusb/.sentryusb-update.new";
-    download_with_progress(hub, &main, tmp)
-        .await
-        .map_err(|e| anyhow::anyhow!("Couldn't download the update. {} {UNCHANGED}", e.sentence()))?;
+    let opt_dir = layout.opt.to_string_lossy().into_owned();
+    let root_bin = layout.root_bin.to_string_lossy().into_owned();
+    sentryusb_shell::run("mkdir", &["-p", &opt_dir]).await?;
+    let tmp = layout.opt(".sentryusb-update.new");
+    let tmp = tmp.as_str();
+    download_with_progress(hub, &main, tmp).await.map_err(|e| {
+        let what = if from_file { "Couldn't unpack the update file." } else { "Couldn't download the update." };
+        anyhow::anyhow!("{what} {} {UNCHANGED}", e.sentence())
+    })?;
 
     hub.broadcast(
         "update_status",
@@ -436,22 +546,51 @@ async fn self_update(
         std::time::Duration::from_secs(15), tmp, &["--help"],
     ).await?;
 
+    // A release's startup migration downloads the source of its tag from
+    // GitHub. A build installed from a file has no tag there, so the zip
+    // carries that source and it is kept beside the programs until the
+    // migration has used it. Staged before the swap: without it the new
+    // program would start with nothing to migrate from.
+    let kept_source_tmp = layout.opt(".update-file-source.new");
+    if let Files::Zip(staged) = &files {
+        let staging = async {
+            let source = staged
+                .source(crate::update_file::SOURCE_ENTRY)
+                .ok_or_else(|| FetchError::Upload("the update file has no source.tar.gz".into()))?;
+            rd::download(&source, std::path::Path::new(&kept_source_tmp), &|_| {}, &mut |_, _| {}).await
+        };
+        if let Err(e) = staging.await {
+            let _ = std::fs::remove_file(tmp);
+            anyhow::bail!("Couldn't unpack the update file. {} {UNCHANGED}", e.sentence());
+        }
+    }
+
     // Preserve the picker's multi-binary layout:
     //   /opt/sentryusb/sentryusb-{suffix}            ← we write here
     //   /opt/sentryusb/sentryusb-current → ↑         ← picker symlink
     //   /opt/sentryusb/sentryusb         → -current  ← back-compat symlink
     //
     // Pre-multi-binary installations still require the legacy destination.
-    let dest = if std::path::Path::new("/opt/sentryusb/sentryusb-current").exists() {
-        format!("/opt/sentryusb/sentryusb-{}", suffix)
+    let dest = if layout.opt.join("sentryusb-current").exists() {
+        layout.opt(&format!("sentryusb-{suffix}"))
     } else {
-        "/opt/sentryusb/sentryusb".to_string()
+        layout.opt("sentryusb")
     };
     sentryusb_shell::run("mv", &[tmp, &dest]).await?;
 
+    let mut install_warnings: Vec<String> = Vec::new();
+    let mut kept_source: Option<std::path::PathBuf> = None;
+    if let Files::Zip(staged) = &files {
+        match crate::update_file::keep_source(&layout.opt, std::path::Path::new(&kept_source_tmp), staged.version()) {
+            Ok(path) => kept_source = Some(path),
+            Err(e) => install_warnings.push(format!(
+                "The update file's scripts couldn't be kept for the startup migration ({e}); scripts outside the programs may stay at the previous version."
+            )),
+        }
+    }
+
     // Activate the target's bundled archive scripts for the next boot without
     // depending on GitHub again or restarting the currently running archive.
-    let mut install_warnings: Vec<String> = Vec::new();
     if target_help.contains("refresh-archive-scripts") {
         hub.broadcast("update_status", serde_json::json!({
             "status": "updating_scripts", "message": "Updating archive scripts…"
@@ -475,19 +614,20 @@ async fn self_update(
     };
     let telemetry_name = format!("sentryusb-tesla-telemetry-{suffix}");
     // Stage beside the destination for an atomic rename.
-    let telemetry_tmp = "/opt/sentryusb/.sentryusb-tesla-telemetry-update.new";
+    let telemetry_tmp = layout.opt(".sentryusb-tesla-telemetry-update.new");
+    let telemetry_tmp = telemetry_tmp.as_str();
     match fetch_optional(source_for(&telemetry_name), &telemetry_name, telemetry_tmp, &installing).await {
         Ok(true) => {
             // The picker repairs this per-CPU symlink when an SD card moves hosts.
             if let Err(e) =
-                sentryusb_shell::run("mkdir", &["-p", "/root/bin"]).await
+                sentryusb_shell::run("mkdir", &["-p", &root_bin]).await
             {
                 install_warnings.push(format!(
                     "telemetry: mkdir /root/bin failed: {e}"
                 ));
             }
             if let Err(e) =
-                sentryusb_shell::run("mkdir", &["-p", "/opt/sentryusb"]).await
+                sentryusb_shell::run("mkdir", &["-p", &opt_dir]).await
             {
                 install_warnings.push(format!(
                     "telemetry: mkdir /opt/sentryusb failed: {e}"
@@ -500,8 +640,8 @@ async fn self_update(
                     "telemetry: chmod +x failed: {e}"
                 ));
             }
-            let telemetry_dest =
-                format!("/opt/sentryusb/sentryusb-tesla-telemetry-{}", suffix);
+            let telemetry_dest = layout.opt(&format!("sentryusb-tesla-telemetry-{suffix}"));
+            let telemetry_link = format!("{root_bin}/sentryusb-tesla-telemetry");
             // Move first so a failed install cannot leave a dangling symlink.
             let install_result =
                 match sentryusb_shell::run("mv", &[telemetry_tmp, &telemetry_dest])
@@ -510,11 +650,7 @@ async fn self_update(
                     Ok(_) => {
                         sentryusb_shell::run(
                             "ln",
-                            &[
-                                "-sfn",
-                                &telemetry_dest,
-                                "/root/bin/sentryusb-tesla-telemetry",
-                            ],
+                            &["-sfn", &telemetry_dest, &telemetry_link],
                         )
                         .await
                         .map(|_| ())
@@ -522,6 +658,7 @@ async fn self_update(
                     Err(e) => Err(e),
                 };
             match install_result {
+                Ok(_) if !layout.live => {}
                 Ok(_) => {
                     // Activate the new sampler without waiting for reboot.
                     let _ = sentryusb_shell::run(
@@ -539,7 +676,7 @@ async fn self_update(
                     install_warnings.push(format!(
                         "telemetry binary install FAILED \
                          (install to {telemetry_dest} + symlink from \
-                         /root/bin/sentryusb-tesla-telemetry): \
+                         {telemetry_link}): \
                          {e} — likely read-only rootfs; if your image \
                          uses an overlay you may need to remount manually \
                          or wait for the next reboot"
@@ -557,18 +694,19 @@ async fn self_update(
     // Keep the optional BLE-action CLI on the main binary's protocol version.
     let action_name = format!("sentryusb-ble-action-{suffix}");
     // Stage beside the destination for an atomic rename.
-    let action_tmp = "/opt/sentryusb/.sentryusb-ble-action-update.new";
+    let action_tmp = layout.opt(".sentryusb-ble-action-update.new");
+    let action_tmp = action_tmp.as_str();
     match fetch_optional(source_for(&action_name), &action_name, action_tmp, &installing).await {
         Ok(true) => {
             if let Err(e) =
-                sentryusb_shell::run("mkdir", &["-p", "/root/bin"]).await
+                sentryusb_shell::run("mkdir", &["-p", &root_bin]).await
             {
                 install_warnings.push(format!(
                     "ble-action: mkdir /root/bin failed: {e}"
                 ));
             }
             if let Err(e) =
-                sentryusb_shell::run("mkdir", &["-p", "/opt/sentryusb"]).await
+                sentryusb_shell::run("mkdir", &["-p", &opt_dir]).await
             {
                 install_warnings.push(format!(
                     "ble-action: mkdir /opt/sentryusb failed: {e}"
@@ -582,8 +720,8 @@ async fn self_update(
                 ));
             }
             // Move first so a failed install cannot leave a dangling symlink.
-            let action_dest =
-                format!("/opt/sentryusb/sentryusb-ble-action-{}", suffix);
+            let action_dest = layout.opt(&format!("sentryusb-ble-action-{suffix}"));
+            let action_link = format!("{root_bin}/sentryusb-ble-action");
             let install_result =
                 match sentryusb_shell::run("mv", &[action_tmp, &action_dest])
                     .await
@@ -591,11 +729,7 @@ async fn self_update(
                     Ok(_) => {
                         sentryusb_shell::run(
                             "ln",
-                            &[
-                                "-sfn",
-                                &action_dest,
-                                "/root/bin/sentryusb-ble-action",
-                            ],
+                            &["-sfn", &action_dest, &action_link],
                         )
                         .await
                         .map(|_| ())
@@ -606,7 +740,7 @@ async fn self_update(
                 install_warnings.push(format!(
                     "ble-action binary install FAILED \
                      (install to {action_dest} + symlink from \
-                     /root/bin/sentryusb-ble-action): {e} — \
+                     {action_link}): {e} — \
                      likely read-only rootfs"
                 ));
                 let _ = sentryusb_shell::run("rm", &["-f", action_tmp]).await;
@@ -617,6 +751,7 @@ async fn self_update(
     }
 
     // Record the listed tag, the requested one, or resolve the tag backing `/latest`.
+    let repo = update_repo();
     let tag = match file_tag {
         Some(v) => v,
         None => {
@@ -647,7 +782,7 @@ async fn self_update(
     };
 
     if !tag.is_empty() {
-        let _ = std::fs::write("/opt/sentryusb/version", &tag);
+        let _ = std::fs::write(layout.opt.join("version"), &tag);
     }
 
     // Refresh and reapply hardware-specific runtime patches after the binary swap.
@@ -655,7 +790,8 @@ async fn self_update(
         "update_status",
         serde_json::json!({"status": "updating_scripts", "message": "Updating scripts…"}),
     );
-    let patches_path = "/usr/local/bin/sentryusb-apply-runtime-patches";
+    let patches_path = layout.local_bin.join("sentryusb-apply-runtime-patches").to_string_lossy().into_owned();
+    let patches_path = patches_path.as_str();
     // Pin the helper to the installed tag. With no tag, retain an existing
     // helper or bootstrap from main only when no helper exists.
     let patches_ref = if !tag.is_empty() {
@@ -672,9 +808,18 @@ async fn self_update(
         )
     });
     // Stage on the target filesystem so replacement is atomic.
-    let patches_tmp = "/usr/local/bin/.sentryusb-apply-runtime-patches.new";
+    let patches_tmp = layout.local_bin.join(".sentryusb-apply-runtime-patches.new").to_string_lossy().into_owned();
+    let patches_tmp = patches_tmp.as_str();
     // `None` keeps the installed helper when the release tag is unknown.
     let download = match &patches_url {
+        // An update file brings the helper in its own source.
+        _ if from_file => match &kept_source {
+            Some(source) => {
+                Some(crate::update_file::extract_runtime_patches(source, std::path::Path::new(patches_tmp)).await)
+            }
+            // Already reported above; the installed helper stays.
+            None => None,
+        },
         Some(url) => {
             tracing::info!("update.rs: refreshing runtime-patches script from {}", url);
             Some(
@@ -836,19 +981,60 @@ pub async fn get_version() -> (StatusCode, Json<serde_json::Value>) {
         .or_else(|_| std::fs::read_to_string("/root/.sentryusb_version"))
         .unwrap_or_else(|_| version.to_string());
 
+    // A developer build is marked on every page; the short device mark in
+    // that watermark ties a screenshot to the Pi it came from.
+    let developer_build = is_developer_build(&installed);
+    let device_mark = if developer_build {
+        tokio::task::spawn_blocking(crate::integration::reading::device_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|id| id.chars().take(4).collect::<String>())
+    } else {
+        None
+    };
+
     (StatusCode::OK, Json(serde_json::json!({
         "version": installed.trim(),
         "binary_version": version,
         "sbc_model": sbc_model,
         // The version file changes before reboot, so clients compare boot IDs.
         "boot_id": read_boot_id(),
+        "developer_build": developer_build,
+        "device_mark": device_mark,
     })))
 }
 
+/// The patch number of a version's base (`5` or `5d`) split into its digits
+/// and whether it carries the developer-build marker.
+fn split_developer_patch(patch: &str) -> (&str, bool) {
+    match patch.strip_suffix('d') {
+        Some(digits) if !digits.is_empty() => (digits, true),
+        _ => (patch, false),
+    }
+}
+
+/// A developer build is versioned like a release with a `d` after the patch
+/// number: `2026.46.5d`. It is a build handed to someone to try, not a
+/// release; the web UI watermarks it.
+pub(crate) fn is_developer_build(version: &str) -> bool {
+    let v = version.trim().trim_start_matches('v');
+    let base = v.split('-').next().unwrap_or(v);
+    let parts: Vec<&str> = base.split('.').collect();
+    parts.len() == 3
+        && parts[..2].iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && matches!(split_developer_patch(parts[2]), (digits, true) if digits.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Parses a semver tag, handling prerelease and edge cases.
+///
+/// A developer build (`2026.46.5d`) parses as its numbers with the
+/// prerelease part `d`, so it ranks as a prerelease of that version: newer
+/// than `2026.46.4`, older than the official `2026.46.5`. The official
+/// release of the same number therefore replaces it like any update.
 pub(crate) fn parse_semver(v: &str) -> Option<(u32, u32, u32, String)> {
     let v = v.trim().trim_start_matches('v');
-    let (base, pre) = match v.find('-') {
+    let (base, mut pre) = match v.find('-') {
         Some(i) => (&v[..i], v[i + 1..].to_string()),
         None => (v, String::new()),
     };
@@ -858,10 +1044,19 @@ pub(crate) fn parse_semver(v: &str) -> Option<(u32, u32, u32, String)> {
     }
     let mut nums = [0u32; 3];
     for (i, p) in parts.iter().take(3).enumerate() {
-        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+        let digits = if i == 2 {
+            let (digits, developer) = split_developer_patch(p);
+            if developer && pre.is_empty() {
+                pre = "d".to_string();
+            }
+            digits
+        } else {
+            p
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        nums[i] = p.parse().ok()?;
+        nums[i] = digits.parse().ok()?;
     }
     Some((nums[0], nums[1], nums[2], pre))
 }
@@ -1165,6 +1360,41 @@ fn cached_update_in(cache: &serde_json::Value, current: &str, prerelease_channel
 }
 
 #[cfg(test)]
+mod developer_build_tests {
+    use super::*;
+
+    #[test]
+    fn a_d_after_the_patch_number_marks_a_developer_build() {
+        for version in ["2026.46.5d", "v2026.46.5d", " v2026.49.12d\n"] {
+            assert!(is_developer_build(version), "{version}");
+        }
+        for version in ["2026.46.5", "v2026.46.5", "2026.46.d", "2026.46d.5", "2026.46.5dd", "2026.46.5-d", "dev", "", "0.1.0"] {
+            assert!(!is_developer_build(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_developer_build_ranks_just_below_the_official_release_of_its_number() {
+        assert_eq!(parse_semver("v2026.46.5d"), Some((2026, 46, 5, "d".to_string())));
+        // The official release of the same number replaces it.
+        assert!(is_version_newer("v2026.46.5", "v2026.46.5d"));
+        assert!(!is_version_newer("v2026.46.5d", "v2026.46.5"));
+        // It is still newer than the release before it, and older than the next.
+        assert!(is_version_newer("v2026.46.5d", "v2026.46.4"));
+        assert!(!is_version_newer("v2026.46.4", "v2026.46.5d"));
+        assert!(is_version_newer("v2026.46.6", "v2026.46.5d"));
+        // The same developer build is not an update to itself.
+        assert!(!is_version_newer("v2026.46.5d", "2026.46.5d"));
+    }
+
+    #[test]
+    fn a_developer_build_counts_as_a_prerelease_install() {
+        // So Settings offers the way back to the latest official release.
+        assert!(is_prerelease_install("v2026.46.5d", &[]));
+    }
+}
+
+#[cfg(test)]
 mod cached_update_tests {
     use super::*;
     use serde_json::json;
@@ -1275,5 +1505,201 @@ mod prerelease_install_tests {
         let mut list = releases();
         list.push(ReleaseInfo { draft: true, ..release("v3.29.0", true) });
         assert!(!is_prerelease_install("v3.29.0", &list));
+    }
+}
+
+/// Install from a file: the installer above, fed from an uploaded zip that
+/// `tools/make-update-zip.py` made, on a Pi that is a temporary directory.
+#[cfg(all(test, unix))]
+mod install_from_file_tests {
+    use super::*;
+    use crate::update_file::testing::{BOARD, fake_program, stage, tool_zip};
+    use std::path::{Path, PathBuf};
+
+    const OLD: &str = "#!/bin/sh\n# the program installed before\n";
+
+    struct Pi {
+        dir: tempfile::TempDir,
+        layout: Layout,
+        /// The installed main program, as the boot picker or the unit runs it.
+        program: PathBuf,
+    }
+
+    /// A Pi on v2026.49.4. `picker` is the layout of current images, where
+    /// `sentryusb-current` points at the board's own program.
+    fn pi(picker: bool) -> Pi {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt/sentryusb");
+        let local_bin = dir.path().join("usr/local/bin");
+        std::fs::create_dir_all(&opt).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let program = if picker {
+            std::fs::write(opt.join(format!("sentryusb-{BOARD}")), OLD).unwrap();
+            std::os::unix::fs::symlink(opt.join(format!("sentryusb-{BOARD}")), opt.join("sentryusb-current")).unwrap();
+            opt.join("sentryusb-current")
+        } else {
+            std::fs::write(opt.join("sentryusb"), OLD).unwrap();
+            opt.join("sentryusb")
+        };
+        std::fs::write(opt.join("version"), "v2026.49.4").unwrap();
+        std::fs::write(local_bin.join("sentryusb-apply-runtime-patches"), "#!/bin/bash\n# the helper installed before\n").unwrap();
+        let layout = Layout { opt, root_bin: dir.path().join("root/bin"), local_bin, live: false };
+        Pi { dir, layout, program }
+    }
+
+    impl Pi {
+        async fn upload(&self, zip: &Path) -> Origin {
+            Origin::File(stage(&self.dir.path().join("mutable/sentryusb-update-file"), zip).await)
+        }
+
+        fn staged_zip(&self) -> PathBuf {
+            self.dir.path().join("mutable/sentryusb-update-file/update.zip")
+        }
+
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+        }
+
+        fn has(&self, path: &str) -> bool {
+            std::fs::symlink_metadata(self.dir.path().join(path)).is_ok()
+        }
+    }
+
+    fn statuses(updates: &mut tokio::sync::broadcast::Receiver<Vec<u8>>) -> Vec<(String, String)> {
+        let mut seen = Vec::new();
+        while let Ok(bytes) = updates.try_recv() {
+            let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(message["type"], "update_status");
+            let entry = (
+                message["data"]["status"].as_str().unwrap().to_string(),
+                message["data"]["message"].as_str().unwrap_or_default().to_string(),
+            );
+            if seen.last() != Some(&entry) {
+                seen.push(entry);
+            }
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_build_is_installed_like_a_release_and_recorded_as_its_version() {
+        for picker in [true, false] {
+            let pi = pi(picker);
+            let zip = tool_zip(&pi.dir.path().join("build"), &[BOARD, "linux-armv7"], "2026.49.5d");
+            let origin = pi.upload(&zip).await;
+            // An earlier build of the same number was installed and migrated.
+            std::fs::write(pi.layout.opt.join(".migrated-2026.49.5d"), "migrated\n").unwrap();
+
+            let hub = sentryusb_ws::Hub::new();
+            let mut updates = hub.subscribe();
+            let outcome = install(&hub, &origin, BOARD, &pi.layout).await.unwrap();
+            assert_eq!(outcome, "Updated to 2026.49.5d.");
+
+            // The board's programs are in place, swapped in beside the old ones.
+            assert_eq!(std::fs::read_to_string(&pi.program).unwrap(), fake_program("sentryusb 2026.49.5d"));
+            assert_eq!(pi.has("opt/sentryusb/sentryusb"), !picker);
+            for helper in ["sentryusb-tesla-telemetry", "sentryusb-ble-action"] {
+                let installed = pi.layout.opt.join(format!("{helper}-{BOARD}"));
+                assert_eq!(std::fs::read_to_string(&installed).unwrap(), fake_program(&format!("{helper} 2026.49.5d")));
+                assert_eq!(std::fs::read_link(pi.layout.root_bin.join(helper)).unwrap(), installed);
+            }
+            assert!(!pi.has("opt/sentryusb/sentryusb-linux-armv7"), "another board's build is not installed");
+            // The new program refreshed the archive scripts it carries.
+            assert_eq!(pi.read("opt/sentryusb/refreshed"), "sentryusb 2026.49.5d\n");
+            // The runtime-patches helper came from the zip's source and ran.
+            assert!(pi.read("usr/local/bin/sentryusb-apply-runtime-patches").contains("helper from the update file"));
+            assert_eq!(pi.read("usr/local/bin/patches-applied"), "applied\n");
+
+            // The startup migration finds this build's source, and runs again.
+            let kept = crate::update_file::kept_source(&pi.layout.opt, "2026.49.5d").unwrap();
+            let listing = std::process::Command::new("tar").arg("-tzf").arg(&kept).output().unwrap();
+            assert!(String::from_utf8(listing.stdout).unwrap().lines().any(|l| l == "sentryusb-2026.49.5d/run/archiveloop"));
+            assert!(!pi.has("opt/sentryusb/.migrated-2026.49.5d"));
+            for leftover in [".sentryusb-update.new", ".update-file-source.new", ".sentryusb-tesla-telemetry-update.new", ".sentryusb-ble-action-update.new"] {
+                assert!(!pi.has(&format!("opt/sentryusb/{leftover}")), "{leftover}");
+            }
+
+            // Progress is the normal update's, on the same topic.
+            assert_eq!(statuses(&mut updates), [
+                ("remounting", "Preparing filesystem…"),
+                ("downloading", "Unpacking update…"),
+                ("installing", "Installing update…"),
+                ("updating_scripts", "Updating archive scripts…"),
+                ("installing", "Installing components…"),
+                ("updating_scripts", "Updating scripts…"),
+            ].map(|(status, message)| (status.to_string(), message.to_string())));
+
+            // The installed version is the manifest's: a developer build.
+            let installed = pi.read("opt/sentryusb/version");
+            assert_eq!(installed, "2026.49.5d");
+            assert!(is_developer_build(&installed));
+            // The update check offers the official release of the same number
+            // or a higher one, and nothing lower.
+            for (latest, offered) in [("v2026.49.5", true), ("v2026.49.6", true), ("v2026.50.0", true), ("v2026.49.4", false)] {
+                assert_eq!(is_version_newer(latest, &installed), offered, "{latest}");
+                let cache = serde_json::json!({"latest_version": latest});
+                assert_eq!(cached_update_in(&cache, &installed, false).available, Some(offered), "{latest}");
+            }
+            // With nothing newer out, Settings offers the way back to the latest release.
+            assert!(is_prerelease_install(&installed, &[]));
+
+            // Installing leaves the upload to the caller, which discards it on success.
+            assert!(pi.staged_zip().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_program_does_not_run_changes_nothing() {
+        let pi = pi(true);
+        let build = pi.dir.path().join("build");
+        let zip = {
+            let programs = crate::update_file::testing::programs(&build, &[BOARD], "2026.49.5d");
+            std::fs::write(programs.join(format!("sentryusb-{BOARD}")), "#!/bin/sh\necho 'cannot start' >&2\nexit 1\n").unwrap();
+            let source = crate::update_file::testing::fake_source(&build);
+            crate::update_file::testing::tool(&[
+                "--programs", programs.to_str().unwrap(), "--source", source.to_str().unwrap(),
+                "--version", "2026.49.5d", "--note", "Broken build", "--commit", "b5341f24da3d",
+                "--out", build.join("out").to_str().unwrap(), "--skip-program-check",
+            ])
+            .unwrap()
+        };
+        let origin = pi.upload(&zip).await;
+        let error = install(&sentryusb_ws::Hub::new(), &origin, BOARD, &pi.layout).await.unwrap_err();
+        assert!(error.to_string().contains("cannot start"), "{error}");
+
+        assert_eq!(std::fs::read_to_string(&pi.program).unwrap(), OLD);
+        assert_eq!(pi.read("opt/sentryusb/version"), "v2026.49.4");
+        assert!(crate::update_file::kept_source(&pi.layout.opt, "2026.49.5d").is_some_and(|kept| !kept.exists()));
+        assert!(pi.read("usr/local/bin/sentryusb-apply-runtime-patches").contains("the helper installed before"));
+        assert!(!pi.has("root/bin"));
+    }
+
+    #[tokio::test]
+    async fn a_staged_file_damaged_since_its_upload_changes_nothing() {
+        let pi = pi(false);
+        let zip = tool_zip(&pi.dir.path().join("build"), &[BOARD], "2026.49.5d");
+        let origin = pi.upload(&zip).await;
+
+        // Damage the main program's packed bytes; the zip's listing still reads.
+        let mut bytes = std::fs::read(pi.staged_zip()).unwrap();
+        let name = format!("sentryusb-{BOARD}");
+        let header = bytes.windows(4 + 26 + name.len()).position(|w| w.starts_with(b"PK\x03\x04") && w.ends_with(name.as_bytes())).unwrap();
+        let data = header + 30 + name.len() + u16::from_le_bytes([bytes[header + 28], bytes[header + 29]]) as usize;
+        for byte in &mut bytes[data + 8..data + 24] {
+            *byte ^= 0x5a;
+        }
+        std::fs::write(pi.staged_zip(), bytes).unwrap();
+
+        let error = install(&sentryusb_ws::Hub::new(), &origin, BOARD, &pi.layout).await.unwrap_err().to_string();
+        assert!(error.starts_with(&format!("Couldn't unpack the update file. The update file's copy of {name} ")), "{error}");
+        assert!(error.ends_with(" Upload the file again. Your installed version wasn't changed."), "{error}");
+        assert_eq!(std::fs::read_to_string(&pi.program).unwrap(), OLD);
+        assert_eq!(pi.read("opt/sentryusb/version"), "v2026.49.4");
+        assert!(!pi.has("opt/sentryusb/.sentryusb-update.new"));
+
+        // Gone altogether: the same, before anything is touched.
+        std::fs::remove_file(pi.staged_zip()).unwrap();
+        let error = install(&sentryusb_ws::Hub::new(), &origin, BOARD, &pi.layout).await.unwrap_err().to_string();
+        assert_eq!(error, "Couldn't read the update file. The uploaded update file is no longer on the Pi. Upload the file again. Your installed version wasn't changed.");
     }
 }

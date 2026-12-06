@@ -38,6 +38,7 @@ pub mod teslacam_media;
 pub mod preferences;
 pub mod auto_update;
 pub mod update_attempt;
+pub mod update_file;
 pub mod ttl_cache;
 pub mod memory;
 pub mod logs;

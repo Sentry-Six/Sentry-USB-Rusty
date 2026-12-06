@@ -9,7 +9,13 @@
 //!
 //! Gated by a marker file (`/opt/sentryusb/.migrated-<version>`) so it runs
 //! at most once per installed version. Never touches user setup configuration.
+//!
+//! The files come from the source of the installed version: downloaded from
+//! GitHub by tag for a release, staged with the programs by an automatic
+//! update, or kept from the zip by an install from a file (a developer build
+//! has no tag to download).
 
+use std::path::Path;
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -133,7 +139,18 @@ pub async fn run_startup_migration() -> bool {
         MIGRATE_REPO, script_ref
     );
 
-    let script = migration_script_for_mode(&tarball_url, &script_ref, automatic);
+    // A version installed from a file brought its source with it.
+    let kept_source = if automatic {
+        None
+    } else {
+        sentryusb_api::update_file::kept_source(Path::new(MIGRATE_DIR), &current_version).filter(|p| p.is_file())
+    };
+    let payload = match &kept_source {
+        _ if automatic => Payload::Automatic,
+        Some(source) => Payload::UpdateFile(source),
+        None => Payload::Download,
+    };
+    let script = migration_script_for_mode(&tarball_url, &script_ref, payload);
 
     // Retry up to 3 times with exponential backoff. The script itself
     // fails fast on `curl: Could not resolve host: github.com` when DNS
@@ -203,6 +220,10 @@ pub async fn run_startup_migration() -> bool {
                 if !finish_migration(&marker_file, preparation).await {
                     return false;
                 }
+                // Root is still writable under the guard above. A source kept
+                // by an install from a file has done its job, and one left by
+                // a version since replaced has none.
+                sentryusb_api::update_file::remove_kept_sources(Path::new(MIGRATE_DIR));
                 info!("[migrate] Startup migration complete for {}", current_version);
                 return true;
             }
@@ -240,15 +261,35 @@ pub async fn run_startup_migration() -> bool {
     false
 }
 
-fn migration_script_for_mode(tarball_url: &str, release_ref: &str, automatic: bool) -> String {
+/// Where the migration script gets the installed version's source.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    /// Downloaded from GitHub: the version's tag, else the tracking branch.
+    Download,
+    /// Staged with the programs by the automatic update.
+    Automatic,
+    /// Kept from the zip by an install from a file; the path is
+    /// `sentryusb_api::update_file::kept_source`, whose version is limited
+    /// to characters a shell reads literally.
+    UpdateFile(&'a Path),
+}
+
+fn migration_script_for_mode(tarball_url: &str, release_ref: &str, payload: Payload) -> String {
     let mut script = build_migration_script(tarball_url, release_ref);
-    if automatic {
+    let local = match payload {
+        Payload::Download => None,
         // The payload was validated/staged with the target binary. Never fetch
         // main or resume a partial installation after an unexpected power cut.
+        Payload::Automatic => Some(("/opt/sentryusb/auto-update-source.tar.gz".to_string(), "SENTRYUSB_AUTOMATIC_UPDATE=1\n")),
+        // A build installed from a file has no tag on GitHub, and main is
+        // not its source.
+        Payload::UpdateFile(source) => Some((source.display().to_string(), "SENTRYUSB_UPDATE_FILE=1\n")),
+    };
+    if let Some((archive, flag)) = local {
         let start = script.find("# Download repo tarball").unwrap();
         let end = script[start..].find("# Unlock root only once").map(|n| n + start).unwrap();
-        script.replace_range(start..end, "tar xzf /opt/sentryusb/auto-update-source.tar.gz --strip-components=1 -C \"$TMPDIR\"\n\n");
-        script.insert_str(0, "SENTRYUSB_AUTOMATIC_UPDATE=1\n");
+        script.replace_range(start..end, &format!("tar xzf {archive} --strip-components=1 -C \"$TMPDIR\"\n\n"));
+        script.insert_str(0, flag);
     }
 
     script
@@ -607,6 +648,13 @@ if [ -f "$TMPDIR/server/ble/sentryusb-telemetry.service" ]; then
         echo "migrate: staged automatic-update helper missing: $_name" >&2
         exit 1
       fi
+      if [ "${{SENTRYUSB_UPDATE_FILE:-0}}" = 1 ]; then
+        # A build installed from a file has no release to download from. The
+        # install placed the helpers its zip carried; one it did not carry
+        # stays as it was.
+        echo "migrate: $_name is not installed and the update file did not carry it" >&2
+        continue
+      fi
       _url="{helper_release_base}/$_name-$_suffix"
       _staged="/opt/sentryusb/.$_name.migrate.new"
       mkdir -p /root/bin /opt/sentryusb
@@ -767,7 +815,7 @@ mod tests {
 
     #[test]
     fn automatic_migration_uses_cached_payload_and_preserves_manual_fallback() {
-        let automatic = migration_script_for_mode("https://example.invalid/release.tar.gz", "v0.0.0", true);
+        let automatic = migration_script_for_mode("https://example.invalid/release.tar.gz", "v0.0.0", Payload::Automatic);
         assert!(automatic.starts_with("SENTRYUSB_AUTOMATIC_UPDATE=1\n"));
         assert!(automatic.contains("tar xzf /opt/sentryusb/auto-update-source.tar.gz"));
         assert!(!automatic.contains("https://example.invalid/release.tar.gz"));
@@ -777,10 +825,97 @@ mod tests {
         use std::io::Write;
         child.stdin.take().unwrap().write_all(automatic.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success());
-        let manual = migration_script_for_mode("https://example.invalid/release.tar.gz", "v0.0.0", false);
+        let manual = migration_script_for_mode("https://example.invalid/release.tar.gz", "v0.0.0", Payload::Download);
         assert!(manual.contains("https://example.invalid/release.tar.gz"));
         assert!(manual.contains("FALLBACK="));
         assert!(!manual.starts_with("SENTRYUSB_AUTOMATIC_UPDATE=1"));
+    }
+
+    #[test]
+    fn a_build_installed_from_a_file_migrates_from_the_source_its_zip_carried() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sentryusb-file-migrate-{}-{nonce}", std::process::id()));
+        let top = root.join("pack/sentryusb-2026.49.5d");
+        std::fs::create_dir_all(top.join("run")).unwrap();
+        std::fs::write(top.join("run/archiveloop"), "#!/bin/bash\n# from the update file\n").unwrap();
+        let opt = root.join("opt");
+        std::fs::create_dir_all(&opt).unwrap();
+        let kept = sentryusb_api::update_file::kept_source(&opt, "2026.49.5d").unwrap();
+        assert!(std::process::Command::new("tar").arg("-czf").arg(&kept).arg("-C").arg(root.join("pack"))
+            .arg("sentryusb-2026.49.5d").status().unwrap().success());
+
+        let script = migration_script_for_mode("https://example.invalid/source.tar.gz", "2026.49.5d", Payload::UpdateFile(&kept));
+        assert!(script.starts_with("SENTRYUSB_UPDATE_FILE=1\n"));
+        // Nothing of this version is on GitHub: no tag, and main is not it.
+        assert!(!script.contains("https://example.invalid/source.tar.gz"));
+        assert!(!script.contains("FALLBACK="));
+        let mut child = std::process::Command::new("bash").arg("-n")
+            .stdin(std::process::Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        // Unpack it and install the run/ scripts the way the script does.
+        let unpack = script.find("TMPDIR=$(mktemp").unwrap();
+        let unlock = script.find("# Unlock root only once").unwrap();
+        let scripts = script.find("# ── Update run/ scripts ──").unwrap();
+        let scripts_end = script.find("# ── Update archive module scripts ──").unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let harness = format!("set -e\n{}{}", &script[unpack..unlock], &script[scripts..scripts_end])
+            .replace("/root/bin", bin.to_str().unwrap());
+        let output = std::process::Command::new("bash").args(["-c", &harness]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read_to_string(bin.join("archiveloop")).unwrap(), "#!/bin/bash\n# from the update file\n");
+
+        // Once the migration has run, the kept source goes.
+        sentryusb_api::update_file::remove_kept_sources(&opt);
+        assert!(!kept.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An update file carries only part of the source tree. Everything the
+    /// script takes from the source must be inside that part.
+    #[test]
+    fn everything_the_script_reads_is_in_an_update_files_source() {
+        let tool = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/make-update-zip.py")).unwrap();
+        let line = tool.lines().find(|l| l.starts_with("SOURCE_DIRS = (")).expect("SOURCE_DIRS in tools/make-update-zip.py");
+        let carried: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert!(carried.contains(&"run") && carried.contains(&"setup"), "{carried:?}");
+
+        let script = build_migration_script("https://example.invalid/source.tar.gz", "v0.0.0");
+        let mut read = 0;
+        for (at, _) in script.match_indices("$TMPDIR/") {
+            let path = &script[at + "$TMPDIR/".len()..];
+            let top = path.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')).next().unwrap();
+            if top.is_empty() {
+                continue;
+            }
+            assert!(carried.contains(&top), "the script reads {top}/ from the source, which tools/make-update-zip.py does not pack");
+            read += 1;
+        }
+        assert!(read >= 10, "the script's source paths were not found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_the_update_file_did_not_carry_is_left_alone_without_a_download() {
+        let script = build_migration_script("https://example.invalid/source.tar.gz", "2026.49.5d");
+        let start = script.find("    for _name in sentryusb-tesla-telemetry sentryusb-ble-action; do").unwrap();
+        let end = start + script[start..].find("\n    done").unwrap() + "\n    done".len();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sentryusb-file-helper-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("install")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let isolated = script[start..end].replace("/opt/sentryusb", root.join("install").to_str().unwrap())
+            .replace("/root/bin", root.join("bin").to_str().unwrap());
+        let harness = format!("set -eu\n_suffix=linux-arm64-a53\ncurl() {{ touch \"$TEST_DIR/requested\"; return 22; }}\n{isolated}\n");
+        let output = std::process::Command::new("bash").args(["-c", &harness])
+            .env("TEST_DIR", &root).env("SENTRYUSB_UPDATE_FILE", "1").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(!root.join("requested").exists(), "a build from a file has no release to download helpers from");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("the update file did not carry it"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The migration script is a format!() template full of shell — a
@@ -837,9 +972,13 @@ mod tests {
 
     #[test]
     fn root_is_unlocked_only_after_the_release_is_in_hand() {
-        for automatic in [false, true] {
-            let script = migration_script_for_mode("https://example.invalid/source.tar.gz", "v0.0.0", automatic);
-            let fetch = if automatic { "tar xzf /opt/sentryusb/auto-update-source.tar.gz" } else { "curl -fsSL" };
+        let kept = Path::new("/opt/sentryusb/update-file-source-2026.49.5d.tar.gz");
+        for (payload, fetch) in [
+            (Payload::Download, "curl -fsSL"),
+            (Payload::Automatic, "tar xzf /opt/sentryusb/auto-update-source.tar.gz"),
+            (Payload::UpdateFile(kept), "tar xzf /opt/sentryusb/update-file-source-2026.49.5d.tar.gz"),
+        ] {
+            let script = migration_script_for_mode("https://example.invalid/source.tar.gz", "v0.0.0", payload);
             let at = script.find(fetch).unwrap();
             let legacy = script.find("if grep -qE '^[^#]*mount\\.ctts#' /etc/fstab").unwrap();
             let legacy_end = legacy + script[legacy..].find("\nfi\n").unwrap();

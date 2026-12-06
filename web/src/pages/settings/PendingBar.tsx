@@ -1,0 +1,29 @@
+import { ProgressActivityIcon } from "@/components/icons"
+import { RowButton } from "@/components/settings/rows/SettingsRows"
+
+interface Props {
+  /** How many changes are staged. */
+  count: number
+  /** The checks before the review dialog are running. */
+  busy: boolean
+  onDiscard: () => void
+  onReview: () => void
+}
+
+/** The bar that collects the staged changes until they are applied. */
+export function PendingBar({ count, busy, onDiscard, onReview }: Props) {
+  return (
+    <div role="region" aria-label="Changes to apply"
+      className="mx-auto flex w-full max-w-[760px] flex-wrap items-center gap-3 rounded-[14px] border border-amber-400/40 bg-[rgba(16,20,27,0.97)] px-4 py-3 shadow-[0_14px_50px_rgba(0,0,0,0.6)] backdrop-blur-md">
+      <div className="min-w-[160px] flex-1">
+        <div className="t-md font-semibold">{count} change{count === 1 ? "" : "s"} to apply</div>
+        <div className="t-sm text-slate-600">The Pi restarts to apply them.</div>
+      </div>
+      <RowButton onClick={onDiscard} disabled={busy}>Discard</RowButton>
+      <RowButton kind="solid" onClick={onReview} disabled={busy}>
+        {busy && <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" />}
+        Review &amp; apply
+      </RowButton>
+    </div>
+  )
+}
