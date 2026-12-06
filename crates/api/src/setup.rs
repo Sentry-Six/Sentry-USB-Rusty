@@ -190,7 +190,7 @@ pub async fn get_setup_config(State(_s): State<AppState>) -> axum::response::Res
 
 /// PUT /api/setup/config
 pub async fn save_setup_config(
-    State(_s): State<AppState>,
+    State(s): State<AppState>,
     Json(body): Json<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let _ = sentryusb_shell::run("mount", &["/", "-o", "remount,rw"]).await;
@@ -201,7 +201,11 @@ pub async fn save_setup_config(
 
     let config_path = sentryusb_config::find_config_path();
     match sentryusb_config::write_file(config_path, &body) {
-        Ok(()) => crate::json_ok(),
+        Ok(()) => {
+            // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
+            crate::integration::reload_setting(&s.auth);
+            crate::json_ok()
+        }
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {}", e)),
     }
 }

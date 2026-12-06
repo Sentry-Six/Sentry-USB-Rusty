@@ -256,6 +256,13 @@ export CAM_SIZE=40G
 # and loaded automatically by envsetup.sh — do not add them here.
 # export MOBILE_PUSH_ENABLED=true
 
+# Home Assistant can read this Sentry USB's status over the local network:
+# battery, charging, temperatures, tire pressures, archive and storage.
+# Read-only; the car's location stays on the Pi. On unless set to false.
+# With a web login set (WEB_USERNAME and WEB_PASSWORD), Home Assistant asks
+# for that username and password once.
+# export HOME_ASSISTANT_ENABLED=false
+
 # Uncomment if setting up shell notifications.
 # export NOTIFICATION_COMMAND_ENABLED=true
 # export NOTIFICATION_COMMAND_START="ssh root@remote-server 'command args'"

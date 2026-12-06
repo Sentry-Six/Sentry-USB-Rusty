@@ -7,6 +7,7 @@ import CloudPairingSection from "@/components/CloudPairingSection"
 import { AwayModeControl } from "@/components/settings/sections/AwayModeControl"
 import { BleEnableToggle } from "@/components/settings/sections/BleEnableToggle"
 import { BlePairButton } from "@/components/settings/sections/BlePairButton"
+import { HomeAssistantSection } from "@/components/settings/sections/HomeAssistantSection"
 import type { PiStatus } from "@/lib/api"
 
 interface Props {
@@ -112,6 +113,10 @@ export function NetworkTab({ status, onOpenWizard, openTravelMode, onTravelModeC
       </SectionErrorBoundary>
       <SectionErrorBoundary>
         <CloudPairingSection />
+      </SectionErrorBoundary>
+      {/* Renders nothing while the integration is turned off in the wizard. */}
+      <SectionErrorBoundary>
+        <HomeAssistantSection />
       </SectionErrorBoundary>
     </div>
   )

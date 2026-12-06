@@ -22,6 +22,7 @@ import { rsyncSshPortError } from "./rsyncPort"
 import { KeepAwakeStep } from "./steps/KeepAwakeStep"
 import { NotificationsStep } from "./steps/NotificationsStep"
 import { SecurityStep } from "./steps/SecurityStep"
+import { HOME_ASSISTANT_SETTING, homeAssistantEnabled } from "./homeAssistant"
 import { AdvancedStep } from "./steps/AdvancedStep"
 import { ReviewStep } from "./steps/ReviewStep"
 
@@ -322,6 +323,8 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
     USE_EXFAT: "true",
     RTC_BATTERY_ENABLED: "false",
     RTC_TRICKLE_CHARGE: "false",
+    // On unless the config turns it off, as the Pi reads it.
+    [HOME_ASSISTANT_SETTING]: "true",
   }
   const [formData, setFormData] = useState<SetupFormData>({ ...defaults, ...(initialData ?? {}) })
   // Mirror formData into a ref so handleApply can read the latest value
@@ -639,6 +642,8 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
       for (const [enableField, fields] of Object.entries(notificationEnableMap)) {
         configData[enableField] = fields.some((k) => (dataToSave[k] ?? "").trim() !== "") ? "true" : "false"
       }
+      // Always written, so the saved config says which it is.
+      configData[HOME_ASSISTANT_SETTING] = homeAssistantEnabled(dataToSave) ? "true" : "false"
 
       // Pre-flight: ask the backend whether the proposed drive sizes
       // fit on the backingfiles partition (after a 10% safety reserve

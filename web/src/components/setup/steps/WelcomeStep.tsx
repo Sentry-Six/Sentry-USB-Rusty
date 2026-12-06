@@ -57,7 +57,7 @@ const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
   },
   security: {
     label: "Security",
-    keys: ["WEB_PASSWORD", "SSH_PUBLIC_KEY", "DISABLE_SSH_PASSWORD"],
+    keys: ["WEB_PASSWORD", "SSH_PUBLIC_KEY", "DISABLE_SSH_PASSWORD", "HOME_ASSISTANT_ENABLED"],
   },
   advanced: {
     label: "Advanced",

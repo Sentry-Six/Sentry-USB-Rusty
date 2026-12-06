@@ -2,6 +2,7 @@ import { LockIcon } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { SecretInput } from "../SecretInput"
 import { cn } from "@/lib/utils"
+import { HOME_ASSISTANT_HINT, HOME_ASSISTANT_SETTING, homeAssistantEnabled } from "../homeAssistant"
 
 function Field({ label, field, type = "text", placeholder, data, onChange, hint, error }: {
   label: string; field: string; type?: string; placeholder?: string
@@ -50,6 +51,21 @@ export function SecurityStep({ data, onChange }: StepProps) {
           <Field label="Web Password" field="WEB_PASSWORD" type="password" placeholder="password" data={data} onChange={onChange}
             error={!!(data.WEB_USERNAME?.trim() && !data.WEB_PASSWORD?.trim())} />
         </div>
+      </div>
+
+      {/* Home Assistant */}
+      <div>
+        <h4 className="mb-2 text-sm font-semibold text-slate-300">Home Assistant</h4>
+        <label className="flex cursor-pointer items-center gap-2">
+          <input type="checkbox" checked={homeAssistantEnabled(data)}
+            onChange={(e) => onChange(HOME_ASSISTANT_SETTING, e.target.checked ? "true" : "false")}
+            className="h-4 w-4 rounded border-white/20 bg-white/5 accent-blue-500" />
+          <span className="text-sm text-slate-300">Let Home Assistant read this Sentry USB</span>
+        </label>
+        <p className="mt-1 text-xs text-slate-500">{HOME_ASSISTANT_HINT}</p>
+        <p className="mt-1 text-xs text-slate-600">
+          With a web username and password set above, Home Assistant asks for them once when you add this Sentry USB.
+        </p>
       </div>
     </div>
   )

@@ -788,6 +788,11 @@ fn cached_snapshot_scan() -> SnapshotScan {
     scan
 }
 
+/// Snapshots on the footage drive, from the same cached scan as `/api/status`.
+pub(crate) fn snapshot_count() -> usize {
+    cached_snapshot_scan().count
+}
+
 /// Scans only top-level numeric snapshot directories, avoiding autofs symlinks.
 fn scan_snapshots(base: &std::path::Path) -> SnapshotScan {
     let mut scan = SnapshotScan { count: 0, oldest_unix: None, newest_unix: None };

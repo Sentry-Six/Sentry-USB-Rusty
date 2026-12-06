@@ -1,5 +1,6 @@
 import { CheckCircleIcon } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
+import { HOME_ASSISTANT_SETTING, homeAssistantEnabled } from "../homeAssistant"
 
 const sections = [
   {
@@ -38,7 +39,7 @@ const sections = [
   },
   {
     title: "Security",
-    fields: ["WEB_USERNAME", "WEB_PASSWORD"],
+    fields: ["WEB_USERNAME", "WEB_PASSWORD", HOME_ASSISTANT_SETTING],
   },
   {
     title: "Advanced",
@@ -78,6 +79,9 @@ function formatReviewValue(key: string, value: string, data: StepProps["data"]):
   if (key === "NFS_VERSION") {
     return value.trim() || "3"
   }
+  if (key === HOME_ASSISTANT_SETTING) {
+    return homeAssistantEnabled(data) ? "Enabled" : "Disabled"
+  }
   if (key === "RTC_BATTERY_ENABLED" || key === "RTC_TRICKLE_CHARGE") {
     return value === "true" ? "Enabled" : "Disabled"
   }
@@ -107,10 +111,11 @@ export function ReviewStep({ data, setupAlreadyFinished }: StepProps) {
 
       {sections.map((section) => {
         // The NFS version always shows for an NFS archive, as 3 when it was
-        // never set, and never for another archive system.
+        // never set, and never for another archive system. Home Assistant
+        // always shows: unset means on.
         const activeFields = section.fields.filter((f) => f === "NFS_VERSION"
           ? data.ARCHIVE_SYSTEM === "nfs"
-          : data[f] && data[f].trim() !== "")
+          : f === HOME_ASSISTANT_SETTING || (data[f] && data[f].trim() !== ""))
         if (activeFields.length === 0) return null
 
         return (

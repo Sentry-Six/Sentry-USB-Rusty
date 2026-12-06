@@ -1,0 +1,7 @@
+/** A date and time to the minute, in the browser's own format. */
+export function connectionTime(value: string | null): string | null {
+  if (!value) return null
+  const time = new Date(value)
+  if (Number.isNaN(time.getTime())) return null
+  return time.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+}

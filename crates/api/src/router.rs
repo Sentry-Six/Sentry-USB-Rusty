@@ -328,7 +328,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/cloud/pair/cancel", post(crate::cloud::pair_cancel))
         .route("/api/cloud/unpair", post(crate::cloud::unpair))
         .route("/api/cloud/upload-now", post(crate::cloud::upload_now))
-        .route("/api/cloud/backfill-ble", post(crate::cloud::backfill_ble));
+        .route("/api/cloud/backfill-ble", post(crate::cloud::backfill_ble))
+        // Home Assistant: a read-only status behind its own access key, the
+        // sign-in that issues the key, and the Settings page's list of
+        // connections. The auth middleware gates `/api/integration/*`.
+        .route(crate::integration::STATUS_PATH, get(crate::integration::status))
+        .merge(crate::integration::routes());
 
     api.with_state(state)
 }

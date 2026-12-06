@@ -426,9 +426,81 @@ fn to_base36(mut n: u64) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+/// When an archive last finished and last failed (unix time), as recorded
+/// in the history by the archive loop's result notifications.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveResults {
+    pub last_complete: Option<i64>,
+    pub last_error: Option<i64>,
+}
+
+fn archive_results_in(events: &[NotificationEvent], settings: &NotificationSettings) -> ArchiveResults {
+    let newest = |event_type: &str| {
+        events.iter().filter(|e| e.event_type == event_type && e.timestamp > 0).map(|e| e.timestamp).max()
+    };
+    // A result type that is switched off is not recorded, so what the
+    // history holds for it may be out of date: report nothing instead.
+    ArchiveResults {
+        last_complete: if settings.archive_complete { newest("archive_complete") } else { None },
+        last_error: if settings.archive_error { newest("archive_error") } else { None },
+    }
+}
+
+/// The archive results in the history. The file is read again only when it
+/// has changed.
+pub(crate) fn archive_results() -> ArchiveResults {
+    static CACHE: std::sync::Mutex<Option<(std::time::SystemTime, Vec<NotificationEvent>)>> =
+        std::sync::Mutex::new(None);
+    let settings = load_settings();
+    let _guard = HISTORY_LOCK.read().unwrap_or_else(|p| p.into_inner());
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let modified = std::fs::metadata(HISTORY_PATH).and_then(|m| m.modified()).ok();
+    match (modified, cache.as_ref()) {
+        (Some(modified), Some((cached_at, events))) if modified == *cached_at => {
+            archive_results_in(events, &settings)
+        }
+        _ => {
+            let mut events = load_history_locked().unwrap_or_default();
+            events.retain(|e| matches!(e.event_type.as_str(), "archive_complete" | "archive_error"));
+            let results = archive_results_in(&events, &settings);
+            *cache = modified.map(|modified| (modified, events));
+            results
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_results_are_the_newest_of_each_kind_and_only_for_recorded_kinds() {
+        let event = |event_type: &str, timestamp: i64| NotificationEvent {
+            event_type: event_type.into(),
+            timestamp,
+            ..Default::default()
+        };
+        let events = [
+            event("archive_error", 400),
+            event("update", 500),
+            event("archive_complete", 300),
+            event("archive_complete", 100),
+            event("archive_start", 250),
+        ];
+        let mut settings = NotificationSettings::default();
+        assert_eq!(
+            archive_results_in(&events, &settings),
+            ArchiveResults { last_complete: Some(300), last_error: Some(400) }
+        );
+        assert_eq!(archive_results_in(&[], &settings), ArchiveResults::default());
+        settings.archive_complete = false;
+        assert_eq!(
+            archive_results_in(&events, &settings),
+            ArchiveResults { last_complete: None, last_error: Some(400) }
+        );
+        settings.archive_error = false;
+        assert_eq!(archive_results_in(&events, &settings), ArchiveResults::default());
+    }
 
     #[test]
     fn notification_corrupt_history_rejects_append_and_dismiss_without_losing_bytes() {

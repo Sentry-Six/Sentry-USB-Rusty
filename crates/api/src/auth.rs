@@ -26,19 +26,90 @@ struct AuthInner {
     password: String,
     sessions: RwLock<HashMap<String, SystemTime>>,
     sessions_file: PathBuf,
+    /// The Home Assistant integration's switch and access keys. A key opens
+    /// `/api/integration/*` and nothing else; see `auth_middleware`.
+    integration: crate::integration::Access,
 }
+
+/// Why a sign-in was turned away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginRefusal {
+    /// Too many failed attempts from this address; see `LOGIN_RATE_WINDOW`.
+    RateLimited,
+    WrongCredentials,
+}
+
+/// What the web login answers while an address is locked out. The Home
+/// Assistant sign-in answers the same.
+pub(crate) const RATE_LIMITED_MESSAGE: &str = "Too many failed attempts — try again in a few minutes";
 
 impl AuthState {
     /// Create authentication state with no credentials.
     pub fn disabled() -> Self {
+        Self::with_login("", "", PathBuf::new(), crate::integration::Access::open())
+    }
+
+    fn with_login(
+        username: &str,
+        password: &str,
+        sessions_file: PathBuf,
+        integration: crate::integration::Access,
+    ) -> Self {
         AuthState {
             inner: std::sync::Arc::new(AuthInner {
-                username: String::new(),
-                password: String::new(),
+                username: username.to_string(),
+                password: password.to_string(),
                 sessions: RwLock::new(HashMap::new()),
-                sessions_file: PathBuf::new(),
+                sessions_file,
+                integration,
             }),
         }
+    }
+
+    /// A state for tests: this web login (none when either part is empty),
+    /// nothing on disk, and the Home Assistant integration on or off.
+    #[cfg(test)]
+    pub(crate) fn for_tests(username: &str, password: &str, integration_enabled: bool) -> Self {
+        Self::for_tests_in(None, username, password, integration_enabled)
+    }
+
+    /// As `for_tests`, with the Home Assistant keys kept in `folder` the way
+    /// `init_auth` keeps them on `/mutable`.
+    #[cfg(test)]
+    pub(crate) fn for_tests_in(
+        folder: Option<&Path>,
+        username: &str,
+        password: &str,
+        integration_enabled: bool,
+    ) -> Self {
+        use crate::integration::keys::KeyStore;
+        let login = (!username.is_empty() && !password.is_empty()).then_some((username, password));
+        let keys = match folder {
+            Some(folder) => KeyStore::in_folder(folder, login),
+            None => KeyStore::in_memory(login),
+        };
+        Self::with_login(username, password, PathBuf::new(), crate::integration::Access::new(integration_enabled, keys))
+    }
+
+    /// The Home Assistant integration's switch and access keys.
+    pub fn integration(&self) -> &crate::integration::Access {
+        &self.inner.integration
+    }
+
+    /// The one check of a username and password: the web login and the Home
+    /// Assistant sign-in both go through it, so they share the lockout.
+    /// A failure counts toward the lockout of `ip`.
+    pub(crate) fn check_login(&self, ip: &str, username: &str, password: &str) -> Result<(), LoginRefusal> {
+        if login_rate_limited(ip) {
+            warn!("[auth] Login rate limit hit for {}", ip);
+            return Err(LoginRefusal::RateLimited);
+        }
+        if !self.check_credentials(username, password) {
+            record_login_failure(ip);
+            warn!("[auth] Failed login attempt for user {:?} from {}", username, ip);
+            return Err(LoginRefusal::WrongCredentials);
+        }
+        Ok(())
     }
 
     /// Whether authentication is required.
@@ -203,14 +274,16 @@ pub fn init_auth() -> AuthState {
         info!("[auth] Web authentication enabled for user {:?}", username);
     }
 
-    let state = AuthState {
-        inner: std::sync::Arc::new(AuthInner {
-            username,
-            password,
-            sessions: RwLock::new(HashMap::new()),
-            sessions_file,
-        }),
-    };
+    // Home Assistant's access keys stand for this web login. Opening the
+    // store with the login read just now is what signs Home Assistant out
+    // when the password changed or the login was switched off: the daemon
+    // reads the login only here, at start.
+    let login = (!username.is_empty() && !password.is_empty()).then_some((username.as_str(), password.as_str()));
+    let integration = crate::integration::Access::new(
+        crate::integration::enabled_in(&active),
+        crate::integration::keys::KeyStore::in_folder(Path::new(sentryusb_config::mutable_dir()), login),
+    );
+    let state = AuthState::with_login(&username, &password, sessions_file, integration);
 
     state.load_from_disk();
     state.start_cleanup_task();
@@ -235,11 +308,19 @@ pub async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let path = req.uri().path().to_string();
+
+    // The Home Assistant integration has its own rules: its switch applies
+    // with or without a web login, and it is the only place an access key
+    // is looked at. Nothing below reads the Authorization header, so a key
+    // opens no other route.
+    if crate::integration::is_integration_path(&path) {
+        return crate::integration::gate(&auth, req, next).await;
+    }
+
     if !auth.auth_required() {
         return next.run(req).await;
     }
-
-    let path = req.uri().path().to_string();
 
     if !path.starts_with("/api/") {
         return next.run(req).await;
@@ -416,21 +497,15 @@ pub async fn handle_login(
     }
 
     let ip = addr.ip().to_canonical().to_string();
-    if login_rate_limited(&ip) {
-        warn!("[auth] Login rate limit hit for {}", ip);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "Too many failed attempts — try again in a few minutes"
-            })),
-        )
-            .into_response();
-    }
-
-    if !auth.check_credentials(&req.username, &req.password) {
-        record_login_failure(&ip);
-        warn!("[auth] Failed login attempt for user {:?} from {}", req.username, ip);
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid username or password"}))).into_response();
+    match auth.check_login(&ip, &req.username, &req.password) {
+        Ok(()) => {}
+        Err(LoginRefusal::RateLimited) => {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": RATE_LIMITED_MESSAGE })))
+                .into_response();
+        }
+        Err(LoginRefusal::WrongCredentials) => {
+            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid username or password"}))).into_response();
+        }
     }
 
     let token = match auth.create_session() {
@@ -518,14 +593,7 @@ mod media_gate_tests {
     use tower::ServiceExt;
 
     fn auth(username: &str, password: &str) -> AuthState {
-        AuthState {
-            inner: std::sync::Arc::new(AuthInner {
-                username: username.into(),
-                password: password.into(),
-                sessions: RwLock::new(HashMap::new()),
-                sessions_file: PathBuf::new(),
-            }),
-        }
+        AuthState::for_tests(username, password, true)
     }
 
     /// Laid out like the real server: a media mount, a gated page outside

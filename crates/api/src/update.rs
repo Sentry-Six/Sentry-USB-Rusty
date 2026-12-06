@@ -914,11 +914,51 @@ pub async fn check_for_update(
     State(_s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    let include_prerelease = params.get("include_prerelease").map(String::as_str) == Some("true");
+    let result = check_releases(include_prerelease).await;
+    // Opt-in device reporting is independent of GitHub availability.
+    crate::device_reporting::nudge();
+    (StatusCode::OK, Json(result))
+}
+
+/// Where the last successful check is kept across restarts. The cache in
+/// /tmp is gone after a reboot; this copy is what Home Assistant is told
+/// until the next check.
+fn last_known_update_path() -> std::path::PathBuf {
+    std::path::Path::new(sentryusb_config::mutable_dir()).join(".sentryusb-update-check.json")
+}
+
+/// The check Home Assistant's "Check for updates" asks for: the one Settings
+/// runs, at most once a minute (a press sooner than that gets the answer of
+/// the check before it).
+pub(crate) async fn check_for_integration() -> Result<CachedUpdate, String> {
+    const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    static LAST_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    let due = {
+        let mut last = LAST_CHECK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let due = last.is_none_or(|at| at.elapsed() >= MIN_INTERVAL);
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if due {
+        let result = check_releases(false).await;
+        if let Some(error) = result["error"].as_str() {
+            return Err(format!("Sentry USB could not check for updates: {error}"));
+        }
+    }
+    Ok(tokio::task::spawn_blocking(cached_update).await.unwrap_or_default())
+}
+
+/// Asks GitHub for the releases, compares them with the running version and
+/// caches a successful answer for `/api/system/update-status`.
+async fn check_releases(mut include_prerelease: bool) -> serde_json::Value {
     let current = read_current_version();
     let can_update = !current.is_empty() && current != "dev";
 
     // Either the request or saved channel can enable prerelease discovery.
-    let mut include_prerelease = params.get("include_prerelease").map(String::as_str) == Some("true");
     if !include_prerelease {
         let prefs = crate::preferences::load_prefs();
         if prefs.get("update_channel").and_then(|v| v.as_str()) == Some("prerelease") {
@@ -929,17 +969,11 @@ pub async fn check_for_update(
     let releases = match fetch_releases().await {
         Ok(rs) => rs,
         Err(msg) => {
-            // Opt-in device reporting is independent of GitHub availability.
-            crate::device_reporting::nudge();
-
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "available": false,
-                    "update_available": false,
-                    "error": msg,
-                })),
-            );
+            return serde_json::json!({
+                "available": false,
+                "update_available": false,
+                "error": msg,
+            });
         }
     };
 
@@ -989,14 +1023,18 @@ pub async fn check_for_update(
         }
     }
 
-    // Cache the result for subsequent Settings loads.
+    // Cache the result for subsequent Settings loads, and keep a copy that
+    // survives a restart.
     if let Ok(data) = serde_json::to_vec(&result) {
-        let _ = std::fs::write(UPDATE_CHECK_CACHE, data);
+        let _ = std::fs::write(UPDATE_CHECK_CACHE, &data);
+        let last_known = last_known_update_path();
+        let temporary = last_known.with_extension("json.tmp");
+        if std::fs::write(&temporary, &data).is_ok() {
+            let _ = std::fs::rename(&temporary, &last_known);
+        }
     }
 
-    crate::device_reporting::nudge();
-
-    (StatusCode::OK, Json(result))
+    result
 }
 
 #[derive(Clone)]
@@ -1071,6 +1109,92 @@ pub async fn get_update_status(State(_s): State<AppState>) -> (StatusCode, Json<
                 "checked_at": "",
             })),
         ),
+    }
+}
+
+/// What the last update check found, without checking again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CachedUpdate {
+    /// Whether a newer release exists, by the last successful check. `None`
+    /// when this Pi has never completed one.
+    pub available: Option<bool>,
+    /// The newest release the check found on this Pi's update channel.
+    pub latest_version: Option<String>,
+}
+
+pub(crate) fn cached_update() -> CachedUpdate {
+    // This boot's check when there is one, else the last one kept on disk.
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).ok().and_then(|cache| serde_json::from_str::<serde_json::Value>(&cache).ok())
+    };
+    let Some(cache) = read(std::path::Path::new(UPDATE_CHECK_CACHE)).or_else(|| read(&last_known_update_path()))
+    else {
+        return CachedUpdate::default();
+    };
+    let prerelease_channel = crate::preferences::load_prefs()
+        .get("update_channel")
+        .and_then(|v| v.as_str())
+        == Some("prerelease");
+    cached_update_in(&cache, &read_current_version(), prerelease_channel)
+}
+
+/// The cached check compared with the version running now, so `available`
+/// turns false once the update it found is installed.
+fn cached_update_in(cache: &serde_json::Value, current: &str, prerelease_channel: bool) -> CachedUpdate {
+    fn version(value: &serde_json::Value) -> Option<&str> {
+        value.as_str().map(str::trim).filter(|v| !v.is_empty())
+    }
+    let stable = version(&cache["latest_version"]);
+    let prerelease = if prerelease_channel { version(&cache["prerelease"]["version"]) } else { None };
+    let latest_version = match (stable, prerelease) {
+        (Some(stable), Some(prerelease)) if is_version_newer(prerelease, stable) => Some(prerelease),
+        (stable, prerelease) => stable.or(prerelease),
+    };
+    let available = if current.is_empty() || current == "dev" {
+        None
+    } else {
+        let newer = |version: Option<&str>| version.map(|v| is_version_newer(v, current));
+        match (newer(stable), newer(prerelease)) {
+            (None, None) => None,
+            (stable, prerelease) => Some(stable == Some(true) || prerelease == Some(true)),
+        }
+    };
+    CachedUpdate { available, latest_version: latest_version.map(str::to_owned) }
+}
+
+#[cfg(test)]
+mod cached_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn found(available: Option<bool>, latest_version: Option<&str>) -> CachedUpdate {
+        CachedUpdate { available, latest_version: latest_version.map(str::to_owned) }
+    }
+
+    #[test]
+    fn the_cached_check_is_compared_with_the_running_version() {
+        let cache = json!({"update_available": true, "latest_version": "v3.28.0"});
+        assert_eq!(cached_update_in(&cache, "v3.27.0", false), found(Some(true), Some("v3.28.0")));
+        // Installed since the check: the stale flag in the cache doesn't count.
+        assert_eq!(cached_update_in(&cache, "v3.28.0", false), found(Some(false), Some("v3.28.0")));
+        assert_eq!(cached_update_in(&cache, "dev", false), found(None, Some("v3.28.0")));
+    }
+
+    #[test]
+    fn a_failed_or_missing_check_is_unknown() {
+        let failed = json!({"available": false, "update_available": false, "error": "offline"});
+        assert_eq!(cached_update_in(&failed, "v3.27.0", false), CachedUpdate::default());
+        assert_eq!(cached_update_in(&json!({}), "v3.27.0", true), CachedUpdate::default());
+    }
+
+    #[test]
+    fn prereleases_count_only_on_the_prerelease_channel() {
+        let cache = json!({"latest_version": "v3.27.0", "prerelease": {"version": "v3.28.0-beta.1"}});
+        assert_eq!(cached_update_in(&cache, "v3.27.0", false), found(Some(false), Some("v3.27.0")));
+        assert_eq!(cached_update_in(&cache, "v3.27.0", true), found(Some(true), Some("v3.28.0-beta.1")));
+        // A stable release newer than the prerelease is the latest on both.
+        let cache = json!({"latest_version": "v3.28.0", "prerelease": {"version": "v3.28.0-beta.1"}});
+        assert_eq!(cached_update_in(&cache, "v3.27.0", true), found(Some(true), Some("v3.28.0")));
     }
 }
 
