@@ -20,7 +20,7 @@ Turn on **Install stable updates automatically** under **Settings â†’ Updates â†
 When it's on, Sentry USB installs a new **stable** release right after an archive that copied new footage, which normally means the car is parked at home. Before it installs, it checks that:
 
 - the archive is still reachable, and
-- if Tesla BLE is paired, the car is in **Park** with **Sentry Mode off**. (If your keep-awake method uses Sentry Mode, only Park is checked.)
+- if Tesla BLE is paired, the car is in **Park** with **Sentry Mode off**. (If your keep-awake method uses Sentry Mode, only Park is checked.) Some cars report no gear while parked and off; for those, a car that is plugged in counts as parked.
 
 If a check fails, it waits for the next archive and tries again.
 

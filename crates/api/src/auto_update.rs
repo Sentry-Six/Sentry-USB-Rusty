@@ -31,14 +31,62 @@ fn valid_cycle(c: &Cycle) -> bool {
         control.active_cycle().as_deref() == Some(c.cycle_id.as_str()) && !control.cycle_cancelled(&c.cycle_id)
 }
 
-/// Only a live Park response may admit an update on a paired vehicle.
+/// A live Park response admits an update on a paired vehicle, and a live
+/// driving gear always refuses it. Some cars report no gear while parked and
+/// off: when the query fails or names no gear, a car that is plugged in
+/// counts as parked. `plugged_in` is asked only then.
 /// The future is deliberately not polled for unpaired installations.
-async fn final_drive_check(paired: bool, query: impl std::future::Future<Output = Result<String>>) -> Result<()> {
-    if paired {
-        let gear = query.await.context("Could not confirm vehicle is parked; skipping update until next archive")?;
-        ensure!(gear.trim() == "P", "Vehicle is not confirmed in Park; skipping update until next archive");
+async fn final_drive_check(
+    paired: bool,
+    query: impl std::future::Future<Output = Result<String>>,
+    plugged_in: impl FnOnce() -> bool,
+) -> Result<()> {
+    if !paired {
+        return Ok(());
     }
-    Ok(())
+    let gear = query.await;
+    match gear.as_deref().map(str::trim) {
+        Ok("P") => return Ok(()),
+        Ok("D" | "R" | "N") => {}
+        _ if plugged_in() => {
+            tracing::info!("[auto-update] The car reported no gear; it is plugged in, so it counts as parked");
+            return Ok(());
+        }
+        _ => {}
+    }
+    gear.context("Could not confirm vehicle is parked; skipping update until next archive")?;
+    anyhow::bail!("Vehicle is not confirmed in Park; skipping update until next archive")
+}
+
+/// How old the recorded charging state may be to stand in for a gear the
+/// car did not report.
+const PLUGGED_IN_MAX_AGE_SECS: i64 = 300;
+
+/// The telemetry daemon's last charging reading says a cable is connected,
+/// the reading is at most PLUGGED_IN_MAX_AGE_SECS old (the file's age plus
+/// the reading's own), and the same file reports no driving gear.
+fn gate_says_plugged_in(gate: &str, now: i64) -> bool {
+    let value = |key: &str| gate.lines().find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='));
+    let number = |key: &str| value(key).and_then(|v| v.parse::<i64>().ok());
+    let connected = matches!(value("charging_state"),
+        Some("NoPower" | "Starting" | "Charging" | "Complete" | "Stopped" | "Calibrating"));
+    let age = number("updated")
+        .and_then(|updated| now.checked_sub(updated))
+        .zip(number("charging_state_age_s"))
+        .and_then(|(file_age, reading_age)| file_age.checked_add(reading_age));
+    connected
+        && value("charging_state_stale") != Some("true")
+        && age.is_some_and(|seconds| (0..=PLUGGED_IN_MAX_AGE_SECS).contains(&seconds))
+        && !gate_says_driving(gate)
+}
+
+fn plugged_in_now() -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| i64::try_from(d.as_secs()).ok());
+    match (std::fs::read_to_string("/mutable/sentryusb-ble-gate.txt"), now) {
+        (Ok(gate), Some(now)) => gate_says_plugged_in(&gate, now),
+        _ => false,
+    }
 }
 
 fn sentry_keep_awake(config: &sentryusb_config::SetupConfig) -> bool {
@@ -61,6 +109,7 @@ async fn final_install_gate(
     stop_keep_awake: impl std::future::Future<Output = Result<()>>,
     sentry: impl std::future::Future<Output = Result<String>>,
     gear: impl std::future::Future<Output = Result<String>>,
+    plugged_in: impl FnOnce() -> bool,
     archive: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     // A successful reboot never returns to archiveloop's awake_stop. Perform
@@ -68,7 +117,7 @@ async fn final_install_gate(
     stop_keep_awake.await?;
     final_sentry_check(paired, sentry_keep_awake, sentry).await?;
     // Gear follows the Sentry query; reachability follows both BLE requests.
-    final_drive_check(paired, gear).await?;
+    final_drive_check(paired, gear, plugged_in).await?;
     archive.await
 }
 
@@ -212,7 +261,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
         }, async {
             sentryusb_shell::run_with_timeout(Duration::from_secs(65),
                 "/root/bin/sentryusb-ble-action", &["drive-state"]).await
-        }, recheck(state, &c)).await?;
+        }, plugged_in_now, recheck(state, &c)).await?;
         let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
@@ -441,6 +490,8 @@ mod tests {
                 async { calls.borrow_mut().push("stop"); ensure!(fail_at != "stop", "stop failed"); Ok(()) },
                 async { calls.borrow_mut().push("sentry"); Ok(if fail_at == "sentry" { "On" } else { "Off" }.into()) },
                 async { calls.borrow_mut().push("gear"); Ok(if fail_at == "gear" { "D" } else { "P" }.into()) },
+                // Plugged in, which never overrides the driving gear above.
+                || true,
                 async { calls.borrow_mut().push("archive"); ensure!(fail_at != "archive", "archive lost"); Ok(()) },
             ).await;
             assert_eq!(result.is_ok(), fail_at == "none");
@@ -448,20 +499,60 @@ mod tests {
             assert_eq!(&*calls.borrow(), &["stop", "sentry", "gear", "archive"][..expected]);
         }
         final_install_gate(false, false, async { Ok(()) }, async { panic!("unpaired Sentry query") },
-            async { panic!("unpaired gear query") }, async { Ok(()) }).await.unwrap();
+            async { panic!("unpaired gear query") }, || panic!("unpaired charging check"), async { Ok(()) }).await.unwrap();
     }
     #[tokio::test]
     async fn final_ble_check_requires_live_park_when_paired() {
         for state in ["P", "P\n", "D", "R", "N", "", "Unknown", "Park\nD"] {
-            let result = final_drive_check(true, async { Ok(state.to_owned()) }).await;
+            let result = final_drive_check(true, async { Ok(state.to_owned()) }, || false).await;
             assert_eq!(result.is_ok(), state.trim() == "P", "state {state:?}");
         }
-        assert!(final_drive_check(true, async { anyhow::bail!("BLE unavailable") }).await.is_err());
+        let unreachable = final_drive_check(true, async { anyhow::bail!("BLE unavailable") }, || false).await;
+        assert!(format!("{:#}", unreachable.unwrap_err()).starts_with("Could not confirm vehicle is parked"));
+    }
+
+    #[tokio::test]
+    async fn a_plugged_in_car_counts_as_parked_only_when_no_gear_is_reported() {
+        // No gear (some cars report none while parked and off): plugged in is enough.
+        for state in ["", "Unknown", "Park\nD"] {
+            final_drive_check(true, async { Ok(state.to_owned()) }, || true).await.unwrap();
+        }
+        final_drive_check(true, async { anyhow::bail!("car reported no gear (may be asleep)") }, || true).await.unwrap();
+        // A driving gear refuses the update whatever the charging state says.
+        for state in ["D", "R", "N", "D\n"] {
+            let refused = final_drive_check(true, async { Ok(state.to_owned()) }, || panic!("a real gear needs no charging check")).await;
+            assert!(refused.is_err(), "state {state:?}");
+        }
+        // Park needs no second opinion.
+        final_drive_check(true, async { Ok("P".to_owned()) }, || panic!("Park needs no charging check")).await.unwrap();
+    }
+
+    #[test]
+    fn plugged_in_needs_a_recent_connected_reading_and_no_driving_gear() {
+        let gate = |charging: &str, age: i64, extra: &str|
+            format!("sentry_mode=Off\ncharging_state={charging}\ncharging_state_age_s={age}\n{extra}shift_state=absent\nupdated=1000\n");
+        for state in ["NoPower", "Starting", "Charging", "Complete", "Stopped", "Calibrating"] {
+            assert!(gate_says_plugged_in(&gate(state, 30, ""), 1010), "{state}");
+        }
+        for state in ["Disconnected", "Unknown", "unknown", ""] {
+            assert!(!gate_says_plugged_in(&gate(state, 30, ""), 1010), "{state}");
+        }
+        // The reading's age is the file's age plus its own.
+        assert!(gate_says_plugged_in(&gate("Charging", 200, ""), 1100));
+        assert!(!gate_says_plugged_in(&gate("Charging", 200, ""), 1101));
+        assert!(!gate_says_plugged_in(&gate("Charging", 700, "charging_state_stale=true\n"), 1000));
+        // A clock that went backwards, or a file with no age or timestamp, proves nothing.
+        assert!(!gate_says_plugged_in(&gate("Charging", 30, ""), 900));
+        assert!(!gate_says_plugged_in("charging_state=Charging\nupdated=1000\n", 1010));
+        assert!(!gate_says_plugged_in("charging_state=Charging\ncharging_state_age_s=30\n", 1010));
+        // A current driving gear in the same file wins.
+        assert!(!gate_says_plugged_in(
+            "charging_state=Complete\ncharging_state_age_s=30\nshift_state=Drive\nshift_state_age_s=5\nupdated=1000\n", 1010));
     }
 
     #[tokio::test]
     async fn unpaired_install_does_not_attempt_a_ble_query() {
-        final_drive_check(false, async { panic!("must not query an unpaired car") }).await.unwrap();
+        final_drive_check(false, async { panic!("must not query an unpaired car") }, || panic!("must not check charging")).await.unwrap();
     }
     #[tokio::test]
     async fn sentry_requires_off_except_for_configured_sentry_keep_awake() {
