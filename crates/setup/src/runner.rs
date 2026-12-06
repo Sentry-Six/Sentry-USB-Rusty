@@ -19,6 +19,9 @@ const SETUP_LOG: &str = "/sentryusb/sentryusb-setup.log";
 const SETUP_PHASES_FILE: &str = "/sentryusb/setup-phases.jsonl";
 const SETUP_FINISHED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_FINISHED";
 const SETUP_STARTED_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_STARTED";
+/// Written by the API when a run fails. Cleared here, where the boot
+/// partition is known to be writable, so a good run never leaves it behind.
+pub const SETUP_ERROR_MARKER: &str = "/sentryusb/SENTRYUSB_SETUP_ERROR";
 /// Records the DATA_DRIVE that successfully completed setup, so a
 /// subsequent re-run can detect a swap to a different external disk
 /// and only format the new one (Change 7). Empty file for SD-card
@@ -97,6 +100,8 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     let already_finished = Path::new(SETUP_FINISHED_MARKER).exists();
 
     let _ = std::fs::remove_file(SETUP_FINISHED_MARKER);
+    // A new attempt supersedes the prior failure.
+    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
     let _ = std::fs::create_dir_all("/sentryusb");
     let _ = std::fs::write(SETUP_STARTED_MARKER, "");
 
@@ -305,6 +310,7 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // actually lands, and don't swallow its error.
     crate::readonly::ensure_boot_rw().await;
     let _ = std::fs::remove_file(SETUP_STARTED_MARKER);
+    let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
     if let Err(e) = std::fs::write(SETUP_FINISHED_MARKER, "") {
         error!(
             "[setup] CRITICAL: failed to write {} ({e}). Setup will re-run on \
