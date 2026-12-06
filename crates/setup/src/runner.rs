@@ -185,7 +185,16 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     }
 
     // Package index refresh.
-    update_package_index(&emitter).await?;
+    if let Err(e) = update_package_index(&emitter).await {
+        // A finished setup already has its packages, so a re-run goes on
+        // without the refresh: a run that was left for the next restart can
+        // start in the car, with no internet. A step further on that does
+        // need a new package still fails with its own message.
+        if !already_finished {
+            return Err(e);
+        }
+        emitter.progress("Package index not refreshed (no internet?). Continuing with the packages already installed.");
+    }
 
     // cmdline.txt modules — reboots if changed.
     if fix_cmdline_modules(&env, &emitter).await? {

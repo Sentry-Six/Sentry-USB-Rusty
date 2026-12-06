@@ -4,7 +4,7 @@ import type { SetupFormData } from "./types"
 
 export const SIZE_FIELDS = new Set(["CAM_SIZE", "MUSIC_SIZE", "LIGHTSHOW_SIZE", "BOOMBOX_SIZE", "INCREASE_ROOT_SIZE"])
 
-const THRESHOLD_FIELDS = new Set(["TEMPERATURE_WARNING", "TEMPERATURE_CAUTION"])
+export const THRESHOLD_FIELDS = new Set(["TEMPERATURE_WARNING", "TEMPERATURE_CAUTION"])
 
 /**
  * A temperature threshold as the config file holds it, in thousandths of a
@@ -12,7 +12,7 @@ const THRESHOLD_FIELDS = new Set(["TEMPERATURE_WARNING", "TEMPERATURE_CAUTION"])
  * a value already read from the file is a whole number of thousandths
  * ("68000", "65500") and is left alone.
  */
-function thresholdForFile(value: string): string {
+export function thresholdForFile(value: string): string {
   const num = parseFloat(value)
   if (isNaN(num)) return value
   const alreadyThousandths = /^-?\d+$/.test(value.trim()) && Math.abs(num) >= 1000

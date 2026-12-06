@@ -15,6 +15,8 @@ interface Props {
   onClose: () => void
   onSkipDestructive: () => void
   onApply: () => void
+  /** Save now and apply when the Pi next starts. Not offered when a drive is erased. */
+  onApplyLater: () => void
 }
 
 const LIST = "flex flex-col gap-1.5"
@@ -39,7 +41,7 @@ function Changes({ pending }: { pending: PendingChange[] }) {
  * follows `reviewView`: what to fix, why there is no room, what will be
  * erased, or the plain list of changes.
  */
-export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, onApply }: Props) {
+export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, onApply, onApplyLater }: Props) {
   let title: ReactNode
   let body: ReactNode
   let actions: ReactNode
@@ -104,6 +106,7 @@ export function ReviewDialog({ view, busy, error, onClose, onSkipDestructive, on
     actions = (
       <>
         <RowButton onClick={onClose} disabled={busy}>Cancel</RowButton>
+        <RowButton onClick={onApplyLater} disabled={busy}>Apply at next restart</RowButton>
         <RowButton kind="solid" onClick={onApply} disabled={busy}>{spinner}Apply &amp; restart</RowButton>
       </>
     )

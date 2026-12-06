@@ -16,11 +16,10 @@ function temperature_summary {
   printf 'Device temperature: %s°%s · Recent peak: %s°%s.' "$current" "$unit" "$peak" "$unit"
 }
 
-if [[ ( -z "${TEMPERATURE_WARNING:+x}" ) && ( -z "${TEMPERATURE_CAUTION:+x}" ) && ( -z "${TEMPERATURE_INTERVAL:+x}" ) && ( -z "${TEMPERATURE_POSTARCHIVE:+x}" ) ]]
-then
-  log "Temperature Monitor: Not enabled."
-  exit 0
-elif [[ ! ( -e /sys/class/thermal/thermal_zone0/temp ) ]] 
+# The thresholds are read from the saved config every minute, so the monitor
+# keeps running with nothing enabled: a setting saved later takes effect
+# without a restart.
+if [[ ! ( -e /sys/class/thermal/thermal_zone0/temp ) ]]
 then
   log "Temperature Monitor: Not supported by this device."
   exit 0
@@ -45,6 +44,13 @@ message=""
 
 while true
 do
+  refresh_saved_settings TEMPERATURE_WARNING TEMPERATURE_CAUTION TEMPERATURE_INTERVAL TEMPERATURE_POSTARCHIVE
+  # Anything but a whole number counts as not set.
+  TEMPERATURE_WARNING=$(saved_whole_number TEMPERATURE_WARNING "")
+  TEMPERATURE_CAUTION=$(saved_whole_number TEMPERATURE_CAUTION "")
+  TEMPERATURE_INTERVAL=$(saved_whole_number TEMPERATURE_INTERVAL "")
+  [[ "$TEMPERATURE_INTERVAL" = 0 ]] && TEMPERATURE_INTERVAL=""
+
   if [[ "$raw_temp" -gt "$peak_temp" ]]
   then
     peak_temp=$raw_temp

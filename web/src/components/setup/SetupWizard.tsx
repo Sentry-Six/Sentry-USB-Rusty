@@ -208,7 +208,7 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
       markRunning()
     } else {
       if (outcome.status === "space") setSpaceRejection(outcome.message)
-      else setSaveError(outcome.message)
+      else if (outcome.status === "error") setSaveError(outcome.message)
       reset()
     }
     setSaving(false)

@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { applySetup, preflightSetup } from "@/lib/setup/apply"
 import { buildConfigBody } from "@/lib/setup/requestBody"
 import { useSetupMonitor } from "@/lib/setup/useSetupMonitor"
@@ -19,6 +19,17 @@ export function useApplyFlow() {
   /** The Pi's free-space rejection for the draft as it stands. */
   const [spaceRejection, setSpaceRejection] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** Saved changes are waiting for the Pi's next restart. */
+  const [restartPending, setRestartPending] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    fetch("/api/setup/status", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((status) => { if (!cancelled && status?.apply_on_restart === true) setRestartPending(true) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
 
   /**
    * Brings the draft up to date with the Pi, then asks it whether the
@@ -75,17 +86,43 @@ export function useApplyFlow() {
       if (outcome.status === "started") {
         markRunning()
         configDraft.markApplied()
+        setRestartPending(false)
         setOpen(false)
         setSpaceRejection(null)
         return
       }
       reset()
       if (outcome.status === "space") setSpaceRejection(outcome.message)
-      else setError(outcome.message)
+      else if (outcome.status === "error") setError(outcome.message)
     } finally {
       setBusy(false)
     }
   }, [markApplying, markRunning, reset])
+
+  /** "Apply at next restart": saved now, applied when the Pi next starts. */
+  const applyLater = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      if (!await configDraft.load()) {
+        setError(UNREADABLE)
+        return
+      }
+      if (configDraft.review().errors.length) return
+      const outcome = await applySetup(configDraft.getState().draft, undefined, "restart")
+      if (outcome.status === "pending") {
+        configDraft.markApplied()
+        setRestartPending(true)
+        setOpen(false)
+        setSpaceRejection(null)
+        return
+      }
+      if (outcome.status === "space") setSpaceRejection(outcome.message)
+      else if (outcome.status === "error") setError(outcome.message)
+    } finally {
+      setBusy(false)
+    }
+  }, [])
 
   /** After a failed run: start it again. The config is already on the Pi. */
   const retry = useCallback(async () => {
@@ -98,7 +135,7 @@ export function useApplyFlow() {
         return
       }
       reset()
-      setError(outcome.message)
+      if (outcome.status !== "pending") setError(outcome.message)
     } finally {
       setBusy(false)
     }
@@ -126,10 +163,11 @@ export function useApplyFlow() {
       if (outcome.status === "started") {
         markRunning()
         configDraft.markApplied()
+        setRestartPending(false)
         return
       }
       reset()
-      setError(outcome.message)
+      if (outcome.status !== "pending") setError(outcome.message)
     } finally {
       setBusy(false)
     }
@@ -144,8 +182,8 @@ export function useApplyFlow() {
   const dismissError = useCallback(() => setError(null), [])
 
   return {
-    open, busy, spaceRejection, error,
-    review, close, skipDestructive, apply: run, runNow, retry, finish, dismissError,
+    open, busy, spaceRejection, error, restartPending,
+    review, close, skipDestructive, apply: run, applyLater, runNow, retry, finish, dismissError,
     phase: monitor.phase, setupMessage: monitor.setupMessage, deviceIp: monitor.deviceIp,
   }
 }

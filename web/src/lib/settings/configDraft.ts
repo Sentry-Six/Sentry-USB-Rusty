@@ -1,8 +1,8 @@
-import { useSyncExternalStore } from "react"
+import { useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "react"
 import { HOLIDAY_THEME_EVENT, HOLIDAY_THEME_PREF } from "@/lib/holiday"
 import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
 import { requiredByProvider } from "@/lib/setup/notificationFields"
-import { SIZE_FIELDS } from "@/lib/setup/requestBody"
+import { SIZE_FIELDS, THRESHOLD_FIELDS, thresholdForFile } from "@/lib/setup/requestBody"
 import type { SetupFormData } from "@/lib/setup/types"
 import { configErrors } from "@/lib/setup/validation"
 import { UNIT_KEYS, refreshUnits } from "@/lib/units"
@@ -170,6 +170,8 @@ export function liveSaveBody(active: SetupFormData, updates: SetupFormData): Set
     }
   }
   for (const key of Object.keys(body)) if (body[key] === "" || key.startsWith("_")) delete body[key]
+  // The file holds a threshold in thousandths of a degree, which the Pi reads as it is.
+  for (const key of THRESHOLD_FIELDS) if (body[key]) body[key] = thresholdForFile(body[key])
   return body
 }
 
@@ -485,6 +487,34 @@ export function useSetting(key: string) {
     staged: meta.kind === "setup" && differs(key, saved, value),
     ready: current.status === "ready",
     set: (next: string) => change(key, next),
+  }
+}
+
+/**
+ * A setting that is typed. A staged one follows each keystroke. One that
+ * saves at once waits until the box is left or Enter is pressed, so the Pi
+ * never acts on a half-typed value.
+ */
+export function useTypedSetting(key: string) {
+  const setting = useSetting(key)
+  const live = setting.meta.kind === "live"
+  const [typing, setTyping] = useState<string | null>(null)
+  function commit() {
+    if (typing === null) return
+    if (typing !== setting.value) setting.set(typing)
+    setTyping(null)
+  }
+  return {
+    ...setting,
+    value: live && typing !== null ? typing : setting.value,
+    inputProps: {
+      onChange: (event: ChangeEvent<HTMLInputElement>) => {
+        if (live) setTyping(event.target.value)
+        else setting.set(event.target.value)
+      },
+      onBlur: commit,
+      onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter") event.currentTarget.blur() },
+    },
   }
 }
 

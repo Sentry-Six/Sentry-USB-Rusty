@@ -8,8 +8,6 @@ use axum::{http::StatusCode, Json};
 
 use crate::router::AppState;
 
-const REBOOT_REQUIRED_MARKER: &str = "/run/sentryusb-ai-setting-reboot-required";
-
 fn archive_action_updates(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
     match id {
         "set-archive-sentry-without-recent" => Some(vec![
@@ -38,14 +36,11 @@ fn apply_archive_action(id: &str, active: &mut sentryusb_config::SetupConfig) ->
     Some(changed)
 }
 
-fn action_summary(id: &str, changed: bool, requires_reboot: bool) -> String {
+/// The archive loop reads these settings at the start of each archive, so a
+/// change needs no restart.
+fn action_summary(id: &str, changed: bool) -> String {
     if !changed {
-        return if requires_reboot {
-            "That archive setting was already saved. Restart the Pi to load the pending archive settings."
-                .to_string()
-        } else {
-            "That archive setting is already selected; no change was needed.".to_string()
-        };
+        return "That archive setting is already selected; no change was needed.".to_string();
     }
     let change = match id {
         "set-archive-sentry-without-recent" => {
@@ -61,7 +56,7 @@ fn action_summary(id: &str, changed: bool, requires_reboot: bool) -> String {
         "disable-archive-track-mode" => "Track Mode archiving is disabled.",
         _ => "Archive setting saved.",
     };
-    format!("{change} Restart the Pi to load the new archive settings.")
+    format!("{change} It applies from the next archive.")
 }
 
 /// POST /api/support/local-actions/{id}
@@ -74,28 +69,21 @@ pub async fn apply_local_action(
     }
 
     let action_id = id.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let config_path = sentryusb_config::find_config_path();
         let (mut active, _) = sentryusb_config::parse_file(config_path)?;
         let changed = apply_archive_action(&action_id, &mut active)
             .ok_or_else(|| anyhow::anyhow!("unsupported local support action"))?;
         if changed {
-            // Read-only protection comes back as soon as the save is done. The
-            // separate reboot button reloads the archive process later.
+            // Read-only protection comes back as soon as the save is done.
             let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
             sentryusb_config::write_file(config_path, &active)?;
-            if let Err(error) = std::fs::write(REBOOT_REQUIRED_MARKER, &action_id) {
-                tracing::warn!("could not write AI setting reboot marker: {error}");
-            }
         }
-        Ok((
-            changed,
-            changed || std::path::Path::new(REBOOT_REQUIRED_MARKER).exists(),
-        ))
+        Ok(changed)
     })
     .await;
 
-    let (changed, requires_reboot) = match result {
+    let changed = match result {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
             return crate::json_error(
@@ -117,8 +105,9 @@ pub async fn apply_local_action(
             "success": true,
             "actionId": id,
             "changed": changed,
-            "requiresReboot": requires_reboot,
-            "summary": action_summary(&id, changed, requires_reboot),
+            // Kept for the chat screen, which offers a restart when it is true.
+            "requiresReboot": false,
+            "summary": action_summary(&id, changed),
         })),
     )
 }
@@ -172,7 +161,8 @@ mod tests {
             Some(false)
         );
         assert_eq!(apply_archive_action("unsupported", &mut config), None);
-        assert!(action_summary("enable-archive-recent", false, false).contains("no change"));
-        assert!(action_summary("enable-archive-recent", false, true).contains("Restart the Pi"));
+        assert!(action_summary("enable-archive-recent", false).contains("no change"));
+        let saved = action_summary("enable-archive-recent", true);
+        assert!(saved.contains("from the next archive") && !saved.contains("Restart"));
     }
 }

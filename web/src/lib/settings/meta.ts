@@ -102,27 +102,23 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   storage_auto_repair: pref("footage", "Auto repair at boot"),
   storage_auto_force_repair: pref("footage", "Auto force fix (destructive)"),
 
-  // The archive loop reads these once, when it starts: run/archiveloop
-  // sources the config at its top and nothing restarts it on a save. It
-  // also starts run/temperature_monitor, which keeps the same environment,
-  // and sets the CPU governor and dirty_background_bytes there. A saved
-  // value is not in effect until the Pi restarts, so they are applied like
-  // every other restart setting. Any of them can move to live() once the Pi
-  // picks its value up on save.
-  ARCHIVE_RECENTCLIPS: setup("footage", "Recent clips", { values: ON_OFF }),
-  ARCHIVE_RECENTCLIPS_DRIVING_ONLY: setup("footage", "Only Recent Clips from driving", { values: ON_OFF }),
-  ARCHIVE_SAVEDCLIPS: setup("footage", "Saved clips", { values: ON_OFF }),
-  ARCHIVE_SENTRYCLIPS: setup("footage", "Sentry clips", { values: ON_OFF }),
-  ARCHIVE_TRACKMODECLIPS: setup("footage", "Track Mode clips", { values: ON_OFF }),
-  SNAPSHOT_INTERVAL: setup("footage", "Snapshot interval"),
-  ARCHIVE_DELAY: setup("footage", "Archive delay"),
-  DRIVE_MAP_WHILE_AWAY: setup("footage", "Map drives while away", { values: ON_OFF }),
-  TEMPERATURE_WARNING: setup("system", "Temperature warning"),
-  TEMPERATURE_CAUTION: setup("system", "Temperature caution"),
-  TEMPERATURE_INTERVAL: setup("system", "Temperature log interval"),
-  TEMPERATURE_POSTARCHIVE: setup("system", "Log temperature after each archive", { values: ON_OFF }),
-  CPU_GOVERNOR: setup("system", "CPU governor"),
-  DIRTY_BACKGROUND_BYTES: setup("system", "Dirty background bytes"),
+  // The archive loop and the temperature monitor read these from the saved
+  // config where they use them (refresh_saved_settings), and the Pi sets the
+  // CPU governor and dirty_background_bytes when they are saved.
+  ARCHIVE_RECENTCLIPS: live("footage", "Recent clips", { values: ON_OFF }),
+  ARCHIVE_RECENTCLIPS_DRIVING_ONLY: live("footage", "Only Recent Clips from driving", { values: ON_OFF }),
+  ARCHIVE_SAVEDCLIPS: live("footage", "Saved clips", { values: ON_OFF }),
+  ARCHIVE_SENTRYCLIPS: live("footage", "Sentry clips", { values: ON_OFF }),
+  ARCHIVE_TRACKMODECLIPS: live("footage", "Track Mode clips", { values: ON_OFF }),
+  SNAPSHOT_INTERVAL: live("footage", "Snapshot interval"),
+  ARCHIVE_DELAY: live("footage", "Archive delay"),
+  DRIVE_MAP_WHILE_AWAY: live("footage", "Map drives while away", { values: ON_OFF }),
+  TEMPERATURE_WARNING: live("system", "Temperature warning"),
+  TEMPERATURE_CAUTION: live("system", "Temperature caution"),
+  TEMPERATURE_INTERVAL: live("system", "Temperature log interval"),
+  TEMPERATURE_POSTARCHIVE: live("system", "Log temperature after each archive", { values: ON_OFF }),
+  CPU_GOVERNOR: live("system", "CPU governor"),
+  DIRTY_BACKGROUND_BYTES: live("system", "Dirty background bytes"),
 
   // ── Car ──
   // Chosen with stage("_KEEP_AWAKE_METHOD", …) alongside the keys it sets.

@@ -4,6 +4,8 @@ import type { SetupFormData } from "./types"
 export type ApplyOutcome =
   /** The config is saved and the setup run has started. */
   | { status: "started" }
+  /** The config is saved; the setup run happens when the Pi next starts. */
+  | { status: "pending" }
   /** The proposed drive sizes do not fit; nothing was saved. `message` is the server's text. */
   | { status: "space"; message: string }
   | { status: "error"; message: string }
@@ -46,8 +48,11 @@ export async function preflightSetup(configData: Record<string, string>): Promis
  * management, never left to wedge the run mid-setup), the
  * config save, the preference saves, then the run itself. `onConfigSaved`
  * fires once the config is on the Pi and the run is about to start.
+ * With `when` "restart" the run is left for the next time the Pi starts.
  */
-export async function applySetup(dataToSave: SetupFormData, onConfigSaved?: () => void): Promise<ApplyOutcome> {
+export async function applySetup(
+  dataToSave: SetupFormData, onConfigSaved?: () => void, when: "now" | "restart" = "now",
+): Promise<ApplyOutcome> {
   try {
     const configData = buildConfigBody(dataToSave)
 
@@ -77,6 +82,15 @@ export async function applySetup(dataToSave: SetupFormData, onConfigSaved?: () =
     if (communityPrefPuts.length > 0) {
       await Promise.all(communityPrefPuts)
       window.dispatchEvent(new CustomEvent("community-prefs-changed"))
+    }
+
+    if (when === "restart") {
+      const laterRes = await fetch("/api/setup/run-on-restart", { method: "POST" })
+      if (!laterRes.ok) {
+        const err = await laterRes.json().catch(() => ({}))
+        throw new Error(err.error || "Failed to save the pending restart")
+      }
+      return { status: "pending" }
     }
 
     onConfigSaved?.()

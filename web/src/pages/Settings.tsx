@@ -15,7 +15,7 @@ import { areaSummaries } from "@/lib/settings/summaries"
 import { useUnits } from "@/lib/units"
 import { cn } from "@/lib/utils"
 import { AreaNav } from "./settings/AreaNav"
-import { PendingBar } from "./settings/PendingBar"
+import { PendingBar, RestartPendingBar } from "./settings/PendingBar"
 import { ReviewDialog } from "./settings/ReviewDialog"
 import { AREAS, areaDef, type AreaDef } from "./settings/registry"
 import { SettingsShellContext, type SettingsShell } from "./settings/shellContext"
@@ -178,7 +178,7 @@ export default function Settings() {
           </div>
         )}
 
-        {(toast || pending.length > 0) && (
+        {(toast || pending.length > 0 || flow.restartPending) && (
           <div className={cn("pointer-events-none sticky bottom-3.5 z-40 mt-auto flex flex-col gap-2 pt-6 [&>*]:pointer-events-auto",
             wide && "ml-[292px] max-w-[760px]")}>
             {toast && (
@@ -190,8 +190,10 @@ export default function Settings() {
                 </button>
               </div>
             )}
-            {pending.length > 0 && (
+            {pending.length > 0 ? (
               <PendingBar count={pending.length} busy={flow.busy && !flow.open} onDiscard={store.discard} onReview={() => { void flow.review() }} />
+            ) : flow.restartPending && (
+              <RestartPendingBar busy={flow.busy} onRestart={() => { void flow.runNow() }} />
             )}
           </div>
         )}
@@ -199,7 +201,8 @@ export default function Settings() {
 
       {flow.open && flow.phase === "idle" && pending.length > 0 && (
         <ReviewDialog view={reviewView(reviewDraft(store.original, store.draft), flow.spaceRejection)} busy={flow.busy} error={flow.error}
-          onClose={flow.close} onSkipDestructive={() => { void flow.skipDestructive() }} onApply={() => { void flow.apply() }} />
+          onClose={flow.close} onSkipDestructive={() => { void flow.skipDestructive() }} onApply={() => { void flow.apply() }}
+          onApplyLater={() => { void flow.applyLater() }} />
       )}
       {flow.phase !== "idle" && (
         <SetupRunScreen phase={flow.phase} message={flow.setupMessage} deviceIp={flow.deviceIp}

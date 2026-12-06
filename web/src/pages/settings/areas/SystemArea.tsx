@@ -10,7 +10,7 @@ import { useDeviceTools, type DeviceTools } from "@/components/settings/areas/sy
 import {
   AdvancedGroup, AreaActions, RowButton, RowError, RowSwitch, SettingRow, SettingsGroup,
 } from "@/components/settings/rows/SettingsRows"
-import { useSetting } from "@/lib/settings/configDraft"
+import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
 import { useUnits } from "@/lib/units"
 import { useSettingsShell } from "../shellContext"
 
@@ -28,11 +28,11 @@ function TextSetting({ settingKey, label, placeholder, small, suffix }: {
   small?: boolean
   suffix?: string
 }) {
-  const setting = useSetting(settingKey)
+  const setting = useTypedSetting(settingKey)
   return (
     <SettingRow settingKey={settingKey} label={label}>
       <RowInput aria-label={label} small={small} suffix={suffix} placeholder={placeholder} value={setting.value}
-        disabled={!setting.ready} onChange={(event) => setting.set(event.target.value)} />
+        disabled={!setting.ready} {...setting.inputProps} />
     </SettingRow>
   )
 }

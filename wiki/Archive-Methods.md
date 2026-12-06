@@ -2,7 +2,7 @@
 
 Pick whichever fits how you already store stuff. Sentry USB archives your clips to one of four backends. You also choose which kinds go: Saved, Sentry, Recent and Track Mode clips (all on by default).
 
-On a new Pi you choose these on the Setup Wizard's **Archive** step. Afterwards they're in **Settings → Footage & archive**: **What gets saved** for the kinds of clips and **Where it goes** for the server. Both are marked **Restart**, so they wait for **Review & apply** (see [Settings](Settings#settings-that-restart-the-pi)).
+On a new Pi you choose these on the Setup Wizard's **Archive** step. Afterwards they're in **Settings → Footage & archive**: **What gets saved** for the kinds of clips and **Where it goes** for the server. The kinds of clips are saved as you change them and count from the next archive. The server settings are marked **Restart**, so they wait for **Review & apply** (see [Settings](Settings#settings-that-restart-the-pi)).
 
 ## Only Recent Clips from driving
 

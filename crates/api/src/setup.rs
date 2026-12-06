@@ -26,6 +26,22 @@ const SETUP_STARTED_PATHS: &[&str] = &[
     "/boot/SENTRYUSB_SETUP_STARTED",
 ];
 
+/// Left by "Apply at next restart": the saved config is applied by a setup
+/// run when the Pi next starts. On /mutable, so leaving it needs no writable
+/// root.
+const APPLY_ON_RESTART_MARKER: &str = "/mutable/sentryusb-apply-on-restart";
+
+fn apply_on_restart_pending() -> bool {
+    std::path::Path::new(APPLY_ON_RESTART_MARKER).exists()
+}
+
+/// Whether a setup run left for this restart should start now. A run is
+/// started only once its marker is gone: a marker that cannot be removed
+/// would otherwise start a run, and a restart, on every boot.
+fn should_apply_on_restart(finished: bool, marker_removed: bool) -> bool {
+    finished && marker_removed
+}
+
 fn is_setup_finished() -> bool {
     SETUP_FINISHED_PATHS.iter().any(|p| std::path::Path::new(p).exists())
 }
@@ -121,6 +137,11 @@ pub fn auto_resume_setup(hub: sentryusb_ws::Hub) {
     if should_auto_resume(is_setup_started(), finished, failure.as_ref()) {
         info!("[setup] Detected interrupted setup (STARTED marker present, no FINISHED). Auto-resuming...");
         spawn_setup(hub);
+    } else if apply_on_restart_pending()
+        && should_apply_on_restart(finished, std::fs::remove_file(APPLY_ON_RESTART_MARKER).is_ok())
+    {
+        info!("[setup] Applying the settings saved for this restart...");
+        spawn_setup(hub);
     } else if let Some(f) = failure.filter(|f| f.kind == "config") {
         // Leave configuration failures visible for an explicit retry.
         info!(
@@ -150,6 +171,7 @@ pub async fn get_setup_status() -> (StatusCode, Json<serde_json::Value>) {
     let mut body = serde_json::json!({
         "setup_finished": finished,
         "setup_running": effective_running,
+        "apply_on_restart": !effective_running && apply_on_restart_pending(),
     });
     // Lets the wizard tell that the final reboot has happened even when it
     // never saw the Pi go offline (a fast reboot can hide behind a request
@@ -207,7 +229,11 @@ pub async fn save_setup_config(
     let config_path = sentryusb_config::find_config_path();
     let written = tokio::task::spawn_blocking(move || {
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
-        sentryusb_config::write_file(config_path, &body)
+        let written = sentryusb_config::write_file(config_path, &body);
+        if written.is_ok() {
+            apply_kernel_settings(&body);
+        }
+        written
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("config write task failed: {e}")));
@@ -271,8 +297,10 @@ fn spawn_setup(hub: sentryusb_ws::Hub) {
             }));
             return;
         }
-        // A new attempt supersedes the prior failure.
+        // A new attempt supersedes the prior failure, and is the run that
+        // was left for the next restart.
         clear_setup_failure();
+        let _ = std::fs::remove_file(APPLY_ON_RESTART_MARKER);
         hub.broadcast("setup_status", &serde_json::json!({"status": "running"}));
         info!("[setup] Starting native Rust setup");
 
@@ -370,6 +398,47 @@ pub async fn run_setup(State(s): State<AppState>) -> (StatusCode, Json<serde_jso
     spawn_setup(s.hub.clone());
 
     (StatusCode::OK, Json(serde_json::json!({"status": "started"})))
+}
+
+/// POST /api/setup/run-on-restart: the saved config is applied by a setup
+/// run the next time the Pi starts, instead of now.
+pub async fn run_on_restart() -> (StatusCode, Json<serde_json::Value>) {
+    if SETUP_RUNNING.load(Ordering::SeqCst) {
+        return crate::json_error(StatusCode::CONFLICT, "Setup is already running");
+    }
+    if !is_setup_finished() {
+        return crate::json_error(StatusCode::CONFLICT, "Finish the first setup before leaving changes for a restart");
+    }
+    match std::fs::write(APPLY_ON_RESTART_MARKER, "") {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "pending"}))),
+        Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save the pending restart: {e}")),
+    }
+}
+
+/// The two kernel settings the archive loop sets when it starts, applied as
+/// soon as they are saved. Same rule as archiveloop's set_sys_param: an
+/// unset value gets the default, and "default" leaves the kernel's own.
+fn kernel_setting_writes(body: &std::collections::HashMap<String, String>) -> Vec<(&'static str, String)> {
+    const SETTINGS: &[(&str, &str, &str)] = &[
+        ("DIRTY_BACKGROUND_BYTES", "/proc/sys/vm/dirty_background_bytes", "65536"),
+        ("CPU_GOVERNOR", "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "conservative"),
+    ];
+    SETTINGS
+        .iter()
+        .filter_map(|(key, path, default)| {
+            let value = body.get(*key).map(|v| v.trim()).filter(|v| !v.is_empty()).unwrap_or(default);
+            // One plain word only: this goes into a kernel file as it is.
+            let plain = value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            (value != "default" && plain).then(|| (*path, value.to_string()))
+        })
+        .collect()
+}
+
+fn apply_kernel_settings(body: &std::collections::HashMap<String, String>) {
+    for (path, value) in kernel_setting_writes(body) {
+        // Best effort, as in the archive loop: not every board has the file.
+        let _ = std::fs::write(path, format!("{value}\n"));
+    }
 }
 
 // NFS and CIFS probes require their userspace helpers. Install them
@@ -1287,6 +1356,31 @@ mod tests {
         let phases = dedup_phases("not json\n{\"id\":\"a\",\"label\":\"A\"}\n");
         assert_eq!(phases.len(), 1);
         assert_eq!(phases[0]["id"], "a");
+    }
+
+    #[test]
+    fn a_run_left_for_the_restart_starts_once() {
+        assert!(should_apply_on_restart(true, true));
+        // The marker could not be removed: starting would repeat every boot.
+        assert!(!should_apply_on_restart(true, false));
+        // A first setup still in progress is resumed by its own marker.
+        assert!(!should_apply_on_restart(false, true));
+    }
+
+    #[test]
+    fn kernel_settings_follow_the_archive_loop_rule() {
+        let body = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let governor = "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor";
+        let dirty = "/proc/sys/vm/dirty_background_bytes";
+        // Unset: the archive loop's defaults.
+        assert_eq!(kernel_setting_writes(&body(&[])),
+            vec![(dirty, "65536".to_string()), (governor, "conservative".to_string())]);
+        assert_eq!(kernel_setting_writes(&body(&[("CPU_GOVERNOR", "ondemand"), ("DIRTY_BACKGROUND_BYTES", " 131072 ")])),
+            vec![(dirty, "131072".to_string()), (governor, "ondemand".to_string())]);
+        // "default" leaves the kernel's own value; anything odd is not written.
+        assert_eq!(kernel_setting_writes(&body(&[("CPU_GOVERNOR", "default"), ("DIRTY_BACKGROUND_BYTES", "1; reboot")])), vec![]);
     }
 
     #[test]

@@ -139,7 +139,7 @@ test("rows show their setting's tags and staged mark, and groups count the rows 
   }
   await dom.render(area(results))
   assert.deepEqual([...dom.container.querySelectorAll("[role=group]")].map(item => item.textContent),
-    ["Snapshot intervalRestartAbout 2 min shorter than the car's Recent Clips retention"])
+    ["Snapshot intervalAbout 2 min shorter than the car's Recent Clips retention"])
   assert.equal(dom.container.querySelector("mark")?.textContent, "Snap")
   assert.equal(dom.container.querySelector("h3"), null, "no group titles")
   assert.equal([...dom.container.querySelectorAll("button")].some(button => button.textContent?.includes("Advanced")), false)
@@ -290,4 +290,48 @@ test("applying saves the whole draft, starts setup, and leaves nothing pending",
   assert.ok(dom.document.querySelector("[role=dialog][aria-label='Setup progress']"), "the setup progress takes over")
   assert.deepEqual(configDraft.pending(), [])
   assert.equal(configDraft.getState().original.TIME_ZONE, "auto")
+}))
+
+test("changes can be left for the next restart, which the page then shows until it happens", async () => page(1400, async (dom) => {
+  await dom.render(settings("/settings?area=integrations"))
+  assert.equal(dom.container.querySelector("[aria-label='Restart pending']"), null)
+
+  // Erasing a drive is never left for later.
+  await act(async () => configDraft.stage("CAM_SIZE", "200"))
+  await dom.click("Review & apply")
+  const buttons = () => [...dom.document.querySelectorAll("[role=dialog] button")].map(button => button.textContent?.trim())
+  assert.equal(buttons().includes("Apply at next restart"), false)
+  await dom.click("Cancel")
+  await dom.click("Discard")
+
+  await act(async () => configDraft.stage("TIME_ZONE", "auto"))
+  await dom.click("Review & apply")
+  await dom.click("Apply at next restart")
+  assert.deepEqual(dom.writes.filter(write => write !== "POST /api/setup/preflight"),
+    ["PUT /api/setup/config", "POST /api/setup/run-on-restart"])
+  assert.equal(dom.document.querySelector("[role=dialog]"), null, "no setup run starts")
+  assert.deepEqual(configDraft.pending(), [])
+
+  const bar = dom.container.querySelector("[aria-label='Restart pending']")!
+  assert.ok(bar.textContent?.startsWith("Restart pendingSaved changes apply when the Pi next starts."))
+  await dom.click("Restart now")
+  assert.equal(dom.writes.at(-1), "POST /api/setup/run")
+  assert.ok(dom.document.querySelector("[role=dialog][aria-label='Setup progress']"))
+  assert.equal(dom.container.querySelector("[aria-label='Restart pending']"), null)
+}))
+
+test("a typed setting that saves at once is saved when its box is left, not on each keystroke", async () => page(1400, async (dom) => {
+  await dom.render(settings("/settings?area=footage"))
+  const box = dom.container.querySelector<HTMLInputElement>("input[aria-label='Snapshot interval']")!
+  await dom.type(box, "1")
+  await dom.type(box, "12")
+  await dom.type(box, "1200")
+  assert.equal(box.value, "1200")
+  assert.deepEqual(dom.writes, [], "nothing reaches the Pi while typing")
+  assert.equal(dom.container.querySelector("[aria-label='Changes to apply']"), null, "and nothing waits for a restart")
+
+  await act(async () => { box.dispatchEvent(new (dom.document.defaultView as unknown as { FocusEvent: typeof FocusEvent }).FocusEvent("focusout", { bubbles: true })) })
+  await dom.settle()
+  assert.deepEqual(dom.writes, ["PUT /api/setup/config"])
+  assert.equal(configDraft.getState().original.SNAPSHOT_INTERVAL, "1200")
 }))

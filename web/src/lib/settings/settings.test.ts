@@ -44,10 +44,6 @@ test("the metadata table says how each setting is saved and what changing it cos
     "USE_EXFAT", "_KEEP_AWAKE_METHOD", "BLE_KEEP_AWAKE_ENABLED", "TESLAFI_API_TOKEN", "TESSIE_API_TOKEN", "TESSIE_VIN",
     "KEEP_AWAKE_WEBHOOK_URL", "SENTRY_CASE", "TESLA_BLE_VIN", "SENTRYUSB_HOSTNAME", "AP_SSID", "AP_PASS", "AP_IP",
     "TIME_ZONE", "RTC_BATTERY_ENABLED", "RTC_TRICKLE_CHARGE", "WEB_USERNAME", "WEB_PASSWORD",
-    // Read once by the archive loop when it starts, so they need the restart too.
-    "ARCHIVE_RECENTCLIPS", "ARCHIVE_RECENTCLIPS_DRIVING_ONLY", "ARCHIVE_SAVEDCLIPS", "ARCHIVE_SENTRYCLIPS",
-    "ARCHIVE_TRACKMODECLIPS", "ARCHIVE_DELAY", "SNAPSHOT_INTERVAL", "DRIVE_MAP_WHILE_AWAY", "TEMPERATURE_WARNING",
-    "TEMPERATURE_CAUTION", "TEMPERATURE_INTERVAL", "TEMPERATURE_POSTARCHIVE", "CPU_GOVERNOR", "DIRTY_BACKGROUND_BYTES",
   ]
   for (const key of setup) assert.equal(SETTINGS_META[key]?.kind, "setup", key)
 
@@ -55,6 +51,10 @@ test("the metadata table says how each setting is saved and what changing it cos
     "TEMPERATURE_UNIT", "DRIVE_MAP_UNIT", "PRESSURE_UNIT", "SYSTEM_TEMPERATURE_UNIT", "TIRE_PSI_BANDS",
     "HOME_ASSISTANT_ENABLED", "NOTIFICATION_TITLE", "MOBILE_PUSH_ENABLED", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN",
     "NTFY_PRIORITY", "AWS_SNS_TOPIC_ARN", "DRIVE_MAP_ENABLED", "REPO", "BLE_ENABLED",
+    // The archive loop and the temperature monitor read these where they use them.
+    "ARCHIVE_RECENTCLIPS", "ARCHIVE_RECENTCLIPS_DRIVING_ONLY", "ARCHIVE_SAVEDCLIPS", "ARCHIVE_SENTRYCLIPS",
+    "ARCHIVE_TRACKMODECLIPS", "ARCHIVE_DELAY", "SNAPSHOT_INTERVAL", "DRIVE_MAP_WHILE_AWAY", "TEMPERATURE_WARNING",
+    "TEMPERATURE_CAUTION", "TEMPERATURE_INTERVAL", "TEMPERATURE_POSTARCHIVE", "CPU_GOVERNOR", "DIRTY_BACKGROUND_BYTES",
   ]
   for (const key of live) {
     assert.equal(SETTINGS_META[key]?.kind, "live", key)
@@ -170,6 +170,9 @@ test("the draft is rebuilt on what the Pi holds now, keeping only what was stage
 test("a live save sends the whole active config with the change on top", () => {
   const active = { CAM_SIZE: "128G", ARCHIVE_SYSTEM: "nfs", NOTIFICATION_TITLE: "Car", DISCORD_WEBHOOK_URL: "https://d", DISCORD_ENABLED: "true" }
   assert.deepEqual(liveSaveBody(active, { DRIVE_MAP_ENABLED: "false" }), { ...active, DRIVE_MAP_ENABLED: "false" })
+  // A threshold goes to the file in thousandths of a degree, as the Pi reads it.
+  assert.equal(liveSaveBody(active, { TEMPERATURE_WARNING: "68.0" }).TEMPERATURE_WARNING, "68000")
+  assert.equal(liveSaveBody({ ...active, TEMPERATURE_CAUTION: "55000" }, { ARCHIVE_DELAY: "30" }).TEMPERATURE_CAUTION, "55000")
   assert.deepEqual(liveSaveBody(active, { NOTIFICATION_TITLE: "" }),
     { CAM_SIZE: "128G", ARCHIVE_SYSTEM: "nfs", DISCORD_WEBHOOK_URL: "https://d", DISCORD_ENABLED: "true" },
     "an emptied setting is left out, which turns it off in the file")

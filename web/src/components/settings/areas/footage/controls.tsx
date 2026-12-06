@@ -3,7 +3,7 @@ import { Callout, RowError, RowSwitch, SettingRow } from "@/components/settings/
 import { SecretInput } from "@/components/setup/SecretInput"
 import { SelectMenu } from "@/components/ui/SelectMenu"
 import { rowInputClass } from "@/components/settings/rows/rowInputClass"
-import { useSetting } from "@/lib/settings/configDraft"
+import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
 
 // The row controls Footage & archive uses: a text field, an on/off switch,
@@ -27,9 +27,9 @@ interface InputRowProps {
   error?: string | null
 }
 
-/** A text setting. Each edit is saved or staged by the setting's kind. */
+/** A text setting, staged as it is typed or saved once the box is left, by the setting's kind. */
 export function InputRow({ id, settingKey, label, hint, placeholder, small, suffix, secret, error }: InputRowProps) {
-  const setting = useSetting(settingKey)
+  const setting = useTypedSetting(settingKey)
   const className = rowInputClass({ bad: !!error, width: small ? "small" : "default" })
   return (
     <SettingRow id={id} settingKey={settingKey} label={label} hint={hint} below={error && <RowError>{error}</RowError>}>
@@ -39,7 +39,7 @@ export function InputRow({ id, settingKey, label, hint, placeholder, small, suff
       ) : (
         <input type="text" aria-label={label} value={setting.value} placeholder={placeholder} disabled={!setting.ready}
           autoComplete="off" spellCheck={false} aria-invalid={error ? true : undefined}
-          onChange={(event) => setting.set(event.target.value)} className={className} />
+          {...setting.inputProps} className={className} />
       )}
       {suffix && <Suffix>{suffix}</Suffix>}
     </SettingRow>

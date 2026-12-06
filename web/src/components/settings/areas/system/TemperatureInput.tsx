@@ -20,9 +20,10 @@ function sameTemperature(celsius: string, stored: string): boolean {
 }
 
 /**
- * A temperature threshold, typed in the Pi-temperature unit and staged as
- * the setup wizard stages it: degrees Celsius with one decimal, which the
- * setup run writes to the file in thousandths.
+ * A temperature threshold, typed in the Pi-temperature unit and kept in
+ * degrees Celsius with one decimal; the save writes it to the file in
+ * thousandths. Saved once the box is left, so the Pi never acts on a
+ * half-typed threshold.
  */
 export function TemperatureInput({ settingKey, label, fahrenheit }: { settingKey: string; label: string; fahrenheit: boolean }) {
   const setting = useSetting(settingKey)
@@ -30,8 +31,16 @@ export function TemperatureInput({ settingKey, label, fahrenheit }: { settingKey
   // value is staged. Written again from the setting when the unit changes
   // or the setting changes from elsewhere (loaded, discarded).
   const [shown, setShown] = useState(() => ({ fahrenheit, value: setting.value, text: toDisplay(setting.value, fahrenheit) }))
-  if (shown.fahrenheit !== fahrenheit || shown.value !== setting.value) {
+  /** Typed and not yet saved. */
+  const [typing, setTyping] = useState(false)
+  if (!typing && (shown.fahrenheit !== fahrenheit || shown.value !== setting.value)) {
     setShown({ fahrenheit, value: setting.value, text: toDisplay(setting.value, fahrenheit) })
+  }
+
+  function commit() {
+    if (!typing) return
+    setTyping(false)
+    if (shown.value !== setting.value) setting.set(shown.value)
   }
 
   function change(raw: string) {
@@ -51,12 +60,13 @@ export function TemperatureInput({ settingKey, label, fahrenheit }: { settingKey
       if (sameTemperature(value, setting.saved)) value = setting.saved
     }
     setShown({ fahrenheit, value, text: next })
-    setting.set(value)
+    setTyping(true)
   }
 
   return (
     <RowInput small inputMode="decimal" aria-label={label} value={shown.text} disabled={!setting.ready}
       placeholder={settingKey === "TEMPERATURE_WARNING" ? (fahrenheit ? "154.4" : "68.0") : (fahrenheit ? "131.0" : "55.0")}
-      suffix={fahrenheit ? "°F" : "°C"} onChange={(event) => change(event.target.value)} />
+      suffix={fahrenheit ? "°F" : "°C"} onChange={(event) => change(event.target.value)} onBlur={commit}
+      onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur() }} />
   )
 }

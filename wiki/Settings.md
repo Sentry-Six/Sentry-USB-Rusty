@@ -26,14 +26,14 @@ Less common settings sit under **Advanced** at the bottom of an area.
 
 Some settings are applied by running setup, which restarts the Pi. Those are marked **Restart**:
 
-- **Footage & archive:** which clips are archived (**Recent clips**, **Only Recent Clips from driving**, **Saved clips**, **Sentry clips**, **Track Mode clips**), the archive method and server, the drive sizes, **Music share**, the external data drive and the filesystem, and under **Advanced** **Snapshot interval**, **Archive delay**, **Map drives while away** and the SMB options.
+- **Footage & archive:** the archive method and server, the drive sizes, **Music share**, the external data drive and the filesystem, and under **Advanced** the SMB options.
 - **Car:** the keep-awake method and its details, and **Sentry Mode**.
 - **Network & remote access:** the hostname and the WiFi access point.
 - **Display & units:** the time zone.
 - **Security & privacy:** the web login.
-- **System & maintenance:** the clock battery, and under **Advanced** the temperature settings, **CPU governor** and **Dirty background bytes**.
+- **System & maintenance:** the clock battery.
 
-Everything else takes effect as soon as you change it.
+Everything else is saved as soon as you change it. Which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute.
 
 A setting marked **Restart** isn't applied when you change it. It waits in a bar at the bottom of the page, which counts the changes and offers two buttons:
 
@@ -43,6 +43,8 @@ A setting marked **Restart** isn't applied when you change it. It waits in a bar
 So you can change several things across different areas and apply them with one restart.
 
 When you confirm with **Apply & restart**, setup runs. The Pi may restart more than once. Leave it powered until the page says it's done.
+
+**Apply at next restart** saves the changes without restarting. Setup runs the next time the Pi starts, for example when the car wakes, and the Pi restarts once more when it finishes. It needs no internet, unless the change needs software the Pi doesn't have yet, such as a new archive method. Until then Settings shows **Restart pending**, with **Restart now** to apply them straight away. It isn't offered for a change that erases a drive.
 
 If something is missing or doesn't add up (for example an archive server with no share name, or a web username with no password), Review & apply shows **Fix these first** and lists what to correct.
 
