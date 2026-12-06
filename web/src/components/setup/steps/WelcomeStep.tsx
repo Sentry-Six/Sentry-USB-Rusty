@@ -14,6 +14,7 @@ import {
 } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { cn } from "@/lib/utils"
+import { unquoteConfValue } from "@/lib/conf-value"
 
 /** Known config keys grouped by wizard step for display */
 const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
@@ -136,16 +137,7 @@ function parseConfFile(text: string): Record<string, string> {
     const match = line.match(exportRegex)
     if (match) {
       const key = match[1]
-      let val = match[2].trim()
-      // Unquote
-      if (val.length >= 2) {
-        if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
-          val = val.slice(1, -1)
-        } else if (val.startsWith("$'") && val.endsWith("'")) {
-          val = val.slice(2, -1)
-        }
-      }
-      result[key] = val
+      result[key] = unquoteConfValue(match[2])
     }
   }
   return migrateLegacyKeys(result)

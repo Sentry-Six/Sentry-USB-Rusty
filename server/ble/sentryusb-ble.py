@@ -416,9 +416,55 @@ def find_config_path():
     return CONFIG_PATHS[0]
 
 
+def _shell_word(s):
+    """Mirror of sentryusb_config's shell_word: one bash word, quoted and
+    bare runs joined; None for an unterminated quote."""
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        i += 1
+        if c in (' ', '\t'):
+            break
+        if c == "'":
+            end = s.find("'", i)
+            if end < 0:
+                return None
+            out.append(s[i:end])
+            i = end + 1
+        elif c == '"':
+            while True:
+                if i >= n:
+                    return None
+                c = s[i]
+                i += 1
+                if c == '"':
+                    break
+                if c == '\\':
+                    if i >= n:
+                        return None
+                    c = s[i]
+                    i += 1
+                    out.append(c if c in '$`"\\' else '\\' + c)
+                else:
+                    out.append(c)
+        elif c == '\\':
+            if i >= n:
+                return None
+            out.append(s[i])
+            i += 1
+        else:
+            out.append(c)
+    return ''.join(out)
+
+
 def unquote_config_value(value):
     """Mirror of sentryusb_config's unquote."""
     s = value.strip()
+    if s[:1] in ("'", '"'):
+        word = _shell_word(s)
+        if word is not None:
+            return word
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
         return s[1:-1]
     if s.startswith("$'") and s.endswith("'") and len(s) >= 3:

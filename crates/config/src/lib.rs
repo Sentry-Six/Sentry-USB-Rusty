@@ -306,6 +306,11 @@ fn parse_key_value(s: &str) -> Option<(String, String)> {
 /// Removes surrounding single or double quotes from a value.
 fn unquote(s: &str) -> String {
     let s = s.trim();
+    if s.starts_with(['\'', '"']) {
+        if let Some(word) = shell_word(s) {
+            return word;
+        }
+    }
     if s.len() >= 2 {
         let bytes = s.as_bytes();
         if (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
@@ -326,6 +331,43 @@ fn unquote(s: &str) -> String {
         }
     }
     s.to_string()
+}
+
+/// Reads one bash word the way `source` would: quoted runs and bare runs
+/// joined, so `'it'\''s'` (what [`quote`] writes for `it's`) reads back as
+/// `it's`. Stops at the first unquoted blank, which also drops a trailing
+/// `# comment`. `None` for an unterminated quote, so the caller falls back
+/// to its plain strip.
+fn shell_word(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => break,
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => out.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        c @ ('$' | '`' | '"' | '\\') => out.push(c),
+                        c => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                    },
+                    c => out.push(c),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Wraps a value in single quotes for safe bash export.
@@ -426,6 +468,38 @@ mod tests {
     #[test]
     fn test_quote_embedded_single_quote() {
         assert_eq!(quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn apostrophe_values_survive_repeated_saves() {
+        for v in ["it's", "'", "''", "a'b'c", "pa'ss word", "'start", "end'", "x'\\'y"] {
+            assert_eq!(unquote(&quote(v)), v, "{v:?}");
+            assert_eq!(unquote(&quote(&unquote(&quote(v)))), v, "{v:?} second save");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "sentryusb-apos-config-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::write(&path, "export WIFI_PASS='old'\n").unwrap();
+        let mut config = SetupConfig::new();
+        config.insert("WIFI_PASS".into(), "Bob's Wi-Fi".into());
+        for _ in 0..3 {
+            write_file(path.to_str().unwrap(), &config).unwrap();
+            let (loaded, _) = parse_file(path.to_str().unwrap()).unwrap();
+            assert_eq!(loaded.get("WIFI_PASS").unwrap(), "Bob's Wi-Fi");
+            config = loaded;
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn quoted_values_read_like_bash() {
+        assert_eq!(unquote("'a b' # note"), "a b");
+        assert_eq!(unquote(r#""say \"hi\" \$5 C:\dir""#), r#"say "hi" $5 C:\dir"#);
+        assert_eq!(unquote("'a'\\''b'"), "a'b");
+        // Unterminated: the old plain strip still applies.
+        assert_eq!(unquote("'abc"), "'abc");
+        assert_eq!(unquote("'ab'c'"), "ab'c");
     }
 
     #[test]
