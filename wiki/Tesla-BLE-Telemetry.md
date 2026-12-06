@@ -8,9 +8,9 @@ Tesla BLE Telemetry is the Bluetooth pipeline that pulls live data straight from
 |---|---|
 | **Battery** | State of charge % (drives show start → end deltas) |
 | **Climate** | Interior temperature, exterior temperature, HVAC state and runtime |
-| **TPMS** | Tire pressure status. The dashboard's Tires tile and history chart rate each tire against bands you can set in **Settings → Display & Units → Tire pressure ranges** (default: optimal 36–45 psi, unsafe below 28 or above 50), for example for a Cybertruck's higher spec |
+| **TPMS** | Tire pressure status. The dashboard's Tires tile and history chart rate each tire against bands you can set in **Settings → Display & units → Tire pressure ranges** (default: optimal 36–45 psi, unsafe below 28 or above 50), for example for a Cybertruck's higher spec |
 | **Odometer** | Total odometer reading (used for per-drive distance independent of GPS smoothing) |
-| **Location** | Vehicle position, with reverse-geocoded place names for drive start/end |
+| **Location** | Vehicle position, with the car's own place names for drive start/end |
 
 Sampling cadence varies with what the car is doing — more frequent while driving, sparser while parked. The sampler reconnects automatically when it sees the vehicle wake.
 
@@ -27,20 +27,20 @@ BLE also doubles as the [Keep Awake](Setup-Wizard-Guide#7-keep-awake) mechanism 
 
 ## Modes
 
-From **Settings → Car & Network**, two independent toggles control the BLE pipeline:
+**Settings → Car** has the two uses of the Bluetooth link, and they're independent:
 
-- **Use BLE for telemetry** — reads battery, temps, HVAC, TPMS, odometer, and location. On by default once paired.
-- **Use BLE for keep-awake** — nudges the car over BLE during archive cycles so the dashcam keeps recording. Off by default; turn it on if you don't want to use TeslaFi / Tessie / a webhook.
+- **Read car data over Bluetooth** (under **Bluetooth**) — reads battery, temps, HVAC, TPMS, odometer, and location. Off until you turn it on, here or with **Also enable BLE telemetry for drive tracking** in the wizard's Keep Awake step.
+- **Keep the car awake → While archiving → Bluetooth** — nudges the car over BLE during archive cycles so USB power stays on. Only one keep-awake method is active at a time. This one is marked **Restart**, so it waits for **Review & apply**.
 
 You can run either, both, or neither.
 
 ## Pairing
 
-The [Setup Wizard's Keep Awake step](Setup-Wizard-Guide#7-keep-awake) walks you through pairing on first install. To re-pair or repair the link later, open **Settings → Car & Network**, then use **BLE Pairing → Re-pair**. You'll need to be near the car so it accepts the pair request.
+The [Setup Wizard's Keep Awake step](Setup-Wizard-Guide#7-keep-awake) walks you through pairing on first install. To re-pair or repair the link later, open **Settings → Car → Bluetooth** and click **Re-pair**. You'll need to be near the car so it accepts the pair request.
 
-**Pair as Driver key (experimental)** is available in the BLE Pairing card. It is off by default, so normal pairing still requests an Owner key. Driver may restrict certain functions; telemetry, keep-awake, charging, and accessory-power compatibility is not fully verified. The choice applies only to the next pairing request and does not show or change an existing key’s role. To change roles, first remove the Sentry USB key from the car’s Locks screen, then pair again with the desired option and confirm with your key card.
+**Pair as Driver key (experimental)** is available when you pair. It is off by default, so normal pairing still requests an Owner key. Driver may restrict certain functions; telemetry, keep-awake, charging, and accessory-power compatibility is not fully verified. The choice applies only to the next pairing request and does not show or change an existing key’s role. To change roles, first remove the Sentry USB key from the car’s Locks screen, then pair again with the desired option and confirm with your key card.
 
-The card shows the paired VIN, current connection state, and a **Show output** button if you need the raw pairing log.
+Settings shows whether the Pi is paired and connected, and the car's latest values.
 
 ## Bluetooth adapter
 

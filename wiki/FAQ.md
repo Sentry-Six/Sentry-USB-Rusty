@@ -41,7 +41,7 @@ All local archive methods (CIFS, NFS, rsync to a LAN server) work offline.
 
 Sentry USB archives **whenever the Pi connects to a known WiFi network**. For most users, that means every time you park in your driveway or garage.
 
-To trigger manually, open the web UI and click the **Archive Sync** action at the top of the **Settings** page.
+To trigger manually, open **Settings → Footage & archive** and click **Archive now**.
 
 ## Can I run it on hardware other than a Raspberry Pi?
 
@@ -54,6 +54,10 @@ For Pi 4 and Pi 5 models, **1 GB RAM is sufficient** for Sentry USB.
 Community-tested: Radxa Rock 4C+, Radxa Zero 3W. These work but we don't actively test on them.
 
 Anything else is uncharted — community help on [Discord](https://discord.gg/9QZEzVwdnt) is your best bet.
+
+## Does it work with Home Assistant?
+
+Yes. Install the Sentry USB integration in Home Assistant and it reads the car's battery, charging, temperatures and tire pressures, plus the Pi's archive state and storage, straight from the Pi on your network. It can't see the car's location or control anything. See [Home Assistant](Home-Assistant).
 
 ## What does Sentry Cloud see of my drives?
 

@@ -8,7 +8,7 @@ Sentry USB can send you push notifications when:
 - A keep-awake command fails, or accessory-power automation changes state
 - An update is available or music has been synchronized
 
-Configure providers in the [Setup Wizard](Setup-Wizard-Guide#8-notifications), or anytime later on the **Notifications** page → **Delivery** tab (choose which events alert you on the **Events** tab).
+Configure providers in the [Setup Wizard](Setup-Wizard-Guide#8-notifications) on a new Pi, or anytime later in **Settings → Notifications**: **Where they go** has the providers, and **What you hear about** has the events.
 
 You can enable as many providers as you want at once.
 
@@ -113,7 +113,7 @@ Generic — POSTs a JSON payload to any URL. Useful for Home Assistant, n8n, Nod
 | Webhook URL | `http://homeassistant.local:8123/api/webhook/sentryusb` |
 
 ### Mobile App
-Push notifications to the [Sentry Connect](https://sentry-six.com/sentry-connect/) app. Turn on **Enable mobile push notifications** in the wizard. Then, in Sentry Connect, connect to your Pi, open its **Notifications** settings and pair your phone. The app pairs itself, so there's no code to type. The Pi needs internet while pairing.
+Push notifications to the [Sentry Connect](https://sentry-six.com/sentry-connect/) app. Turn on **Sentry Connect app** under **Settings → Notifications → Where they go**. Then, in Sentry Connect, connect to your Pi, open its **Notifications** settings and pair your phone. The app pairs itself, so there's no code to type. The Pi needs internet while pairing.
 
 Paired phones appear in the web UI under **Notifications → Delivery → Mobile Notifications**, where you can remove one or send a test.
 

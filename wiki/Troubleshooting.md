@@ -75,14 +75,14 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
 
 1.  **Logs → Bluetooth** — shows which adapter the daemon picked, connection state, sample-DB counts, and the recent sampler journal lines.
 2.  Click **Download bundle** on that tab to grab a single text report (full journal, LE params, hciconfig, rfkill, pairing state, dmesg, and the per-minute history) for sharing on Discord — saves a lot of back-and-forth.
-3.  Re-pair from **Settings → Car & Network → "BLE Pairing"** card: confirm the VIN, click **Re-pair**, stay near the car, and **tap your key card on the center console** when prompted. The pair handler power-cycles the adapter and verifies the link before declaring success.
+3.  Re-pair from **Settings → Car → Bluetooth**: confirm the VIN, click **Re-pair**, stay near the car, and **tap your key card on the center console** when prompted. The pair handler power-cycles the adapter and verifies the link before declaring success.
 4.  Reduce nearby BLE keys before re-pairing — Tesla allows only a few active BLE keys, and phones, watches, and BLE commanders can use them all up and block the Pi from pairing.
 
 ## CIFS/SMB connection fails
 
 **Try:**
 
-1.  Re-run the [Setup Wizard](Setup-Wizard-Guide) → Archive step → fill in **CIFS Version** as `2.0` or `1.0` (some older NAS devices reject SMB3 negotiation).
+1.  Open **Settings → Footage & archive**, and under **Advanced** set **SMB version** to `2.0` or `1.0` (some older NAS devices reject SMB3 negotiation), then use **Review & apply**. **Test connection** shows the server's error.
 2.  Check your password — special characters sometimes need escaping; try a simpler password as a test.
 3.  From the Pi, try mounting manually:
     ```bash
@@ -95,7 +95,7 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
 If the web UI says it can't find the footage drive, or a notification says storage repair needs attention:
 
 1.  Check the drive's cable and power (for an external SSD), then restart the Pi.
-2.  Open **Settings → System → Repair Storage** and run a repair.
+2.  Open **Settings → Footage & archive → Storage**, check **Health** and run a repair.
 3.  If it says a **destructive repair is required**, ask on [Discord](https://discord.gg/9QZEzVwdnt) before using **Force repair**. A force repair can lose recently recorded clips.
 
 ## Still stuck?

@@ -1,6 +1,6 @@
 # Privacy
 
-This page documents every outbound data flow from a Sentry USB device,
+This page documents the data a Sentry USB device sends about itself or you,
 the reporting controls, how long the data is retained,
 and how to disable it. If anything you observe on the wire doesn't
 match what's listed here, it's a bug — please open an issue.
@@ -13,7 +13,7 @@ going Back does not save a selection.
 
 Existing installations keep their saved choice. Existing opt-outs and existing
 installations without a recorded choice remain off. The reporting setting in
-`Settings → System → Device counting` controls later changes. Read the
+`Settings → Security & privacy → Privacy → Device counting` controls later changes. Read the
 [Privacy Policy](https://sentry-six.com/privacy) for the legal disclosures.
 
 ## Per-flow disclosure
@@ -50,13 +50,13 @@ installations without a recorded choice remain off. The reporting setting in
 - **Retention:** The four-field device summary remains until deleted or
   deletion is requested. Opting out stops future reports; it does not erase
   the existing summary. No report-ID receipts or version-history rows are kept.
-- **How to disable:** `Settings → System → Device counting`. To request
+- **How to disable:** `Settings → Security & privacy → Privacy → Device counting`. To request
   deletion of stored analytics, contact `privacy@sentry-six.com`.
 
 ### 2. Update checks
 
 Update checks go to GitHub Releases and work whether device counting is on or
-off. When older Sentry USB versions send reports to `/sentryusb/telemetry` or
+off. Installing an update downloads the release files from GitHub. When older Sentry USB versions send reports to `/sentryusb/telemetry` or
 `/sentryusb/install-beacon`, the server discards them on arrival.
 
 ### 3. Time zone detection
@@ -69,7 +69,7 @@ off. When older Sentry USB versions send reports to `/sentryusb/telemetry` or
 - **Purpose:** Setting the Pi's clock to your local time zone.
 - **Retention:** The endpoint rate-limits lookups by IP address for 24 hours.
 - **How to disable:** Pick your time zone from the list instead of
-  **Detect automatically**.
+  **Detect automatically**, in the wizard or in `Settings → Display & units`.
 
 ### 4. Wraps / lock chime submissions
 
@@ -123,6 +123,35 @@ off. When older Sentry USB versions send reports to `/sentryusb/telemetry` or
   browser's IP address. The requests come from your browser, not the Pi.
 - **Purpose:** Drawing the map.
 - **How to disable:** Don't open pages with maps.
+
+### Home Assistant (local, on by default)
+
+- **Endpoint:** None outside your network. A Home Assistant on your network
+  asks the Pi itself, at `/api/integration/v1/...`. Nothing is sent to
+  Sentry Six or any cloud service.
+- **When:** While a Home Assistant with the Sentry USB integration is set up
+  to read this Pi. It asks about every 30 seconds while the Pi is on your
+  network.
+- **Readable:** Battery level, charge limit, charging state, range, charger
+  power, inside and outside temperature, tire pressures, odometer, the state
+  of the Bluetooth link, archive state and time, storage, snapshot count,
+  the installed version and the result of the last update check. The car's
+  location is not included, and nothing can be controlled.
+- **Who can read it:** On a Pi with a web login, only a Home Assistant that
+  signed in with that login; it gets an access key that works for this
+  feature only. On a Pi without a web login, anything on your network, as
+  with the rest of the web UI. One address, `/api/integration/v1/info`, is
+  always open on your network so Home Assistant can find the Pi: it gives a
+  short id for this Pi (a hash that can't be turned back into the board
+  serial), the name "Sentry USB", the version, the board model, and whether
+  a sign-in and car data are available.
+- **Stored on the Pi:** For each sign-in, a SHA-256 hash of its access key,
+  a name, and when it signed in and was last used. The key itself and your
+  password are not stored.
+- **How to disable:** Turn off **Let Home Assistant read this Sentry USB** in
+  `Settings → Integrations → Home Assistant`. To cut off one Home Assistant,
+  use **Revoke** in the same place. See
+  [Home Assistant](Home-Assistant).
 
 ### 6. Sentry Cloud (sync feature, opt-in)
 
@@ -294,6 +323,9 @@ If you want to verify any of the above against the source:
   `register_code_with_backend()`. Confirm the request body has no
   `fingerprint` field.
 
+- Home Assistant: `crates/api/src/integration/`. `reading.rs` builds the
+  status and has no field for the car's location; `keys.rs` holds the
+  access keys.
 - AI Support proxy and product lock: `crates/api/src/support.rs`. Confirm
   `AI_PRODUCT_ID` is `sentry-usb-rusty`, later requests remove product
   selectors, only the browser-supplied AI conversation token and idempotency

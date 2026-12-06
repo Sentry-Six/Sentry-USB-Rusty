@@ -75,7 +75,8 @@ See [BUILD.md](../BUILD.md) for the full build.
 |------|-------------|
 | **Dashboard** | System status, CPU temp, WiFi, disk space, snapshots, drive map |
 | **Viewer** | Multi-camera clip viewer with synced playback (6 cameras) |
-| **Drives** | Drive history, per-drive detail, and FSD analytics |
+| **Drives** | Drive history and per-drive detail |
+| **FSD Analytics** | FSD usage across all drives, opened from the FSD figure on the Dashboard |
 | **Charging** | Charge session history and per-session detail |
 | **Safety Score** | Safety score estimate from drive data |
 | **Files** | Browse/upload/delete TeslaCam, Lock Sounds, Wraps, License Plates, Music, LightShow, Boombox, and USB Drive files |
@@ -85,7 +86,7 @@ See [BUILD.md](../BUILD.md) for the full build.
 | **Community** | Community wraps and lock chimes |
 | **Support** | AI Support & Help chat |
 | **Terminal** | In-browser shell |
-| **Settings** | Setup Wizard, quick actions, system update, reboot |
+| **Settings** | Every setting in nine areas with one search box; changes that need a restart are applied together |
 
 ## Structure
 

@@ -110,12 +110,16 @@ Plus a **high-quality MicroSD card sized for the storage layout you choose** and
 |---|---|
 | **Drives tracking** | Every trip with route, distance, duration, battery deltas, and FSD usage, plus the dashcam clips one click in |
 | **Charging history** | Every charge session with energy added, duration, cost and charging speed, plus per-tag time-of-use rates |
+| **Safety Score** | An estimated safety score worked out from your drive data |
 | **Tesla BLE telemetry** | Adds battery, HVAC, cabin/exterior temps, TPMS, odometer, and location to each drive, beyond what Tesla's dashcam metadata carries on its own |
 | **Multi-camera viewer** | Synchronized 6-camera playback with HW3-aware adaptive grid and drift correction |
 | **Auto-archive** | CIFS / SMB, rsync, rclone (cloud), NFS. Kicks off whenever the Pi sees known WiFi |
 | **Keep awake** | BLE (free, same link as telemetry), TeslaFi, Tessie, or generic webhook |
 | **Sentry Cloud** | Free drive and charging history at [sentryusb.com](https://sentryusb.com), encrypted on the Pi before upload. Video stays on your Pi |
 | **Notifications** | Pushover, ntfy, Gotify, Discord, Telegram, Slack, Signal, Matrix, AWS SNS, IFTTT, Webhook, Sentry Connect app |
+| **Home Assistant** | Car and Pi status as sensors, read over your own network by the [Sentry USB integration](https://github.com/Sentry-Six/Sentry-USB-Home-Assistant). Read-only, and the car's location isn't shared |
+| **Away Mode** | The Pi's own WiFi hotspot, so you can open the web UI when the car is away from home |
+| **Wraps & lock chimes** | Browse and install community-made wraps, license plates and lock chimes |
 | **AI Support & Help** | In-app support chat; a diagnostics report is uploaded only after you approve it |
 | **Privacy controls** | Minimal device statistics, a visible setup choice, and full per-flow disclosure |
 
@@ -131,7 +135,7 @@ See the [status-light wiki guide](https://github.com/Sentry-Six/Sentry-USB-Rusty
 
 ## Privacy
 
-Your dashcam footage and drive history stay on the Pi unless you turn on a feature that sends them somewhere, such as archiving to your NAS or cloud storage, or Sentry Cloud sync (encrypted on the Pi first). Some things go online in normal use: update checks go to GitHub, and maps in the web UI load tiles from `tiles.sentryusb.com`. Optional features contact Sentry Six services when you use them: device counting (if you choose **Yes, count me** during setup), automatic time zone detection, phone notifications, AI Support & Help, and wraps or lock chime submissions.
+Your dashcam footage and drive history stay on the Pi unless you turn on a feature that sends them somewhere, such as archiving to your NAS or cloud storage, or Sentry Cloud sync (encrypted on the Pi first). Some things go online in normal use: update checks go to GitHub, and maps in the web UI load tiles from `tiles.sentryusb.com`. Optional features contact Sentry Six services when you use them: device counting (if you choose **Yes, count me** during setup), automatic time zone detection, phone notifications, AI Support & Help, and wraps or lock chime submissions. A Home Assistant on your own network can read the Pi's status; that stays on your network and can be turned off in Settings → Integrations.
 
 Full per-flow details are in [`wiki/Privacy.md`](wiki/Privacy.md), and the legal disclosures are in the [Privacy Policy](https://sentry-six.com/privacy).
 
@@ -139,7 +143,7 @@ Full per-flow details are in [`wiki/Privacy.md`](wiki/Privacy.md), and the legal
 
 ## Documentation
 
-- **[Wiki](https://github.com/Sentry-Six/Sentry-USB-Rusty/wiki)**: Getting Started, Setup Wizard Guide, Archive Methods, Notifications, Privacy, Troubleshooting, FAQ
+- **[Wiki](https://github.com/Sentry-Six/Sentry-USB-Rusty/wiki)**: Getting Started, Setup Wizard Guide, Settings, Drives, Tesla BLE Telemetry, Archive Methods, Notifications, Home Assistant, Updates, Sentry Cloud, Privacy, Status Light, Troubleshooting, FAQ
 - **[BUILD.md](BUILD.md)**: building from source
 
 ---
@@ -165,7 +169,7 @@ See [BUILD.md](BUILD.md) for details.
 ### Build the SD card image (advanced)
 
 ```bash
-sudo image/build-image.sh --tag <tag>   # a release tag, e.g. v3.28.9; Linux, arm64 host
+sudo image/build-image.sh --tag <tag>   # a release tag, e.g. v2026.49.4; Linux, arm64 host
 ```
 
 CI builds and attaches the image to each stable release; see [BUILD.md](BUILD.md#sd-card-image).

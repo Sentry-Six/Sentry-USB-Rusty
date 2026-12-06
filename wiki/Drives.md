@@ -1,12 +1,12 @@
 # Drives
 
-The **Drives** tab catalogs every trip your Tesla took. Sentry USB builds each drive by grouping contiguous dashcam clips, geocodes the GPS samples for start/end locations, and (when [Tesla BLE Telemetry](Tesla-BLE-Telemetry) is paired) layers the BLE samples onto the record.
+The **Drives** page catalogs every trip your Tesla took. Sentry USB builds each drive by grouping contiguous dashcam clips and their GPS track, and (when [Tesla BLE Telemetry](Tesla-BLE-Telemetry) is on) layers the BLE samples onto the record.
 
 ## Drives list
 
 Each drive card shows:
 
-- Start and end **locations** (geocoded from GPS)
+- Start and end **locations**. The place names come from the car over Bluetooth; without BLE telemetry a drive shows GPS coordinates
 - **Battery** at start → at end
 - **Distance, duration, and FSD usage %**
 - A mini **route map**
@@ -52,4 +52,4 @@ The **FSD Analytics** page (open it from the **FSD** figure on the Dashboard) ag
 
 ## How drives are built
 
-A drive is a contiguous sequence of dashcam clips with no significant time gap. Sentry USB scans the dashcam tree, groups clips by timestamp continuity, geocodes the GPS at start and end, and joins the BLE telemetry samples that fall inside the drive's window. If you change BLE pairing or the timestamp data looks off, **Process → Reprocess all drives** rebuilds the index from current data.
+A drive is a contiguous sequence of dashcam clips with no significant time gap. Sentry USB scans the dashcam tree, groups clips by timestamp continuity, and joins the BLE telemetry samples (including the car's place names) that fall inside the drive's window. Drives are mapped after each archive while **Map drives after archive** is on under **Settings → Footage & archive → Advanced** (it's on by default). If you change BLE pairing or the timestamp data looks off, **Process → Reprocess all drives** rebuilds the index from current data.

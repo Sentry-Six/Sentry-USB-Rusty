@@ -29,7 +29,7 @@ You need to be **18 or older** and live in the **US, Canada, Australia, New Zeal
 
 1. Create a free account at **[sentryusb.com](https://sentryusb.com)** and save your recovery key.
 2. On sentryusb.com, open **Settings → Devices** and get a pairing code.
-3. On your Pi, open `http://sentryusb.local`, go to **Settings → Car & Network**, find the **SentryCloud** card, enter the code and click **Pair**.
+3. On your Pi, open `http://sentryusb.local`, go to **Settings → Network & remote access → Sentry Cloud**, enter the code and click **Pair**.
 
 Your Pi then uploads your history whenever it's on Wi-Fi. If you reflash or replace your Pi, pair it again; your existing history stays in your account.
 

@@ -42,14 +42,16 @@ Plus:
 |------|--------------|
 | [Getting Started](Getting-Started) | Install in 10 minutes |
 | [Rock 4C+ Setup](Rock-4C-Plus-Setup) | Install on a Radxa Rock 4C+ |
-| [Setup Wizard Guide](Setup-Wizard-Guide) | Every wizard step explained |
+| [Setup Wizard Guide](Setup-Wizard-Guide) | First-time setup, step by step |
+| [Settings](Settings) | Changing anything later, and which changes restart the Pi or erase a drive |
 | [Drives](Drives) | Trip tracking — route, distance, FSD usage, per-drive telemetry |
 | [Tesla BLE Telemetry](Tesla-BLE-Telemetry) | What BLE pulls from the car and how it enriches drives |
 | [Archive Methods](Archive-Methods) | CIFS, rsync, rclone, NFS |
 | [Notifications](Notifications) | Push notifications to your phone |
+| [Home Assistant](Home-Assistant) | Car and Pi status as sensors in Home Assistant |
 | [Privacy](Privacy) | What we send, when, and why — and how to opt out |
 | [Sentry Cloud](Sentry-Cloud) | Free drive and charging history, encrypted on your Pi |
-| [Updates](Updates) | Manual and automatic updates |
+| [Updates](Updates) | Manual and automatic updates, developer builds and installing from a file |
 | [Troubleshooting](Troubleshooting) | Things that go wrong |
 | [Status Light](Status-LED) | What the Pi's blinking light means |
 | [FAQ](FAQ) | Common questions |
