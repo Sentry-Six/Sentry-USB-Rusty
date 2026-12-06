@@ -18,7 +18,7 @@ test('dashboard keeps its last data on failure, reads server ETA, and never load
   const fixtures: Record<string, unknown> = {
     '/api/status': { cpu_temp: '55000', num_snapshots: '86', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test network', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '2000', supply_voltage: 5.09602, wifi_rx_bps: 0, wifi_tx_bps: 0, wifi_rate_state: 'live', storage_health: { state: 'healthy', message: 'Storage managed automatically' } },
     '/api/drives/stats': { processed_count: 100000, drives_count: 985, total_distance_km: 20000, total_distance_mi: 12000, fsd_percent: 65, latest_drive_end: null },
-    '/api/drives/status': { running: false, phase: 'archiving', current: 300, total: 3200, eta_seconds: 6200, eta_state: 'ready', sampled_at: Date.now() / 1000, archive_cycle: { id: 'fixture-cycle', cancelling: false } },
+    '/api/drives/status': { running: false, phase: 'archiving', current: 300, total: 3200, eta_seconds: 6200, eta_state: 'ready', bytes_remaining: 9019431322, sampled_at: Date.now() / 1000, archive_cycle: { id: 'fixture-cycle', cancelling: false } },
     '/api/telemetry/tire-history?days=30': { points: [] },
     '/api/status/storage': { cam_size: 100000, music_size: 0, lightshow_size: 0, boombox_size: 0, snapshots_size: 855000, total_space: 1000000, free_space: 45000 },
   }
@@ -36,7 +36,7 @@ test('dashboard keeps its last data on failure, reads server ETA, and never load
   try {
     await act(async () => root.render(createElement(MemoryRouter, null, createElement(Dashboard))))
     assert.match(container.textContent, /Archiving footage/)
-    assert.match(container.textContent, /About 1.7 h remaining/)
+    assert.match(container.textContent, /About 1.7 h remaining · 8.4 GB left/)
     assert.match(container.textContent, /0 Mbps/)
     assert.match(container.textContent, /985/)
     assert.match(container.textContent, /5V supply5\.10 V/)

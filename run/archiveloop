@@ -1722,18 +1722,55 @@ function archive_progress_monitor () {
   local start_time sampled_at start_tick now_tick done=0 last_done=0 last_change=0
   local RATE_MILLI=0 ETA_SECONDS=null ETA_STATE=estimating
   local -a pending remaining sample_times=(0) sample_counts=(0)
+  # The size of each file still to copy, in step with `pending`, so the
+  # status can say how much is left as well as how long.
+  local -a sizes=() remaining_sizes=() chunk=()
+  local index size bytes bytes_known=0 bytes_left=null
   mapfile -t pending < "$listfile"
   start_time=$(date +%s)
+  # Sizes are read once, 500 files to a stat call. stat prints one line per
+  # file in the order given; a chunk with a file it could not read comes back
+  # short, and only that chunk is read file by file.
+  for ((index = 0; index < ${#pending[@]}; index += 500)); do
+    chunk=()
+    while IFS= read -r size; do chunk+=("$size"); done < <(
+      cd "$overlay" 2>/dev/null && stat -L -c '%s' -- "${pending[@]:index:500}" 2>/dev/null
+    )
+    if [ "${#chunk[@]}" -ne "$(( ${#pending[@]} - index < 500 ? ${#pending[@]} - index : 500 ))" ]; then
+      chunk=()
+      for line in "${pending[@]:index:500}"; do
+        size=$(stat -L -c '%s' -- "$overlay/$line" 2>/dev/null) || size=0
+        chunk+=("$size")
+      done
+    fi
+    for size in "${chunk[@]}"; do
+      case "$size" in ''|*[!0-9]*) size=0 ;; esac
+      [ "$size" -gt 0 ] && bytes_known=1
+      sizes+=("$size")
+    done
+  done
   read -r start_tick _ < /proc/uptime
   start_tick=${start_tick%.*}
 
   while true; do
     sleep 5
     remaining=()
+    remaining_sizes=()
+    bytes=0
+    index=0
     for line in "${pending[@]}"; do
-      if [ -L "$overlay/$line" ]; then remaining+=("$line"); else done=$((done + 1)); fi
+      if [ -L "$overlay/$line" ]; then
+        remaining+=("$line")
+        remaining_sizes+=("${sizes[index]:-0}")
+        bytes=$((bytes + ${sizes[index]:-0}))
+      else
+        done=$((done + 1))
+      fi
+      index=$((index + 1))
     done
     pending=("${remaining[@]}")
+    sizes=("${remaining_sizes[@]}")
+    if [ "$bytes_known" -eq 1 ]; then bytes_left=$bytes; fi
     sampled_at=$(date +%s)
     read -r now_tick _ < /proc/uptime
     now_tick=$((${now_tick%.*} - start_tick))
@@ -1745,7 +1782,7 @@ function archive_progress_monitor () {
       sample_counts=("${sample_counts[@]:1}")
     done
     archive_eta_sample "$done" "$total" "$now_tick" "$((done - sample_counts[0]))" "$((now_tick - sample_times[0]))" "$((now_tick - last_change))"
-    local progress="{\"phase\":\"archiving\",\"job_id\":\"${ARCHIVE_CYCLE_ID:-$start_time}\",\"current\":$done,\"total\":$total,\"started_at\":$start_time,\"sampled_at\":$sampled_at,\"eta_seconds\":$ETA_SECONDS,\"eta_state\":\"$ETA_STATE\"}"
+    local progress="{\"phase\":\"archiving\",\"job_id\":\"${ARCHIVE_CYCLE_ID:-$start_time}\",\"current\":$done,\"total\":$total,\"started_at\":$start_time,\"sampled_at\":$sampled_at,\"eta_seconds\":$ETA_SECONDS,\"eta_state\":\"$ETA_STATE\",\"bytes_remaining\":$bytes_left}"
     write_archive_status "$progress"
     write_archive_checkpoint "$progress" "$resume_hash" "$resume_offset" "$resume_total" || true
 
@@ -2166,7 +2203,7 @@ function archive_teslacam_clips () {
       echo "${TRIGGER_FILE_ANY}" >> "${triggerlist}"
     fi
 
-    write_archive_status "{\"phase\":\"archiving\",\"job_id\":\"${ARCHIVE_CYCLE_ID:-$start_ts}\",\"current\":0,\"total\":$total_count,\"started_at\":$start_ts,\"sampled_at\":$start_ts,\"eta_seconds\":null,\"eta_state\":\"estimating\"}"
+    write_archive_status "{\"phase\":\"archiving\",\"job_id\":\"${ARCHIVE_CYCLE_ID:-$start_ts}\",\"current\":0,\"total\":$total_count,\"started_at\":$start_ts,\"sampled_at\":$start_ts,\"eta_seconds\":null,\"eta_state\":\"estimating\",\"bytes_remaining\":null}"
     archive_progress_monitor "$total_count" "${sentrylist}" "$overlaymerged" "$resume_hash" "$resume_offset" "$resume_total" &
     local progress_pid=$!
 

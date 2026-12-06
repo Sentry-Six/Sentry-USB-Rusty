@@ -28,10 +28,28 @@ mkdir "$work/overlay" "$work/mutable" "$work/bin"
 printf '1000.00 0.00\n' > "$work/uptime"
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/send-live-activity"
 chmod +x "$work/bin/send-live-activity"
+# Each file to copy is 1000 bytes, so the size left can be checked exactly.
+head -c 1000 /dev/zero > "$work/source"
 for ((i = 1; i <= 174; i++)); do
   printf '%s\n' "$i" >> "$work/list"
   ln -s "$work/source" "$work/overlay/$i"
 done
+# The monitor reads sizes with GNU stat, which macOS does not ship as `stat`.
+if ! stat -L -c '%s' -- "$work/source" >/dev/null 2>&1; then
+  cat > "$work/bin/stat" <<'STAT'
+#!/usr/bin/env python3
+import os, sys
+status = 0
+for name in sys.argv[sys.argv.index('--') + 1:]:
+    try:
+        print(os.stat(name).st_size)
+    except OSError:
+        status = 1
+sys.exit(status)
+STAT
+  chmod +x "$work/bin/stat"
+  PATH="$work/bin:$PATH"
+fi
 
 eval "$(awk '/^function write_archive_checkpoint / {keep=1} /^function finish_archive_checkpoint / {keep=0} keep {print}' "$root/run/archiveloop" |
   sed "s@/mutable/@$work/mutable/@g")"
@@ -90,6 +108,8 @@ assert all(s['sampled_at'] >= s['started_at'] for s in samples)
 assert all(s['eta_seconds'] > 0 for s in samples if s['eta_state'] == 'ready')
 assert all(s['eta_seconds'] is None for s in samples if s['eta_state'] in ('estimating', 'stalled'))
 assert samples[-1]['eta_seconds'] == 0
+# The size left follows the files still to copy.
+assert [s['bytes_remaining'] for s in samples] == [(174 - s['current']) * 1000 for s in samples]
 checkpoint = json.loads((work / 'mutable/archive_in_progress.json').read_text())
 assert checkpoint['current'] == 174 and checkpoint['total'] == 174
 assert checkpoint['job_id'] == 'fixture-cycle'

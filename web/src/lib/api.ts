@@ -120,6 +120,8 @@ export interface DriveStatus {
   sampled_at?: number
   eta_seconds?: number | null
   eta_state?: string
+  /** Bytes still to copy in this archive; null when the sizes could not be read. */
+  bytes_remaining?: number | null
   process_eta_seconds?: number | null
   process_eta_state?: string
   process_job_id?: string

@@ -104,6 +104,25 @@ interface ProcessProgress {
   etaSeconds?: number | null
   etaState?: string
   sampledAt?: number
+  /** Bytes still to copy (archiving only). */
+  bytesRemaining?: number | null
+}
+
+/** A size still to copy: "8.4 GB", "640 MB". */
+function sizeLeft(bytes: number): string {
+  const gb = bytes / (1024 * 1024 * 1024)
+  if (gb >= 100) return `${Math.round(gb)} GB`
+  if (gb >= 1) return `${gb.toFixed(1)} GB`
+  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`
+}
+
+/** The time estimate, with the size left after it while there is one. */
+function archiveEstimate(progress: ProcessProgress): string {
+  const estimate = progressEstimate(progress)
+  const stale = progress.sampledAt != null && Date.now() / 1000 - progress.sampledAt > 45
+  const bytes = progress.bytesRemaining
+  if (stale || bytes == null || !Number.isFinite(bytes) || bytes <= 0) return estimate
+  return `${estimate} · ${sizeLeft(bytes)} left`
 }
 
 function progressEstimate(progress: ProcessProgress): string {
@@ -212,6 +231,7 @@ export default function Dashboard() {
         setArchiveProgress(driveStatus.phase === "archiving" && driveStatus.total != null ? {
           current: driveStatus.current ?? 0, total: driveStatus.total,
           etaSeconds: driveStatus.eta_seconds, etaState: driveStatus.eta_state, sampledAt: driveStatus.sampled_at,
+          bytesRemaining: driveStatus.bytes_remaining,
         } : null)
       } finally { pending.delete("stats") }
     }
@@ -853,7 +873,7 @@ function ActivityTile({ driveStats, archiveCycle, archiveProgress, processProgre
       </div>
       {active && (
         <div className="mt-4 space-y-3">
-          {progress && progress.total > 0 ? <ProgressBlock current={progress.current} total={progress.total} eta={progressEstimate(progress)} color={archiveProgress ? "emerald" : "blue"} /> : <p className="text-sm text-slate-400">Preparing the next phase…</p>}
+          {progress && progress.total > 0 ? <ProgressBlock current={progress.current} total={progress.total} eta={archiveProgress ? archiveEstimate(archiveProgress) : progressEstimate(progress)} color={archiveProgress ? "emerald" : "blue"} /> : <p className="text-sm text-slate-400">Preparing the next phase…</p>}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-slate-400">{archiveProgress ? `Upload ${upload} · estimate for transfer` : "Estimates apply to the current phase"}</span>
             <div className="min-w-40"><CancelArchiveButton key={archiveCycle?.id ?? "idle"} cycle={archiveCycle} unavailable={Boolean(archiveProgress)} /></div>
