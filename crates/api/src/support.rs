@@ -114,7 +114,8 @@ fn safe_device_context_from(
         "archive": {
             "savedClips": config_flag(active, commented, "ARCHIVE_SAVEDCLIPS", true),
             "sentryClips": config_flag(active, commented, "ARCHIVE_SENTRYCLIPS", true),
-            "recentClips": config_flag(active, commented, "ARCHIVE_RECENTCLIPS", true),
+            // Off unless set, as the archive loop reads it.
+            "recentClips": config_flag(active, commented, "ARCHIVE_RECENTCLIPS", false),
             "trackModeClips": config_flag(active, commented, "ARCHIVE_TRACKMODECLIPS", true),
         },
         "community": {

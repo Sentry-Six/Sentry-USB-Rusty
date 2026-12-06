@@ -428,12 +428,10 @@ export function AdvancedStep({ data, onChange, setupAlreadyFinished }: StepProps
             field="INCREASE_ROOT_SIZE"
             data={data} onChange={onChange}
             defaultVal=""
-            hint="Extra space for packages. This can only be set before initial setup."
+            hint="Extra space on the system drive. This can only be set before initial setup."
           />
         </div>}
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Additional Packages" field="INSTALL_USER_REQUESTED_PACKAGES" placeholder="iftop mosh sysstat"
-            data={data} onChange={onChange} hint="Space-separated list of apt packages" />
           <Field label="CPU Governor" field="CPU_GOVERNOR" placeholder="conservative"
             data={data} onChange={onChange} hint="Leave empty for Sentry USB defaults" />
           <Field label="Dirty Background Bytes" field="DIRTY_BACKGROUND_BYTES" placeholder="65536"
@@ -490,8 +488,6 @@ export function AdvancedStep({ data, onChange, setupAlreadyFinished }: StepProps
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="GitHub Repo" field="REPO" placeholder="Sentry-Six"
             data={data} onChange={onChange} hint="GitHub user/org. Used for both setup downloads and OTA updates." />
-          <Field label="Branch" field="BRANCH" placeholder="main"
-            data={data} onChange={onChange} hint="Setup-time tarball downloads only. OTA updates always use GitHub Releases." />
         </div>
       </div>
     </div>

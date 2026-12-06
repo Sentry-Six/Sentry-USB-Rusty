@@ -34,7 +34,7 @@ Your home WiFi itself is set when you write the SD card in Raspberry Pi Imager, 
 
 Later: **Settings → Network & remote access** has the hostname, the hotspot, Away Mode and Travel Mode.
 
-**Using the Access Point on an Armbian board?** If you updated from an older version, setup has to run once with the access point on so the hotspot is set up for Armbian: apply any change marked **Restart**, for example under **Settings → Network & remote access → Hotspot**. Your home Wi-Fi settings are kept.
+**Using the Access Point on an Armbian board?** If you updated from an older version, setup has to run once with the access point on so the hotspot is set up for Armbian: change something marked **Restart** and apply it. The simplest is the access point password under **Settings → Network & remote access → Hotspot**: change it, then **Review & apply**. Your home Wi-Fi settings are kept.
 
 When you start **Away Mode**, it shows "Starting" until the hotspot is ready. If the hotspot can't start, Away Mode shows the error and your home Wi-Fi connection comes back. The Pi's Wi-Fi hardware has to support hotspot mode.
 
@@ -128,7 +128,7 @@ Leave both empty to disable web auth entirely — only do this if your network i
 - **Temperature Monitoring** — optional Warning and Caution thresholds, a log interval, and a post-archive temperature log.
 - **RTC Battery** (Raspberry Pi 5 only) — **Enable RTC Battery support** uses the Pi 5's built-in clock. Turn it on only with a battery connected to the Pi's J5 header; without one the Pi loses the time at every power loss. **Enable trickle charging** is **only safe with a rechargeable battery** (ML-2020, ML-2032, LIR2032). A standard CR2032 can leak, rupture or damage the Pi, so the wizard asks you to confirm the battery is rechargeable.
 - **Drive Map** — **Enable drive map processing after archive** (on by default) builds the [Drives](Drives) list from your clips. **Map drives while away** also processes clips after each snapshot away from home; turn it off if the Pi runs hot.
-- **Expert system settings** and **Update Source** — optional overrides (extra root space, extra packages, CPU governor, a fork to update from). Leave them empty. Extra root space can only be set here, before the first setup.
+- **Expert system settings** and **Update Source** — optional overrides (extra root space, CPU governor, a fork to update from). Leave them empty. Extra root space can only be set here, before the first setup.
 
 Later, these are spread over Settings: the time zone and **Measurement system** in **Display & units**, the snapshot interval, archive delay and drive mapping under **Footage & archive → Advanced**, the clock battery in **System & maintenance → Clock battery**, the temperature settings and **CPU governor** under **System & maintenance → Advanced**, and **Update source** under **Updates → Advanced**. Extra root space can't be changed after the first setup.
 

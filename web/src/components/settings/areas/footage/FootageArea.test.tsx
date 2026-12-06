@@ -7,7 +7,7 @@ import { configDraft, resetConfigDraftForTests } from "../../../../lib/settings/
 import { SettingsShellContext, type SettingsShell } from "../../../../pages/settings/shellContext.ts"
 import { rows } from "../../../../pages/settings/areas/footage.rows.ts"
 
-const NFS = { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "nas.test", SHARE_NAME: "/USB", CAM_SIZE: "128G", USE_EXFAT: "true" }
+const NFS = { ARCHIVE_SYSTEM: "nfs", ARCHIVE_SERVER: "nas.test", SHARE_NAME: "/USB", CAM_SIZE: "128G", USE_EXFAT: "true", ARCHIVE_RECENTCLIPS: "true" }
 
 /** The area's live channel never connects here. */
 class QuietSocket {
@@ -138,3 +138,12 @@ test("Archive now starts a sync", async () => withArea(NFS, async (area) => {
   assert.equal(button.textContent, "Triggered")
   await act(async () => root.unmount())
 }))
+
+test("Recent clips reads as off when the config has no value, as the Pi treats it", async () => {
+  const unset: Record<string, string> = { ...NFS }
+  delete unset.ARCHIVE_RECENTCLIPS
+  await withArea(unset, async (area) => {
+    assert.ok(area.text().includes("Recent clips"))
+    assert.ok(!area.text().includes("Only Recent Clips from driving"), "its option waits until Recent clips is on")
+  })
+})

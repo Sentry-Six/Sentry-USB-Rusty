@@ -88,6 +88,8 @@ If past charges are tagged Home and would end up outside the new area, it offers
 
 ## Travel Mode
 
+Travel Mode is for a Pi that stays online while you drive, for example through a phone hotspot or a travel router in the car. Normally the Pi disconnects its drive from the car to archive; with Travel Mode on, the drive stays connected so the dashcam keeps recording, and the Pi archives in the background at a set pace.
+
 **Travel Mode** is a switch under **Network & remote access → Away Mode**, with **How often to take snapshots** and **Retry quickly after failures**. They take effect at once. They can't be changed while an archive is running.
 
 ## Units and the holiday theme

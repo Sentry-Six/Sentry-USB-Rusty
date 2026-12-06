@@ -23,8 +23,9 @@ export default function FootageArea() {
       <AreaActions><ArchiveNowButton /></AreaActions>
 
       <SettingsGroup title="What gets saved">
-        <SwitchRow settingKey="ARCHIVE_RECENTCLIPS" label="Recent clips" fallback="true" />
-        {(recent.value || "true") === "true" && (
+        {/* Unset means off: the archive loop archives Recent clips only when the file says true. */}
+        <SwitchRow settingKey="ARCHIVE_RECENTCLIPS" label="Recent clips" fallback="false" />
+        {recent.value === "true" && (
           <SwitchRow settingKey="ARCHIVE_RECENTCLIPS_DRIVING_ONLY" label="Only Recent Clips from driving" />
         )}
         <SwitchRow settingKey="ARCHIVE_SAVEDCLIPS" label="Saved clips" fallback="true" />
