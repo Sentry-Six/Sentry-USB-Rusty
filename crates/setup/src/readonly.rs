@@ -440,6 +440,44 @@ fn already_readonly(env: &SetupEnv) -> bool {
     root_ro && cmdline_ro
 }
 
+/// The drop-in that tells Raspberry Pi OS's rpi-swap to set up no swap. The
+/// same text as apply_swap_off in setup/pi/apply-runtime-patches.sh, which
+/// writes it on units that are already set up.
+const NO_SWAP_DROPIN: &str = "# Managed by Sentry USB: no swap. A swap file on the system drive would
+# keep it from being made read-only again after a settings save.
+[Main]
+Mechanism=none
+";
+
+/// Stops the operating system setting up swap, where rpi-swap is installed
+/// (Raspberry Pi OS based on Debian trixie). Its default backs compressed-RAM
+/// swap with a file on root; systemd starts it whenever root is writable,
+/// and root then cannot be made read-only again until the next restart.
+/// rpi-swap reads the file at boot. Returns whether the file was written.
+pub fn disable_os_swap() -> bool {
+    disable_os_swap_in(
+        Path::new("/etc/rpi"),
+        &[Path::new("/usr/lib/systemd/system-generators"), Path::new("/lib/systemd/system-generators")],
+    )
+}
+
+fn disable_os_swap_in(conf_dir: &Path, generator_dirs: &[&Path]) -> bool {
+    let installed = conf_dir.join("swap.conf").exists()
+        || generator_dirs.iter().any(|dir| dir.join("rpi-swap-generator").exists());
+    let dropin = conf_dir.join("swap.conf.d/90-sentryusb-no-swap.conf");
+    if !installed || std::fs::read_to_string(&dropin).is_ok_and(|current| current == NO_SWAP_DROPIN) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(conf_dir.join("swap.conf.d"));
+    match std::fs::write(&dropin, NO_SWAP_DROPIN) {
+        Ok(()) => true,
+        Err(e) => {
+            info!("could not write {}: {}", dropin.display(), e);
+            false
+        }
+    }
+}
+
 pub async fn ensure_boot_rw() {
     // /sentryusb is the Rust-preferred symlink; /teslausb is the legacy name
     // some upgraded installs still have. /boot/firmware is the bookworm path.
@@ -917,3 +955,43 @@ while [ "$i" -lt 25 ]; do
 done
 exec /usr/sbin/rfkill unblock wifi
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_is_turned_off_only_where_rpi_swap_is_installed() {
+        let root = std::env::temp_dir().join(format!("sentryusb-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (conf, generators) = (root.join("rpi"), root.join("generators"));
+        let dropin = conf.join("swap.conf.d/90-sentryusb-no-swap.conf");
+
+        // No rpi-swap (older Raspberry Pi OS, Armbian): nothing is written.
+        assert!(!disable_os_swap_in(&conf, &[&generators]));
+        assert!(!conf.exists());
+
+        std::fs::create_dir_all(&generators).unwrap();
+        std::fs::write(generators.join("rpi-swap-generator"), "").unwrap();
+        assert!(disable_os_swap_in(&conf, &[&generators]));
+        let written = std::fs::read_to_string(&dropin).unwrap();
+        assert!(written.lines().any(|line| line == "[Main]"));
+        assert!(written.lines().any(|line| line == "Mechanism=none"));
+        // Already current: left alone.
+        assert!(!disable_os_swap_in(&conf, &[&generators]));
+
+        // The vendor config alone shows rpi-swap is installed, and another setting is replaced.
+        std::fs::remove_dir_all(&generators).unwrap();
+        std::fs::write(conf.join("swap.conf"), "").unwrap();
+        std::fs::write(&dropin, "[Main]\nMechanism=zram+file\n").unwrap();
+        assert!(disable_os_swap_in(&conf, &[&generators]));
+        assert_eq!(std::fs::read_to_string(&dropin).unwrap(), NO_SWAP_DROPIN);
+
+        // The after-update patch writes the same file.
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        for line in NO_SWAP_DROPIN.lines() {
+            assert!(patch.contains(line), "the patch script is missing: {line}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -291,6 +291,13 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // Tesla BLE peripheral (silent if VIN unset or already configured).
     crate::archive::configure_tesla_ble(&env, &emitter).await?;
 
+    // No swap from the operating system: it would keep root from being made
+    // read-only again after a settings save. Done on every run, as
+    // make_readonly returns early on a Pi that is already read-only.
+    if crate::readonly::disable_os_swap() {
+        emitter.progress("Turned off the operating system's swap (takes effect after the restart).");
+    }
+
     // Read-only filesystem.
     crate::readonly::make_readonly(&env, &emitter).await?;
 
