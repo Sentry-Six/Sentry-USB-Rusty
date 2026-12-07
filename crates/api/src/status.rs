@@ -338,6 +338,8 @@ struct PiStatus {
     storage_health: ManagedStorageHealth,
     /// Final hostname segment used as the stable device suffix.
     device_suffix: String,
+    /// Lifetime storage repair counts (automatic and manual).
+    storage_repairs: crate::storage_repair::RepairStats,
 }
 
 pub async fn get_status(
@@ -440,6 +442,7 @@ fn status_fs_snapshot() -> PiStatus {
         sampled_at: unix_seconds(),
         storage_health: ManagedStorageHealth::unknown(),
         device_suffix: read_device_suffix(),
+        storage_repairs: crate::storage_repair::repair_stats(),
     };
 
     s.storage_health = managed_storage_health();

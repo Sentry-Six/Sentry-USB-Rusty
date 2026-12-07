@@ -666,6 +666,19 @@ function SystemTile({
           return pill[drivesState]
         })()}
       />
+      {status.storage_repairs && (() => {
+        const { repaired, failed, last_at } = status.storage_repairs
+        const last = last_at ? new Date(last_at * 1000).toLocaleDateString() : null
+        return (
+          <Row
+            icon={<HardDriveIcon className="h-3.5 w-3.5" />}
+            label="SD Card Repairs"
+            value={failed > 0 ? `${repaired} fixed · ${failed} failed` : String(repaired)}
+            valueColor={failed > 0 ? "#fbbf24" : undefined}
+            sub={last ? `Last ${last}` : undefined}
+          />
+        )
+      })()}
       {keepAwakeIdle && (
         <Row
           icon={<CardiologyIcon className="h-3.5 w-3.5" />}

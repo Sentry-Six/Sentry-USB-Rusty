@@ -1182,8 +1182,64 @@ async fn save_record(record: Option<RepairRecord>) -> bool {
     saved
 }
 
+// ───────────────────────── repair counts ─────────────────────────
+
+/// Lifetime repair counts shown on the dashboard. Kept on /mutable, apart
+/// from the per-incident record, so they survive reboots and new repairs.
+const STATS_FILE: &str = "/mutable/.storage_repair_stats.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairStats {
+    /// Repairs that finished with a usable drive.
+    pub repaired: u32,
+    /// Repairs that stopped without fixing the drive (including ones that
+    /// stopped to ask for the destructive force fix).
+    pub failed: u32,
+    /// Unix seconds of the most recent finished repair.
+    pub last_at: Option<u64>,
+}
+
+/// Current counts; zero when no repair has ever finished.
+pub fn repair_stats() -> RepairStats {
+    std::fs::read(STATS_FILE)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn apply_outcome(mut stats: RepairStats, repaired: bool, now: u64) -> RepairStats {
+    if repaired {
+        stats.repaired = stats.repaired.saturating_add(1);
+    } else {
+        stats.failed = stats.failed.saturating_add(1);
+    }
+    stats.last_at = Some(now);
+    stats
+}
+
+/// Count one finished repair. Best-effort, and a hung /mutable gets 10
+/// seconds: counting must never hold up the repair.
+async fn record_outcome(repaired: bool) {
+    let now = unix_seconds();
+    let write = tokio::task::spawn_blocking(move || {
+        let stats = apply_outcome(repair_stats(), repaired, now);
+        write_durable(STATS_FILE, &serde_json::to_vec(&stats)?)
+    });
+    if !matches!(tokio::time::timeout(Duration::from_secs(10), write).await, Ok(Ok(Ok(())))) {
+        tracing::warn!("[storage-repair] could not save repair counts to {STATS_FILE}");
+    }
+}
+
 async fn set_phase(phase: &str, device: &str, message: Option<String>, log_file: Option<String>) -> bool {
     let now = unix_seconds();
+    let was_running = current_record().is_some_and(|r| r.phase == "running");
+    // A repair that got past preflight ends here: rebooting means fixed;
+    // failed or needs_force means it stopped without a usable drive.
+    match phase {
+        "rebooting" if was_running => record_outcome(true).await,
+        "failed" | "needs_force" if was_running => record_outcome(false).await,
+        _ => {}
+    }
     let started = current_record()
         .filter(|r| r.phase == "running")
         .map(|r| r.started)
@@ -1794,6 +1850,17 @@ tmpfs /run tmpfs rw 0 0";
         assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(2)));
         assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(13)));
         assert!(!is_shutdown_error(&std::io::Error::other("no os code")));
+    }
+
+    #[test]
+    fn apply_outcome_counts_repairs_and_failures() {
+        let s = apply_outcome(RepairStats::default(), true, 100);
+        assert_eq!(s, RepairStats { repaired: 1, failed: 0, last_at: Some(100) });
+        let s = apply_outcome(s, false, 200);
+        assert_eq!(s, RepairStats { repaired: 1, failed: 1, last_at: Some(200) });
+        // Saturates instead of wrapping.
+        let s = apply_outcome(RepairStats { repaired: u32::MAX, failed: 0, last_at: None }, true, 1);
+        assert_eq!(s.repaired, u32::MAX);
     }
 
     #[test]
