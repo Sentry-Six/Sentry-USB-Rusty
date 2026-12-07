@@ -1983,7 +1983,7 @@ function soc_temperature () {
 function archive_teslacam_clips () {
   # Which clips to archive, as saved now: a change needs no restart.
   refresh_saved_settings ARCHIVE_SAVEDCLIPS ARCHIVE_SENTRYCLIPS ARCHIVE_TRACKMODECLIPS \
-    ARCHIVE_RECENTCLIPS ARCHIVE_RECENTCLIPS_DRIVING_ONLY
+    ARCHIVE_RECENTCLIPS ARCHIVE_RECENTCLIPS_DRIVING_ONLY RSYNC_CHOWN
 
   log "Checking saved folder count..."
 

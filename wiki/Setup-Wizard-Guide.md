@@ -8,7 +8,7 @@ It's for first-time setup. Afterwards, everything the wizard asked is on the [Se
 
 Confirms the device is reachable. From here you can also upload an existing `.conf` file or restore a `sentryusb-backup-*.json` configuration backup; either pre-fills every later step.
 
-On a Pi that's already set up, these are **Restore from file** and **Import .conf** in **Settings → System & maintenance → Backup & restore**.
+On a Pi that's already set up, these are **Restore from file** and **Import .conf** in **Settings → System & Maintenance → Backup & restore**.
 
 Click **Next**.
 
@@ -23,7 +23,7 @@ For a **new installation with no saved choice**, choose Yes or No before continu
 
 Existing installations keep their saved choice. An existing installation that never made a choice remains off; updating the software does not enable it.
 
-You can change reporting any time at **Settings → Security & privacy → Privacy → Device counting**. Full per-flow disclosure is on the [Privacy](Privacy) page.
+You can change reporting any time at **Settings → Security & Privacy → Privacy → Device counting**. Full per-flow disclosure is on the [Privacy](Privacy) page.
 
 ## 3. Network
 
@@ -32,9 +32,9 @@ You can change reporting any time at **Settings → Security & privacy → Priva
 
 Your home WiFi itself is set when you write the SD card in Raspberry Pi Imager, not in the wizard.
 
-Later: **Settings → Network & remote access** has the hostname, the hotspot, Away Mode and Travel Mode.
+Later: **Settings → Network & Remote Access** has the hostname, the hotspot, Away Mode and Travel Mode.
 
-**Using the Access Point on an Armbian board?** If you updated from an older version, setup has to run once with the access point on so the hotspot is set up for Armbian: change something marked **Restart** and apply it. The simplest is the access point password under **Settings → Network & remote access → Hotspot**: change it, then **Review & apply**. Your home Wi-Fi settings are kept.
+**Using the Access Point on an Armbian board?** If you updated from an older version, setup has to run once with the access point on so the hotspot is set up for Armbian: change something marked **Restart** and apply it. The simplest is the access point password under **Settings → Network & Remote Access → Hotspot**: change it, then **Review & apply**. Your home Wi-Fi settings are kept.
 
 When you start **Away Mode**, it shows "Starting" until the hotspot is ready. If the hotspot can't start, Away Mode shows the error and your home Wi-Fi connection comes back. The Pi's Wi-Fi hardware has to support hotspot mode.
 
@@ -50,9 +50,9 @@ Pick how much of the SD card each "virtual USB drive" gets. The remainder is use
 
 ### Changing storage later
 
-The drive sizes, the external data drive and **Use ExFAT filesystem** are in **Settings → Footage & archive → Drives the car sees**. Changing a size erases that drive; changing the filesystem recreates every drive; a newly chosen external drive is wiped. Settings asks you to confirm first. See [Settings → Changes that erase data](Settings#changes-that-erase-data).
+The drive sizes, the external data drive and **Use ExFAT filesystem** are in **Settings → Footage & Archive → Drives the car sees**. Changing a size erases that drive; changing the filesystem recreates every drive; a newly chosen external drive is wiped. Settings asks you to confirm first. See [Settings → Changes that erase data](Settings#changes-that-erase-data).
 
-> **EU users:** Tesla's RecentClips retention is 10 minutes in the EU (vs 1 hour in North America). You'll need to lower the **Snapshot Interval** to **480 seconds** (8 minutes) on the [Advanced](#10-advanced) step (later: **Settings → Footage & archive → Advanced**), otherwise recent clips can roll off before they get archived.
+> **EU users:** Tesla's RecentClips retention is 10 minutes in the EU (vs 1 hour in North America). You'll need to lower the **Snapshot Interval** to **480 seconds** (8 minutes) on the [Advanced](#10-advanced) step (later: **Settings → Footage & Archive → Advanced**), otherwise recent clips can roll off before they get archived.
 
 ## 5. Community
 
@@ -75,7 +75,7 @@ Pick where your clips get backed up.
 | **NFS** | Network File System — common on Linux NAS devices |
 | **None** | No archiving — clips stay on the SD card until overwritten |
 
-See [Archive Methods](Archive-Methods) for setup details for each. **Test Connection** checks the server before you move on. Later: **Settings → Footage & archive**.
+See [Archive Methods](Archive-Methods) for setup details for each. **Test Connection** checks the server before you move on. Later: **Settings → Footage & Archive**.
 
 Below the server details:
 
@@ -115,9 +115,9 @@ See [Notifications](Notifications) for the full list of providers and how to get
 
 Set a **Web Username** and **Web Password** for the web UI.
 
-Leave both empty to disable web auth entirely — only do this if your network is fully trusted. Later: **Settings → Security & privacy → Web login**.
+Leave both empty to disable web auth entirely — only do this if your network is fully trusted. Later: **Settings → Security & Privacy → Web login**.
 
-**Let Home Assistant read this Sentry USB** is on by default. It lets a Home Assistant on your network read the Pi's status: battery, charging, temperatures, tire pressures, archive and storage. It can't see the car's location or control anything. With a web username and password set, Home Assistant asks for them once when you add the Pi. Later: **Settings → Integrations → Home Assistant**. See [Home Assistant](Home-Assistant).
+**Let Home Assistant read this Sentry USB** is on by default. It lets a Home Assistant on your network read the Pi's status: battery, charging, temperatures, tire pressures, archive and storage. It can't see the car's location, and it can't control the car unless you allow it later in Settings. With a web username and password set, Home Assistant asks for them once when you add the Pi. Later: **Settings → Integrations → Home Assistant**. See [Home Assistant](Home-Assistant).
 
 ## 10. Advanced
 
@@ -130,7 +130,7 @@ Leave both empty to disable web auth entirely — only do this if your network i
 - **Drive Map** — **Enable drive map processing after archive** (on by default) builds the [Drives](Drives) list from your clips. **Map drives while away** also processes clips after each snapshot away from home; turn it off if the Pi runs hot.
 - **Expert system settings** and **Update Source** — optional overrides (extra root space, CPU governor, a fork to update from). Leave them empty. Extra root space can only be set here, before the first setup.
 
-Later, these are spread over Settings: the time zone and **Measurement system** in **Display & units**, the snapshot interval, archive delay and drive mapping under **Footage & archive → Advanced**, the clock battery in **System & maintenance → Clock battery**, the temperature settings and **CPU governor** under **System & maintenance → Advanced**, and **Update source** under **Updates → Advanced**. Extra root space can't be changed after the first setup.
+Later, these are spread over Settings: the time zone and **Measurement system** in **Display & Units**, the snapshot interval, archive delay and drive mapping under **Footage & Archive → Advanced**, the clock battery in **System & Maintenance → Clock battery**, the temperature settings and **CPU governor** under **System & Maintenance → Advanced**, and **Update source** under **Updates → Advanced**. Extra root space can't be changed after the first setup.
 
 ## 11. Review
 

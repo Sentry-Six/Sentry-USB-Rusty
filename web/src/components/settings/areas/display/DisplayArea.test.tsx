@@ -3,7 +3,7 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { Window } from "happy-dom"
 import { HOLIDAY_THEME_EVENT, holidayClock } from "../../../../lib/holiday.ts"
-import { resetConfigDraftForTests } from "../../../../lib/settings/configDraft.ts"
+import { configDraft, resetConfigDraftForTests } from "../../../../lib/settings/configDraft.ts"
 import DisplayArea from "../../../../pages/settings/areas/DisplayArea.tsx"
 import { rows } from "../../../../pages/settings/areas/display.rows.ts"
 import { resolvedUnits, unitUpdates } from "./units.ts"
@@ -21,7 +21,7 @@ test("changing one unit pins the unset ones, so nothing else moves", () => {
     { PRESSURE_UNIT: "bar" })
 })
 
-test("the area saves a unit live and lists every row for search", async () => {
+test("the area stages a unit for the bar to save and lists every row for search", async () => {
   const win = new Window({ url: "http://localhost/settings" })
   const values = { window: win, document: win.document, navigator: win.navigator, Element: win.Element, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true }
   const descriptors = Object.keys(values).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -57,6 +57,10 @@ test("the area saves a unit live and lists every row for search", async () => {
 
     const fahrenheit = [...container.querySelectorAll("button")].find((button) => button.textContent === "°F")!
     await act(async () => (fahrenheit as HTMLElement).click())
+    await settle()
+    // The choice waits in the draft; the page's bar saves it.
+    assert.equal(writes.find((write) => write.url === "/api/setup/config"), undefined)
+    await act(async () => { await configDraft.saveStaged() })
     await settle()
     const save = writes.find((write) => write.url === "/api/setup/config")
     assert.ok(save)

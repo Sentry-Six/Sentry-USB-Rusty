@@ -2,13 +2,13 @@
 
 Pick whichever fits how you already store stuff. Sentry USB archives your clips to one of four backends. You also choose which kinds go: Saved, Sentry, Recent and Track Mode clips (all on by default).
 
-On a new Pi you choose these on the Setup Wizard's **Archive** step. Afterwards they're in **Settings → Footage & archive**: **What gets saved** for the kinds of clips and **Where it goes** for the server. The kinds of clips are saved as you change them and count from the next archive. The server settings are marked **Restart**, so they wait for **Review & apply** (see [Settings](Settings#settings-that-restart-the-pi)).
+On a new Pi you choose these on the Setup Wizard's **Archive** step. Afterwards they're in **Settings → Footage & Archive**: **What gets saved** for the kinds of clips and **Where it goes** for the server. The kinds of clips are saved as you change them and count from the next archive. The server settings are marked **Restart**, so they wait for **Review & apply** (see [Settings](Settings#settings-that-restart-the-pi)).
 
 ## Only Recent Clips from driving
 
 Recent Clips are the car's rolling recording of everything, including while it
 sits parked. To archive only the parts recorded while driving, open
-**Settings → Footage & archive → What gets saved**, keep **Recent clips** on and
+**Settings → Footage & Archive → What gets saved**, keep **Recent clips** on and
 turn on **Only Recent Clips from driving**, then use **Review & apply**.
 
 Each recording counts as driving if the car was in Drive, Reverse or Neutral at
@@ -58,7 +58,7 @@ setting and apply again to restore the default SMB behavior.
 
 After a failed transfer in normal mode, Sentry USB retries automatically after
 60 seconds, then 120, 240, and at most 300 seconds between attempts while the server
-remains reachable. **Archive now** (Settings → Footage & archive) can start an
+remains reachable. **Archive now** (Settings → Footage & Archive) can start an
 attempt sooner. A successful transfer or a departure resets the delay; cancelled
 transfers still wait for departure. Travel Mode keeps its own interval and its
 **Retry quickly after failures** setting. Repeated retry
@@ -136,4 +136,4 @@ NFS is unauthenticated — anyone on your LAN with the path can read/write. Use 
 
 ## Switching methods later
 
-Pick a different method under **Settings → Footage & archive → Where it goes → Archive to**, fill in its details and use **Review & apply**. Already-archived clips stay where they are — Sentry USB doesn't re-archive past clips, only future ones go to the new destination.
+Pick a different method under **Settings → Footage & Archive → Where it goes → Archive to**, fill in its details and use **Review & apply**. Already-archived clips stay where they are — Sentry USB doesn't re-archive past clips, only future ones go to the new destination.

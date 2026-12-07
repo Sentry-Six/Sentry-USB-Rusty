@@ -62,10 +62,9 @@ export default function SystemArea() {
         </SettingRow>
         <SettingRow id="pi-tools" below={tools.error && <RowError>{tools.error}</RowError>}>
           <div className="flex flex-wrap gap-2">
-            <RowButton onClick={tools.openHealth}>Health check</RowButton>
+            {/* Health check and Restart Pi are at the top of the page. */}
             <RowButton onClick={tools.openSpeed}>Speed test</RowButton>
             <RowButton disabled={tools.toggling} onClick={() => { void tools.toggleUsb() }}>{tools.usbLabel}</RowButton>
-            <RestartButton tools={tools} />
           </div>
         </SettingRow>
       </SettingsGroup>

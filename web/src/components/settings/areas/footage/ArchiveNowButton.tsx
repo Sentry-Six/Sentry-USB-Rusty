@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { CachedIcon, CheckCircleIcon, ErrorIcon, ProgressActivityIcon } from "@/components/icons"
 import { RowButton } from "@/components/settings/rows/SettingsRows"
+import { useArchiving } from "@/hooks/useArchiving"
 
 type State = "idle" | "loading" | "success" | "error"
 
@@ -8,6 +9,8 @@ type State = "idle" | "loading" | "success" | "error"
 export function ArchiveNowButton() {
   const [state, setState] = useState<State>("idle")
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // An archive that is already running cannot be started again.
+  const { archiving } = useArchiving()
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
 
   async function run() {
@@ -21,11 +24,12 @@ export function ArchiveNowButton() {
     timer.current = setTimeout(() => setState("idle"), 3000)
   }
 
-  const Icon = state === "loading" ? ProgressActivityIcon : state === "success" ? CheckCircleIcon : state === "error" ? ErrorIcon : CachedIcon
+  const busy = state === "loading" || (archiving && state === "idle")
+  const Icon = busy ? ProgressActivityIcon : state === "success" ? CheckCircleIcon : state === "error" ? ErrorIcon : CachedIcon
   return (
-    <RowButton kind="primary" disabled={state === "loading"} onClick={() => void run()} aria-live="polite">
-      <Icon className={state === "loading" ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
-      {state === "success" ? "Triggered" : state === "error" ? "Sync failed" : "Archive now"}
+    <RowButton kind="primary" disabled={busy || archiving} onClick={() => void run()} aria-live="polite">
+      <Icon className={busy ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+      {state === "success" ? "Triggered" : state === "error" ? "Sync failed" : archiving ? "Archiving" : "Archive now"}
     </RowButton>
   )
 }

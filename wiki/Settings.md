@@ -8,15 +8,15 @@ Settings is split into nine areas. Each area shows a one-line summary of how it'
 
 | Area | What's in it |
 |------|--------------|
-| **Footage & archive** | Which clips are archived and where they go, the drives the car sees, storage space, health and repair, and **Archive now** |
+| **Footage & Archive** | Which clips are archived and where they go, the drives the car sees, storage space, health and repair, and **Archive now** |
 | **Car** | Bluetooth pairing and car data, keeping the car awake, power for a Pi on the 12V outlet, and the home location |
-| **Network & remote access** | Wi-Fi and Ethernet status, the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
+| **Network & Remote Access** | Wi-Fi and Ethernet status, the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
 | **Notifications** | Where notifications go and which events you hear about |
 | **Integrations** | Home Assistant, and community wraps and lock chimes |
-| **Display & units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the holiday theme in December |
+| **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the holiday theme in December |
 | **Updates** | The installed version, checking for updates, automatic updates, and installing an update from a file |
-| **Security & privacy** | The web login, device counting, and the list of data Sentry USB sends |
-| **System & maintenance** | The Pi's status, health check, speed test, USB connect and disconnect, restart, the clock battery, backup and restore |
+| **Security & Privacy** | The web login, device counting, and the list of data Sentry USB sends |
+| **System & Maintenance** | The Pi's status, health check, speed test, USB connect and disconnect, restart, the clock battery, backup and restore |
 
 To find a setting by name, type in **Search settings** at the top (press `/` to jump to it). Results from every area appear together.
 
@@ -26,16 +26,18 @@ Less common settings sit under **Advanced** at the bottom of an area.
 
 Some settings are applied by running setup, which restarts the Pi. Those are marked **Restart**:
 
-- **Footage & archive:** the archive method and server, the drive sizes, **Music share**, the external data drive and the filesystem, and under **Advanced** the SMB options.
+- **Footage & Archive:** the archive method and server, the drive sizes, **Music share**, the external data drive and the filesystem, and under **Advanced** the SMB options.
 - **Car:** the keep-awake method and its details, and **Sentry Mode**.
-- **Network & remote access:** the WiFi access point.
-- **Display & units:** the time zone.
-- **Security & privacy:** the web login.
-- **System & maintenance:** the clock battery.
+- **Network & Remote Access:** the WiFi access point.
+- **Display & Units:** the time zone.
+- **Security & Privacy:** the web login.
+- **System & Maintenance:** the clock battery.
 
-Everything else is saved as soon as you change it. Which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute. A new **Device hostname** applies at once too: the Pi then answers at the new `<name>.local`, and the row links to it.
+Nothing is saved as you change it. Your changes wait in a bar at the bottom of the page, which counts them.
 
-A setting marked **Restart** isn't applied when you change it. It waits in a bar at the bottom of the page, which counts the changes and offers two buttons:
+When none of them needs a restart, the bar offers **Discard** and **Save**. Save writes them at once: which clips are archived and **Archive delay** count from the next archive, **Snapshot interval** from the next snapshot, and the temperature settings within a minute. A new **Device hostname** applies on Save too: the Pi then answers at the new `<name>.local`, and the row links to it. A few switches outside the Pi's main settings file, such as the notification events and the Community features, still save as you flip them.
+
+When any of them is marked **Restart**, the bar offers these two buttons instead:
 
 - **Discard** puts those settings back as they were.
 - **Review & apply** lists each change, with the old and new value, and asks you to confirm.
@@ -90,24 +92,24 @@ If past charges are tagged Home and would end up outside the new area, it offers
 
 Travel Mode is for a Pi that stays online while you drive, for example through a phone hotspot or a travel router in the car. Normally the Pi disconnects its drive from the car to archive; with Travel Mode on, the drive stays connected so the dashcam keeps recording, and the Pi archives in the background at a set pace.
 
-**Travel Mode** is a switch under **Network & remote access → Away Mode**, with **How often to take snapshots** and **Retry quickly after failures**. They take effect at once. They can't be changed while an archive is running.
+**Travel Mode** is a switch under **Network & Remote Access → Away Mode**, with **How often to take snapshots** and **Retry quickly after failures**. They take effect at once. They can't be changed while an archive is running.
 
 ## Units and the holiday theme
 
-**Display & units → Measurement system** sets temperature, distance and tire pressure together: **Metric** or **Imperial**. You can still set each one on its own below it. The Pi's own temperatures have a separate unit, **Pi temperatures**, under **Advanced**.
+**Display & Units → Measurement system** sets temperature, distance and tire pressure together: **Metric** or **Imperial**. You can still set each one on its own below it. The Pi's own temperatures have a separate unit, **Pi temperatures**, under **Advanced**.
 
 **Holiday theme** (under **Appearance**) shows from December 1 to January 1. It's on unless you turn it off.
 
 ## The clock battery
 
-Under **System & maintenance → Clock battery** (Raspberry Pi 5):
+Under **System & Maintenance → Clock battery** (Raspberry Pi 5):
 
 - **Enable RTC Battery support** needs a battery connected to the Pi's J5 header. Without one, the Pi loses the time at every power loss.
 - **Enable trickle charging** is **only safe with a rechargeable battery** (ML-2020, ML-2032, LIR2032). A standard CR2032 can leak, rupture or damage the Pi. Settings asks you to confirm that your battery is rechargeable before it turns this on.
 
 ## Backup & restore
 
-**System & maintenance → Backup & restore** has:
+**System & Maintenance → Backup & restore** has:
 
 - **Keep backups on**: the **Archive Server** (with your footage) or the **Local SSD**.
 - The list of configuration backups, each with **Restore**. A backup is made after each archive; **Backup Now** makes one.
@@ -123,18 +125,18 @@ A restore, from the list or from a file, asks you to confirm, then replaces your
 |--------|-----|
 | The Setup Wizard, re-run from Settings → System | Each setting is in its own area. The wizard only runs on a new Pi |
 | Device → Web App Keep Awake | Car → Keep the car awake → While using this web app |
-| Device → Display & Units | Display & units |
+| Device → Display & Units | Display & Units |
 | Device → Keep Accessory | Car → Pi power |
 | The home location in Keep Accessory and Away Mode | Car → Home |
 | Device → Software Updates and Update Preferences | Updates |
-| Car & Network → WiFi and Ethernet | Network & remote access → Connection |
+| Car & Network → WiFi and Ethernet | Network & Remote Access → Connection |
 | Car & Network → Tesla BLE and BLE Pairing | Car → Bluetooth |
-| Car & Network → Away Mode | Network & remote access → Away Mode |
-| Car & Network → SentryCloud | Network & remote access → Sentry Cloud |
+| Car & Network → Away Mode | Network & Remote Access → Away Mode |
+| Car & Network → SentryCloud | Network & Remote Access → Sentry Cloud |
 | Car & Network → Home Assistant | Integrations → Home Assistant |
 | Community → Community Features | Integrations → Community |
-| System → Config Backup and Configuration | System & maintenance → Backup & restore, and the configuration file under Advanced |
-| System → Repair Storage | Footage & archive → Storage |
-| System → Privacy | Security & privacy → Privacy |
-| **Archive Sync** at the top of the page | **Archive now** in Footage & archive |
-| **Health Check**, **Speed Test**, the USB button and **Restart Pi** at the top of the page | System & maintenance → This Pi |
+| System → Config Backup and Configuration | System & Maintenance → Backup & restore, and the configuration file under Advanced |
+| System → Repair Storage | Footage & Archive → Storage |
+| System → Privacy | Security & Privacy → Privacy |
+| **Archive Sync** at the top of the page | **Archive now** in Footage & Archive |
+| **Health Check**, **Speed Test**, the USB button and **Restart Pi** at the top of the page | System & Maintenance → This Pi |

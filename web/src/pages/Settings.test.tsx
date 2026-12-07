@@ -154,8 +154,8 @@ test("an old tab link opens the area that took its place, beside the list of nin
   await dom.render(settings("/settings?tab=Notifications+%26+Community"))
   const nav = [...dom.container.querySelectorAll("nav button")]
   assert.deepEqual(nav.map(button => button.querySelector("span span")?.textContent), [
-    "Footage & archive", "Car", "Network & remote access", "Notifications", "Integrations", "Display & units", "Updates",
-    "Security & privacy", "System & maintenance",
+    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Display & Units", "Updates",
+    "Security & Privacy", "System & Maintenance",
   ])
   assert.equal(nav.find(button => button.getAttribute("aria-current") === "page")?.textContent?.startsWith("Integrations"), true)
   assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Integrations")
@@ -171,7 +171,7 @@ test("an old wizard-step link opens the area and row holding that step, lit, and
   const at = (url: string) => createElement(MemoryRouter, { initialEntries: [url] }, createElement(Settings), createElement(Spy))
   await page(1400, async (dom) => {
     await dom.render(at("/settings?wizard=advanced"))
-    assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "System & maintenance")
+    assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "System & Maintenance")
     assert.equal(location, "?area=system")
     assert.equal(dom.text().includes("Setup Wizard"), false, "the wizard is not offered")
   })
@@ -189,7 +189,7 @@ test("an old wizard-step link opens the area and row holding that step, lit, and
 test("with no area in the link a wide screen opens the first one, and a narrow one shows the list", async () => {
   await page(1400, async (dom) => {
     await dom.render(settings("/settings?area=nope"))
-    assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Footage & archive")
+    assert.equal(dom.container.querySelector("#settings-area-title")?.textContent, "Footage & Archive")
   })
   await page(390, async (dom) => {
     await dom.render(settings("/settings"))
@@ -320,7 +320,7 @@ test("changes can be left for the next restart, which the page then shows until 
   assert.equal(dom.container.querySelector("[aria-label='Restart pending']"), null)
 }))
 
-test("a typed setting that saves at once is saved when its box is left, not on each keystroke", async () => page(1400, async (dom) => {
+test("a setting the Pi takes at once waits for Save, and Save needs no restart", async () => page(1400, async (dom) => {
   await dom.render(settings("/settings?area=footage"))
   const box = dom.container.querySelector<HTMLInputElement>("input[aria-label='Snapshot interval']")!
   await dom.type(box, "1")
@@ -329,14 +329,20 @@ test("a typed setting that saves at once is saved when its box is left, not on e
   assert.equal(box.value, "1200")
   assert.deepEqual(dom.writes, [], "nothing reaches the Pi while typing")
   assert.equal(dom.container.querySelector("[aria-label='Changes to apply']"), null, "and nothing waits for a restart")
+  assert.equal(dom.container.querySelector("[aria-label='Unsaved changes']")?.textContent, "1 unsaved changeDiscardSave")
 
   await act(async () => { box.dispatchEvent(new (dom.document.defaultView as unknown as { FocusEvent: typeof FocusEvent }).FocusEvent("focusout", { bubbles: true })) })
   await dom.settle()
+  assert.deepEqual(dom.writes, [], "leaving the box saves nothing either")
+
+  await dom.click("Save")
+  await dom.settle()
   assert.deepEqual(dom.writes, ["PUT /api/setup/config"])
   assert.equal(configDraft.getState().original.SNAPSHOT_INTERVAL, "1200")
+  assert.equal(dom.container.querySelector("[aria-label='Unsaved changes']"), null)
 }))
 
-test("the hostname is checked, then saved at once when its box is left", async () => page(1400, async (dom) => {
+test("the hostname is checked when its box is left, then saved from the bar", async () => page(1400, async (dom) => {
   await dom.render(settings("/settings?area=network"))
   const box = dom.container.querySelector<HTMLInputElement>("input[aria-label='Device hostname']")!
   const leave = async () => {
@@ -354,6 +360,10 @@ test("the hostname is checked, then saved at once when its box is left", async (
   await dom.type(box, "garage-pi")
   assert.deepEqual(dom.writes, [], "nothing is sent while typing")
   await leave()
+  assert.deepEqual(dom.writes, [], "it waits for Save")
+  assert.equal(dom.container.querySelector("a[href='http://garage-pi.local']"), null)
+  await dom.click("Save")
+  await dom.settle()
   assert.deepEqual(dom.writes, ["PUT /api/setup/config"])
   assert.equal(configDraft.getState().original.SENTRYUSB_HOSTNAME, "garage-pi")
   assert.equal(dom.container.querySelector("[aria-label='Changes to apply']"), null, "no restart is needed")

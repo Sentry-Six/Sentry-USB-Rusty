@@ -25,6 +25,7 @@ export const rows: SearchRow[] = [
   { id: "RSYNC_USER", label: "Username", group: WHERE, keywords: "rsync" },
   { id: "RSYNC_PATH", label: "Remote path", group: WHERE, keywords: "rsync" },
   { id: "RSYNC_SSH_PORT", label: "SSH port", group: WHERE, keywords: "rsync" },
+  { id: "RSYNC_CHOWN", label: "File owner", hint: "user:group on the server", group: WHERE, keywords: "rsync chown owner permissions root unraid nobody users" },
   { id: "rsync-ssh-key", label: "SSH key", group: WHERE, keywords: "rsync nas generate check existing public key" },
   { id: "RCLONE_DRIVE", label: "Remote name", group: WHERE, keywords: "rclone" },
   { id: "RCLONE_PATH", label: "Remote path", group: WHERE, keywords: "rclone" },

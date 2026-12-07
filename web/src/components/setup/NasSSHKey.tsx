@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   CachedIcon,
   CheckIcon,
@@ -99,48 +99,69 @@ export function NasSSHKey({
     }
   }
 
+  // A Pi that already has a key shows it, not the steps to make one: look
+  // for it when the card opens instead of waiting for "Check Existing".
+  useEffect(() => {
+    if (pubKey !== null) return
+    let cancelled = false
+    fetch("/api/system/ssh-pubkey")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => { if (!cancelled && data?.public_key) setPubKey(data.public_key) })
+      .catch(() => { /* no key yet: the steps stay open */ })
+    return () => { cancelled = true }
+  }, [pubKey, setPubKey])
+
+  const instructions = (
+      <div className="space-y-2 text-xs text-slate-500">
+      <p>
+        Generate an SSH key so Sentry USB can rsync to your server without a password.
+        To install it on your server:
+      </p>
+      <ol className="ml-4 list-decimal space-y-1">
+        <li>Click <strong>Generate SSH Key</strong> below.</li>
+        <li>Copy the public key with the copy button.</li>
+        <li>
+          SSH into your server as the user above and run:
+          <pre className="mt-1 overflow-x-auto rounded bg-black/40 px-2 py-1 font-mono text-[11px] leading-relaxed text-slate-300">
+{`mkdir -p ~/.ssh && chmod 700 ~/.ssh
+echo "<paste-key-here>" >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys`}
+          </pre>
+        </li>
+        <li>Click <strong>Test Connection</strong> above to verify.</li>
+      </ol>
+      <p className="text-slate-600">
+        The test uses the <code className="rounded bg-white/10 px-1">ssh</code> client
+        built into Sentry USB — no extra packages need to be installed on this device.
+        The test is permissive about host-key verification; the real archive job uses
+        strict host-key checking. Setup trusts the key for you, but if any transfer
+        (clip archiving, music sync, config backup) later fails with{" "}
+        <em>"Host key verification failed"</em>, SSH into the Pi and run:
+      </p>
+      <pre className="overflow-x-auto rounded bg-black/40 px-2 py-1 font-mono text-[11px] leading-relaxed text-slate-300">
+{`mount -o remount,rw /
+ssh-keyscan${portFlag} -H your-server >> /root/.ssh/known_hosts
+mount -o remount,ro /`}
+      </pre>
+      <p className="text-slate-600">
+        The remounts are needed because root is mounted read-only in normal
+        operation.
+      </p>
+    </div>
+  )
+
   return (
     <div className="space-y-3 rounded-lg border border-white/5 bg-white/[0.02] p-4">
       <div className="flex items-center gap-2">
         <KeyIcon className="h-4 w-4 text-blue-400" />
         <h4 className="text-sm font-medium text-slate-300">NAS SSH Key</h4>
       </div>
-      <div className="space-y-2 text-xs text-slate-500">
-        <p>
-          Generate an SSH key so Sentry USB can rsync to your server without a password.
-          To install it on your server:
-        </p>
-        <ol className="ml-4 list-decimal space-y-1">
-          <li>Click <strong>Generate SSH Key</strong> below.</li>
-          <li>Copy the public key with the copy button.</li>
-          <li>
-            SSH into your server as the user above and run:
-            <pre className="mt-1 overflow-x-auto rounded bg-black/40 px-2 py-1 font-mono text-[11px] leading-relaxed text-slate-300">
-{`mkdir -p ~/.ssh && chmod 700 ~/.ssh
-echo "<paste-key-here>" >> ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/authorized_keys`}
-            </pre>
-          </li>
-          <li>Click <strong>Test Connection</strong> above to verify.</li>
-        </ol>
-        <p className="text-slate-600">
-          The test uses the <code className="rounded bg-white/10 px-1">ssh</code> client
-          built into Sentry USB — no extra packages need to be installed on this device.
-          The test is permissive about host-key verification; the real archive job uses
-          strict host-key checking. Setup trusts the key for you, but if any transfer
-          (clip archiving, music sync, config backup) later fails with{" "}
-          <em>"Host key verification failed"</em>, SSH into the Pi and run:
-        </p>
-        <pre className="overflow-x-auto rounded bg-black/40 px-2 py-1 font-mono text-[11px] leading-relaxed text-slate-300">
-{`mount -o remount,rw /
-ssh-keyscan${portFlag} -H your-server >> /root/.ssh/known_hosts
-mount -o remount,ro /`}
-        </pre>
-        <p className="text-slate-600">
-          The remounts are needed because root is mounted read-only in normal
-          operation.
-        </p>
-      </div>
+      {pubKey ? (
+        <details className="text-xs text-slate-500">
+          <summary className="cursor-pointer select-none text-slate-400 hover:text-slate-300">Setup steps</summary>
+          <div className="mt-2">{instructions}</div>
+        </details>
+      ) : instructions}
 
       {pubKey ? (
         <div className="space-y-2">

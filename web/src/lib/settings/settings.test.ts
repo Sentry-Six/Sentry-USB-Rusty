@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { AREA_IDS, AREA_NAMES, areaForTab, areaFromParams, isAreaId } from "./areas.ts"
 import {
-  activeConfig, configDraft, liveSaveBody, pendingChanges, rebaseDraft, resetConfigDraftForTests, reviewDraft,
+  activeConfig, configDraft, draftNeedsRestart, liveSaveBody, pendingChanges, rebaseDraft, resetConfigDraftForTests, reviewDraft,
   reviewView, stagedChanges, withoutDestructive,
 } from "./configDraft.ts"
 import { HIDDEN_VALUE, SETTINGS_META, displayValue, settingMeta } from "./meta.ts"
@@ -12,8 +12,8 @@ import { areaSummaries } from "./summaries.ts"
 test("the nine areas keep the page's order and names, and old tab links land in one of them", () => {
   assert.deepEqual([...AREA_IDS], ["footage", "car", "network", "notifications", "integrations", "display", "updates", "security", "system"])
   assert.deepEqual(AREA_IDS.map((id) => AREA_NAMES[id]), [
-    "Footage & archive", "Car", "Network & remote access", "Notifications", "Integrations", "Display & units",
-    "Updates", "Security & privacy", "System & maintenance",
+    "Footage & Archive", "Car", "Network & Remote Access", "Notifications", "Integrations", "Display & Units",
+    "Updates", "Security & Privacy", "System & Maintenance",
   ])
   assert.equal(isAreaId("car"), true)
   assert.equal(isAreaId("Car"), false)
@@ -57,6 +57,7 @@ test("the metadata table says how each setting is saved and what changing it cos
     "ARCHIVE_RECENTCLIPS", "ARCHIVE_RECENTCLIPS_DRIVING_ONLY", "ARCHIVE_SAVEDCLIPS", "ARCHIVE_SENTRYCLIPS",
     "ARCHIVE_TRACKMODECLIPS", "ARCHIVE_DELAY", "SNAPSHOT_INTERVAL", "DRIVE_MAP_WHILE_AWAY", "TEMPERATURE_WARNING",
     "TEMPERATURE_CAUTION", "TEMPERATURE_INTERVAL", "TEMPERATURE_POSTARCHIVE", "CPU_GOVERNOR", "DIRTY_BACKGROUND_BYTES",
+    "RSYNC_CHOWN",
   ]
   for (const key of live) {
     assert.equal(SETTINGS_META[key]?.kind, "live", key)
@@ -412,11 +413,19 @@ test("staging changes the draft only, until it is discarded or applied", async (
   assert.deepEqual(configDraft.pending(), [])
   assert.deepEqual(configDraft.getState().draft, configDraft.getState().original)
 
-  // change() saves a live setting instead of staging it.
+  // A setting the Pi takes at once waits in the draft too. Saving it is
+  // one write, with no setup run.
+  pi.calls.length = 0
   configDraft.change("REPO", "me")
-  await configDraft.load()
+  assert.deepEqual(pi.calls.filter((call) => !call.startsWith("GET ")), [], "nothing is sent")
+  assert.deepEqual(configDraft.pending().map((change) => change.key), ["REPO"])
+  assert.equal(draftNeedsRestart(configDraft.getState().original, configDraft.getState().draft), false)
+  assert.equal(await configDraft.saveStaged(), true)
   assert.equal(pi.file.REPO, "me")
   assert.deepEqual(configDraft.pending(), [])
+  configDraft.stage("CAM_SIZE", "200")
+  assert.equal(draftNeedsRestart(configDraft.getState().original, configDraft.getState().draft), true)
+  configDraft.discard()
 
   // Once a setup run has saved the draft, nothing is pending.
   configDraft.stageMany({ ARCHIVE_SERVER: "", _KEEP_AWAKE_METHOD: "none", SHARE_NAME: "/cam" })

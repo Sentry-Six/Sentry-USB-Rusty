@@ -3,7 +3,7 @@ import { CancelIcon, CheckCircleIcon, ProgressActivityIcon } from "@/components/
 import { Callout, RowButton, RowError, SettingRow } from "@/components/settings/rows/SettingsRows"
 import { NasSSHKey } from "@/components/setup/NasSSHKey"
 import { useConfigDraft, useSetting } from "@/lib/settings/configDraft"
-import { rsyncSshPortError } from "@/lib/setup/rsyncPort"
+import { rsyncOwnerError, rsyncSshPortError } from "@/lib/setup/rsyncPort"
 import type { SetupFormData } from "@/lib/setup/types"
 import { cn } from "@/lib/utils"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
@@ -71,6 +71,7 @@ export function ArchiveDestination({ archive }: { archive: ArchiveTest }) {
           <InputRow settingKey="RSYNC_USER" label="Username" error={required(draft, "RSYNC_USER", "Username is required.")} />
           <InputRow settingKey="RSYNC_PATH" label="Remote path" error={required(draft, "RSYNC_PATH", "Remote Path is required.")} />
           <InputRow settingKey="RSYNC_SSH_PORT" label="SSH port" placeholder="22" small error={rsyncSshPortError(draft.RSYNC_SSH_PORT)} />
+          <InputRow settingKey="RSYNC_CHOWN" label="File owner" hint="user:group on the server" placeholder="99:100" small error={rsyncOwnerError(draft.RSYNC_CHOWN)} />
           <SettingRow id="rsync-ssh-key">
             {/* Only a valid port, or its instructions would show the typo. */}
             <NasSSHKey pubKey={pubKey} setPubKey={setPubKey}

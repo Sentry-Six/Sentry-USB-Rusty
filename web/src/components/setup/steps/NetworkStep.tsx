@@ -160,7 +160,7 @@ export function NetworkStep({ data, onChange, onBatchChange }: StepProps) {
             </div>
 
             {/* Away Mode acknowledgement — informational only. The actual
-                geofence setup lives in Settings → Network & remote access. */}
+                geofence setup lives in Settings → Network & Remote Access. */}
             <div className="mt-3 rounded-lg border border-blue-500/20 bg-blue-500/5 p-3">
               <div className="flex items-start gap-2.5">
                 <InfoIcon className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />

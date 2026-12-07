@@ -6,15 +6,15 @@ export const AREA_IDS = [
 export type AreaId = (typeof AREA_IDS)[number]
 
 export const AREA_NAMES: Record<AreaId, string> = {
-  footage: "Footage & archive",
+  footage: "Footage & Archive",
   car: "Car",
-  network: "Network & remote access",
+  network: "Network & Remote Access",
   notifications: "Notifications",
   integrations: "Integrations",
-  display: "Display & units",
+  display: "Display & Units",
   updates: "Updates",
-  security: "Security & privacy",
-  system: "System & maintenance",
+  security: "Security & Privacy",
+  system: "System & Maintenance",
 }
 
 /** The area a wide screen shows when the link names none. */

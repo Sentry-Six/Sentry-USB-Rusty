@@ -53,7 +53,8 @@ export function WifiRow({ status }: { status: PiStatus | null }) {
   }
   return (
     <SettingRow id="wifi" label="Wi-Fi" hint="WiFi is configured during SD card imaging" below={below}>
-      {status && <Pill kind={connected ? "accent" : "slate"}>{connected ? "Connected" : "Not connected"}</Pill>}
+      {/* Each adapter listed below says whether it is connected. */}
+      {status && !adapters?.length && <Pill kind={connected ? "accent" : "slate"}>{connected ? "Connected" : "Not connected"}</Pill>}
     </SettingRow>
   )
 }
@@ -107,7 +108,7 @@ export function HostnameRow() {
   return (
     <SettingRow id="hostname" settingKey="SENTRYUSB_HOSTNAME" label="Device hostname"
       below={bad ? <RowError>Letters, numbers and hyphens only.</RowError>
-        : renamed && renamed === hostname.value && (
+        : renamed && renamed === hostname.saved && (
           <p className="t-sm text-slate-600">
             Now at <a className="text-blue-400 hover:text-blue-300" href={`http://${renamed}.local`}>{renamed}.local</a>
           </p>

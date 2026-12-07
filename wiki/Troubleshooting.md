@@ -82,7 +82,7 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
 
 **Try:**
 
-1.  Open **Settings → Footage & archive**, and under **Advanced** set **SMB version** to `2.0` or `1.0` (some older NAS devices reject SMB3 negotiation), then use **Review & apply**. **Test connection** shows the server's error.
+1.  Open **Settings → Footage & Archive**, and under **Advanced** set **SMB version** to `2.0` or `1.0` (some older NAS devices reject SMB3 negotiation), then use **Review & apply**. **Test connection** shows the server's error.
 2.  Check your password — special characters sometimes need escaping; try a simpler password as a test.
 3.  From the Pi, try mounting manually:
     ```bash
@@ -95,7 +95,7 @@ The Bluetooth keep-awake holds your Tesla awake by talking to the car over BLE. 
 If the web UI says it can't find the footage drive, or a notification says storage repair needs attention:
 
 1.  Check the drive's cable and power (for an external SSD), then restart the Pi.
-2.  Open **Settings → Footage & archive → Storage**, check **Health** and run a repair.
+2.  Open **Settings → Footage & Archive → Storage**, check **Health** and run a repair.
 3.  If it says a **destructive repair is required**, ask on [Discord](https://discord.gg/9QZEzVwdnt) before using **Force repair**. A force repair can lose recently recorded clips.
 
 ## Still stuck?

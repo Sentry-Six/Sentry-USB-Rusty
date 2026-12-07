@@ -74,7 +74,7 @@ const PROVIDER_FIELDS: [string, string, boolean?][] = [
  * the setup run ignores both.
  */
 export const SETTINGS_META: Record<string, SettingMeta> = {
-  // ── Footage & archive ──
+  // ── Footage & Archive ──
   ARCHIVE_SYSTEM: setup("footage", "Archive to", { values: { nfs: "NFS", cifs: "SMB", rsync: "rsync", rclone: "rclone", none: "None" } }),
   ARCHIVE_SERVER: setup("footage", "Archive server"),
   SHARE_NAME: setup("footage", "Share"),
@@ -113,6 +113,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   SNAPSHOT_INTERVAL: live("footage", "Snapshot interval"),
   ARCHIVE_DELAY: live("footage", "Archive delay"),
   DRIVE_MAP_WHILE_AWAY: live("footage", "Map drives while away", { values: ON_OFF }),
+  RSYNC_CHOWN: live("footage", "File owner on the server"),
   TEMPERATURE_WARNING: live("system", "Temperature warning"),
   TEMPERATURE_CAUTION: live("system", "Temperature caution"),
   TEMPERATURE_INTERVAL: live("system", "Temperature log interval"),
@@ -137,7 +138,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   // The Pi's own switch (POST /api/system/ble-enabled) writes it.
   BLE_ENABLED: live("car", "Bluetooth car data", { values: { yes: "On", no: "Off", true: "On", false: "Off" } }),
 
-  // ── Network & remote access ──
+  // ── Network & Remote Access ──
   // The Pi takes the new name when it is saved (apply_saved_hostname).
   SENTRYUSB_HOSTNAME: live("network", "Hostname"),
   // Read-only: the access point is on while AP_SSID is set.
@@ -157,10 +158,13 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
 
   // ── Integrations ──
   HOME_ASSISTANT_ENABLED: live("integrations", "Let Home Assistant read this Sentry USB", { values: ON_OFF }),
+  HOME_ASSISTANT_CONTROL_CHARGING: live("integrations", "Home Assistant: control charging", { values: ON_OFF }),
+  HOME_ASSISTANT_CONTROL_CLIMATE: live("integrations", "Home Assistant: control climate", { values: ON_OFF }),
+  HOME_ASSISTANT_CONTROL_SENTRY: live("integrations", "Home Assistant: control Sentry Mode", { values: ON_OFF }),
   community_wraps_enabled: pref("integrations", "Wraps & License Plates"),
   community_chimes_enabled: pref("integrations", "Lock Chimes"),
 
-  // ── Display & units ──
+  // ── Display & Units ──
   TEMPERATURE_UNIT: live("display", "Temperature"),
   DRIVE_MAP_UNIT: live("display", "Distance"),
   PRESSURE_UNIT: live("display", "Tire pressure"),
@@ -175,12 +179,12 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   auto_update_check: pref("updates", "Check after archiving"),
   update_channel: pref("updates", "Include pre-releases"),
 
-  // ── Security & privacy ──
+  // ── Security & Privacy ──
   WEB_USERNAME: setup("security", "Web username", { secret: true }),
   WEB_PASSWORD: setup("security", "Web password", { secret: true }),
   analytics_opt_in: pref("security", "Device counting"),
 
-  // ── System & maintenance ──
+  // ── System & Maintenance ──
   RTC_BATTERY_ENABLED: setup("system", "RTC battery", { values: ON_OFF }),
   RTC_TRICKLE_CHARGE: setup("system", "Trickle charging", { values: ON_OFF }),
   backup_location: pref("system", "Keep backups on"),

@@ -1,5 +1,6 @@
-import { useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "react"
+import { useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "react"
 import { HOLIDAY_THEME_EVENT, HOLIDAY_THEME_PREF } from "@/lib/holiday"
+import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
 import { requiredByProvider } from "@/lib/setup/notificationFields"
 import { SIZE_FIELDS, THRESHOLD_FIELDS, thresholdForFile } from "@/lib/setup/requestBody"
@@ -260,10 +261,7 @@ async function readConfig(): Promise<SetupFormData> {
 }
 
 async function readPrefs(): Promise<Record<string, PrefValue>> {
-  const response = await fetch("/api/config/preference", { cache: "no-store" })
-  if (!response.ok) throw new Error("preference read failed")
-  const data = await response.json()
-  return data && typeof data === "object" ? data as Record<string, PrefValue> : {}
+  return await readAllPreferences() as Record<string, PrefValue>
 }
 
 /**
@@ -359,6 +357,7 @@ function savePref(key: string, value: PrefValue): Promise<boolean> {
         body: JSON.stringify({ key, value }),
       })
       if (!response.ok) throw new Error("preference save failed")
+      preferencesChanged()
       // The sidebar shows or hides Community from these two.
       if (key.startsWith("community_")) window.dispatchEvent(new CustomEvent("community-prefs-changed"))
       if (key === HOLIDAY_THEME_PREF) window.dispatchEvent(new CustomEvent(HOLIDAY_THEME_EVENT))
@@ -403,8 +402,25 @@ function stageMany(updates: SetupFormData) {
 
 /** Saves or stages by the setting's kind in the metadata table. */
 function change(key: string, value: string): void {
-  if (settingMeta(key).kind === "live") void setLive(key, value)
+  // A preference is kept apart from sentryusb.conf and saves at once.
+  // Everything else waits in the draft until the bar's Save or Apply.
+  if (settingMeta(key).pref) void savePref(key, value)
   else stage(key, value)
+}
+
+/**
+ * Whether applying the draft needs the setup run and a restart: true when
+ * any staged setting is not one the Pi takes at once.
+ */
+export function draftNeedsRestart(original: SetupFormData, draft: SetupFormData): boolean {
+  return Object.keys(stagedChanges(original, draft)).some((key) => settingMeta(key).kind !== "live")
+}
+
+/** Saves the draft now. Only for a draft that needs no restart. */
+function saveStaged(): Promise<boolean> {
+  const staged = stagedChanges(state.original, state.draft)
+  if (!Object.keys(staged).length) return Promise.resolve(true)
+  return saveConfig(staged)
 }
 
 /** Drops every staged change. */
@@ -453,7 +469,7 @@ function snapshot(): ConfigDraftState {
 /** The store, for code outside React. Components use the hooks below. */
 export const configDraft = {
   getState: snapshot, subscribe, load, setLive, setLiveMany, stage, stageMany, change,
-  pending, review, discard, skipDestructive, markApplied, clearError,
+  pending, review, saveStaged, discard, skipDestructive, markApplied, clearError,
 }
 
 /** Settings' configuration: the saved values, the draft, and how to change them. */
@@ -461,7 +477,7 @@ export function useConfigDraft() {
   const current = useSyncExternalStore(subscribe, snapshot, snapshot)
   return {
     ...current,
-    load, setLive, setLiveMany, stage, stageMany, change, discard, skipDestructive, markApplied, clearError,
+    load, setLive, setLiveMany, stage, stageMany, change, saveStaged, discard, skipDestructive, markApplied, clearError,
     /** The staged changes, for the pending bar and the review dialog. */
     pending: () => pendingChanges(current.original, current.draft),
     review: () => reviewDraft(current.original, current.draft),
@@ -484,7 +500,7 @@ export function useSetting(key: string) {
     /** The value on the Pi. */
     saved,
     /** Staged and waiting to be applied. */
-    staged: meta.kind === "setup" && differs(key, saved, value),
+    staged: differs(key, saved, value),
     ready: current.status === "ready",
     set: (next: string) => change(key, next),
   }
@@ -497,22 +513,10 @@ export function useSetting(key: string) {
  */
 export function useTypedSetting(key: string) {
   const setting = useSetting(key)
-  const live = setting.meta.kind === "live"
-  const [typing, setTyping] = useState<string | null>(null)
-  function commit() {
-    if (typing === null) return
-    if (typing !== setting.value) setting.set(typing)
-    setTyping(null)
-  }
   return {
     ...setting,
-    value: live && typing !== null ? typing : setting.value,
     inputProps: {
-      onChange: (event: ChangeEvent<HTMLInputElement>) => {
-        if (live) setTyping(event.target.value)
-        else setting.set(event.target.value)
-      },
-      onBlur: commit,
+      onChange: (event: ChangeEvent<HTMLInputElement>) => setting.set(event.target.value),
       onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter") event.currentTarget.blur() },
     },
   }
@@ -534,4 +538,5 @@ export function resetConfigDraftForTests() {
   queue = Promise.resolve()
   waitingLoad = null
   listeners.clear()
+  preferencesChanged()
 }

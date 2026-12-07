@@ -13,7 +13,7 @@ going Back does not save a selection.
 
 Existing installations keep their saved choice. Existing opt-outs and existing
 installations without a recorded choice remain off. The reporting setting in
-`Settings → Security & privacy → Privacy → Device counting` controls later changes. Read the
+`Settings → Security & Privacy → Privacy → Device counting` controls later changes. Read the
 [Privacy Policy](https://sentry-six.com/privacy) for the legal disclosures.
 
 ## Per-flow disclosure
@@ -50,7 +50,7 @@ installations without a recorded choice remain off. The reporting setting in
 - **Retention:** The four-field device summary remains until deleted or
   deletion is requested. Opting out stops future reports; it does not erase
   the existing summary. No report-ID receipts or version-history rows are kept.
-- **How to disable:** `Settings → Security & privacy → Privacy → Device counting`. To request
+- **How to disable:** `Settings → Security & Privacy → Privacy → Device counting`. To request
   deletion of stored analytics, contact `privacy@sentry-six.com`.
 
 ### 2. Update checks
@@ -69,7 +69,7 @@ off. Installing an update downloads the release files from GitHub. When older Se
 - **Purpose:** Setting the Pi's clock to your local time zone.
 - **Retention:** The endpoint rate-limits lookups by IP address for 24 hours.
 - **How to disable:** Pick your time zone from the list instead of
-  **Detect automatically**, in the wizard or in `Settings → Display & units`.
+  **Detect automatically**, in the wizard or in `Settings → Display & Units`.
 
 ### 4. Wraps / lock chime submissions
 

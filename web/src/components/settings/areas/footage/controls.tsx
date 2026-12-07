@@ -6,7 +6,7 @@ import { rowInputClass } from "@/components/settings/rows/rowInputClass"
 import { useSetting, useTypedSetting } from "@/lib/settings/configDraft"
 import { cn } from "@/lib/utils"
 
-// The row controls Footage & archive uses: a text field, an on/off switch,
+// The row controls Footage & Archive uses: a text field, an on/off switch,
 // and a drive size, each bound to one setting.
 
 export function Suffix({ children }: { children: ReactNode }) {

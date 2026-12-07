@@ -61,15 +61,15 @@ function SystemRow() {
         onChange={(next) => {
           if (next === current || !(next in SYSTEMS)) return
           // Keep the Pi's own temperature unit where it is.
-          void store.setLiveMany({ ...SYSTEMS[next as keyof typeof SYSTEMS], SYSTEM_TEMPERATURE_UNIT: shown.SYSTEM_TEMPERATURE_UNIT })
+          store.stageMany({ ...SYSTEMS[next as keyof typeof SYSTEMS], SYSTEM_TEMPERATURE_UNIT: shown.SYSTEM_TEMPERATURE_UNIT })
         }} />
     </SettingRow>
   )
 }
 
 /**
- * A unit switch. Saved through Settings' store, which then has lib/units.ts
- * read the units again, so the rest of the app follows.
+ * A unit switch. Staged in Settings' store; once saved, the store has
+ * lib/units.ts read the units again, so the rest of the app follows.
  */
 function UnitRow({ unit: unitKey, label, options }: (typeof UNIT_ROWS)[number]) {
   const store = useConfigDraft()
@@ -78,7 +78,7 @@ function UnitRow({ unit: unitKey, label, options }: (typeof UNIT_ROWS)[number]) 
   return (
     <SettingRow settingKey={unitKey} label={label}>
       <RowSegmented label={label} options={options} value={shown} disabled={!ready}
-        onChange={(next) => { if (next !== shown) void store.setLiveMany(unitUpdates(store.draft, unitKey, next)) }} />
+        onChange={(next) => { if (next !== shown) store.stageMany(unitUpdates(store.draft, unitKey, next)) }} />
     </SettingRow>
   )
 }

@@ -8,15 +8,15 @@ const path = (id: string) => LOCAL_UI_ACTIONS[id]?.path
 
 test("the nine-area Settings buttons open their area, and their group's row", () => {
   const expected: Record<string, [string, string]> = {
-    "open-settings-footage": ["Open Footage & archive settings", "/settings?area=footage"],
+    "open-settings-footage": ["Open Footage & Archive settings", "/settings?area=footage"],
     "open-settings-car": ["Open Car settings", "/settings?area=car"],
-    "open-settings-network": ["Open Network & remote access settings", "/settings?area=network"],
+    "open-settings-network": ["Open Network & Remote Access settings", "/settings?area=network"],
     "open-settings-notifications": ["Open Notification settings", "/settings?area=notifications"],
     "open-settings-integrations": ["Open Integrations settings", "/settings?area=integrations"],
-    "open-settings-display": ["Open Display & units settings", "/settings?area=display"],
+    "open-settings-display": ["Open Display & Units settings", "/settings?area=display"],
     "open-settings-updates": ["Open Updates", "/settings?area=updates"],
-    "open-settings-security": ["Open Security & privacy settings", "/settings?area=security"],
-    "open-settings-system": ["Open System & maintenance", "/settings?area=system"],
+    "open-settings-security": ["Open Security & Privacy settings", "/settings?area=security"],
+    "open-settings-system": ["Open System & Maintenance", "/settings?area=system"],
     "open-settings-drive-sizes": ["Open drive sizes", "/settings?area=footage&row=CAM_SIZE"],
     "open-settings-storage-repair": ["Open storage health and repair", "/settings?area=footage&row=storage-health"],
     "open-settings-bluetooth": ["Open Bluetooth pairing", "/settings?area=car&row=car-ble-pairing"],

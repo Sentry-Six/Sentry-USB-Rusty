@@ -9,7 +9,7 @@ import { useUpdateAvailable } from "@/hooks/useUpdateAvailable"
 import { useVersion } from "@/hooks/useVersion"
 import { api, type PiStatus } from "@/lib/api"
 import { AREA_NAMES, DEFAULT_AREA, areaFromParams, wizardStepTarget, type AreaId } from "@/lib/settings/areas"
-import { pendingChanges, reviewDraft, reviewView, useConfigDraft } from "@/lib/settings/configDraft"
+import { draftNeedsRestart, pendingChanges, reviewDraft, reviewView, useConfigDraft } from "@/lib/settings/configDraft"
 import { searchRows, type AreaMatches } from "@/lib/settings/search"
 import { areaSummaries } from "@/lib/settings/summaries"
 import { useUnits } from "@/lib/units"
@@ -120,6 +120,8 @@ export default function Settings() {
   }), [store.original, store.prefs, status, version, updateAvailable, tempF, systemTempF, km, pressureBar])
 
   const pending = useMemo(() => pendingChanges(store.original, store.draft), [store.original, store.draft])
+  // Changes the Pi takes at once are saved from the bar; the rest go through the review.
+  const needsRestart = useMemo(() => draftNeedsRestart(store.original, store.draft), [store.original, store.draft])
   const pendingCounts = useMemo(() => {
     const counts: Partial<Record<AreaId, number>> = {}
     for (const change of pending) counts[change.area] = (counts[change.area] ?? 0) + 1
@@ -191,7 +193,8 @@ export default function Settings() {
               </div>
             )}
             {pending.length > 0 ? (
-              <PendingBar count={pending.length} busy={flow.busy && !flow.open} onDiscard={store.discard} onReview={() => { void flow.review() }} />
+              <PendingBar count={pending.length} busy={flow.busy && !flow.open} onDiscard={store.discard} onReview={() => { void flow.review() }}
+                restart={needsRestart} onSave={() => { void store.saveStaged() }} />
             ) : flow.restartPending && (
               <RestartPendingBar busy={flow.busy} onRestart={() => { void flow.runNow() }} />
             )}

@@ -45,6 +45,15 @@ if [ "${TRAVEL_MODE_ACTIVE:-0}" != "1" ] && [ -z "${RSYNC_RSH:-}" ]; then
 elif [ -n "${RSYNC_SSH_PORT:-}" ]; then
   RSYNC_SSH_ARGS=(-e "ssh -p ${RSYNC_SSH_PORT}")
 fi
+
+# Optional owner for the files on the server (RSYNC_CHOWN, "user:group").
+# rsync runs as root here and -a keeps the owner, so on a server reached as
+# root everything arrives owned by root, and its shares show the footage
+# read-only. Anything that is not a plain user:group is ignored.
+RSYNC_OWNER_ARGS=()
+if [[ "${RSYNC_CHOWN:-}" =~ ^([A-Za-z0-9_][A-Za-z0-9_.-]*)?(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$ ]] && [ -n "${RSYNC_CHOWN:-}" ]; then
+  RSYNC_OWNER_ARGS=("--chown=${RSYNC_CHOWN}")
+fi
 RSYNC_STDERR=/tmp/archive-rsync-stderr.log
 
 # Exit 75 tells archiveloop the transfer died on a stalled connection
@@ -101,6 +110,7 @@ do
   rsync_rc=0
   ionice -c2 -n7 nice -n19 rsync -avhRL --timeout=600 --remove-source-files --no-perms --omit-dir-times \
         ${RSYNC_EXTRA[@]+"${RSYNC_EXTRA[@]}"} ${RSYNC_SSH_ARGS[@]+"${RSYNC_SSH_ARGS[@]}"} \
+        ${RSYNC_OWNER_ARGS[@]+"${RSYNC_OWNER_ARGS[@]}"} \
         --stats --log-file=/tmp/archive-rsync-cmd.log --ignore-missing-args \
         --files-from="$2" "$1" "$RSYNC_USER@$RSYNC_SERVER:$RSYNC_PATH" > /tmp/rsynclog 2> "$RSYNC_STDERR" || rsync_rc=$?
   cat "$RSYNC_STDERR" >> /tmp/rsynclog 2>/dev/null || true
