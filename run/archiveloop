@@ -1889,6 +1889,32 @@ function clean_cam_mount {
   fi
 }
 
+# Space owed by an interrupted archive is freed only after a snapshot holds the newest clips.
+function clean_cam_mount_at_boot () {
+  if [ -e "$CAM_CLEANUP_PENDING" ] && [ ! -e "${CAM_CLEANUP_DEFERRED:-/mutable/sentryusb_cam_cleanup_deferred}" ]
+  then
+    local -i waited=0
+    while ! systemctl --quiet is-active autofs && ((waited < 60))
+    do
+      sleep 1
+      waited+=1
+    done
+    if ! systemctl --quiet is-active autofs
+    then
+      log "autofs is not active; leaving the deferred cam cleanup for a later archive"
+    elif mkdir -p /backingfiles/snapshots &&
+      FLOCKED=/root/bin/make_snapshot.sh flock -w 60 -E 99 /backingfiles/snapshots /root/bin/make_snapshot.sh
+    then
+      log "Completing cam cleanup deferred from an interrupted archive"
+      clean_cam_mount freespace || log "ERROR: boot cam cleanup (freespace) failed"
+      return 0
+    else
+      log "ERROR: snapshot before the deferred cam cleanup failed (exit $?); leaving that cleanup for a later archive"
+    fi
+  fi
+  clean_cam_mount boot || log "ERROR: boot cam cleanup failed"
+}
+
 # Retire snapshot-farm links for short recordings only after live-image
 # cleanup succeeds. The immutable snapshot itself remains available.
 function retire_short_recording_links_locked () {
@@ -3726,13 +3752,7 @@ else
   if has_cam_disk
   then
     # always remove files that fsck recoverd
-    if [ -e "$CAM_CLEANUP_PENDING" ]
-    then
-      log "Completing cam cleanup deferred from an interrupted archive"
-      clean_cam_mount freespace || log "ERROR: boot cam cleanup (freespace) failed"
-    else
-      clean_cam_mount boot || log "ERROR: boot cam cleanup failed"
-    fi
+    clean_cam_mount_at_boot
   fi
 
   # Present the drive to the car BEFORE the boot snapshot. The snapshot is
