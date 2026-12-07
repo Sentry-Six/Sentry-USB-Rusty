@@ -66,6 +66,11 @@ pub fn make_emitter(
     SetupEmitter::new(progress, phase)
 }
 
+/// Setup finished before on the DATA_DRIVE in use now, by the record a finished run leaves.
+fn keeps_partitions(last_drive: Option<&str>, current_drive: &str) -> bool {
+    last_drive == Some(current_drive)
+}
+
 fn chrono_now() -> String {
     std::process::Command::new("date")
         .output()
@@ -122,6 +127,17 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
 
     // Phase: detect environment (no UI phase — always fast)
     let env = SetupEnv::detect().await?;
+    let mut last_drive = std::fs::read_to_string(LAST_DATA_DRIVE_MARKER).ok();
+    if already_finished && last_drive.is_none() {
+        let drive = env.data_drive.clone().unwrap_or_default();
+        let boot_disk = env.boot_disk.as_deref();
+        if ["backingfiles", "mutable"].iter().any(|label| crate::partition::label_on(label, &drive, boot_disk)) {
+            if let Err(e) = std::fs::write(LAST_DATA_DRIVE_MARKER, &drive) {
+                error!("[setup] failed to write {} ({e})", LAST_DATA_DRIVE_MARKER);
+            }
+            last_drive = Some(drive);
+        }
+    }
     if !resuming {
         emitter.progress(&format!("Detected: {}", env.pi_model.display_name()));
     }
@@ -219,25 +235,24 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // present, skip the partition phase entirely. The user is here to
     // change a config value (archive server, hostname, samba etc.) —
     // we have no business calling wipefs/parted on a working install.
-    let last_drive = std::fs::read_to_string(LAST_DATA_DRIVE_MARKER)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
     let current_drive = env.data_drive.clone().unwrap_or_default();
-    let data_drive_unchanged = last_drive == current_drive;
-    let skip_partitioning = already_finished
-        && data_drive_unchanged
-        && crate::partition::partitions_exist().await;
+    let keep_partitions = keeps_partitions(last_drive.as_deref().map(str::trim), &current_drive);
+    let skip_partitioning = keep_partitions
+        && crate::partition::partitions_exist().await
+        && ["backingfiles", "mutable"]
+            .iter()
+            .all(|label| crate::partition::label_on(label, &current_drive, env.boot_disk.as_deref()));
 
     if skip_partitioning {
         info!(
             "[setup] Skipping partition phase: setup already finished, DATA_DRIVE unchanged ({}), partitions present.",
             if current_drive.is_empty() { "SD card" } else { current_drive.as_str() }
         );
+        crate::partition::update_fstab().await?;
     } else if env.data_drive.is_some() {
-        crate::partition::setup_data_drive(&env, &emitter).await?;
+        crate::partition::setup_data_drive(&env, &emitter, keep_partitions).await?;
     } else {
-        crate::partition::setup_sd_card(&env, &emitter).await?;
+        crate::partition::setup_sd_card(&env, &emitter, keep_partitions).await?;
     }
 
     // Mount partitions (helper phase with its own idempotency).
@@ -322,19 +337,15 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
         let _ = sentryusb_shell::run("apt-get", &["clean"]).await;
     }
 
-    // Record the active DATA_DRIVE so the next setup re-run can detect
-    // a swap (Change 7) and skip partitioning when nothing changed.
-    let _ = std::fs::write(
-        LAST_DATA_DRIVE_MARKER,
-        env.data_drive.clone().unwrap_or_default(),
-    );
-
     // The make_readonly phase above may have left the boot partition
     // read-only on this run (it early-returns without remounting when the
     // system was already read-only). Re-assert writability so the FINISHED
     // marker — the one thing that stops setup from re-running every boot —
     // actually lands, and don't swallow its error.
     crate::readonly::ensure_boot_rw().await;
+    if let Err(e) = std::fs::write(LAST_DATA_DRIVE_MARKER, env.data_drive.clone().unwrap_or_default()) {
+        error!("[setup] failed to write {} ({e})", LAST_DATA_DRIVE_MARKER);
+    }
     let _ = std::fs::remove_file(SETUP_STARTED_MARKER);
     let _ = std::fs::remove_file(SETUP_ERROR_MARKER);
     if let Err(e) = std::fs::write(SETUP_FINISHED_MARKER, "") {
@@ -1232,7 +1243,7 @@ async fn update_image_fstab_entries() -> Result<()> {
         ("/backingfiles/boombox_disk.bin", "/mnt/boombox"),
     ];
 
-    let mut fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+    let mut fstab = crate::partition::read_fstab(Path::new("/etc/fstab"))?;
 
     // Always strip any pre-migration wraps_disk.bin line so reruns don't
     // leave a stale fstab entry pointing at a deleted backing file.
@@ -1302,7 +1313,18 @@ async fn initialize_drive_directories() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_auto_expand_tokens;
+    use super::{keeps_partitions, strip_auto_expand_tokens};
+
+    #[test]
+    fn only_the_drive_a_finished_run_recorded_is_kept() {
+        assert!(keeps_partitions(Some("/dev/sda"), "/dev/sda"));
+        assert!(keeps_partitions(Some(""), ""));
+        assert!(!keeps_partitions(None, ""));
+        assert!(!keeps_partitions(None, "/dev/sda"));
+        assert!(!keeps_partitions(Some("/dev/sda"), "/dev/sdb"));
+        assert!(!keeps_partitions(Some(""), "/dev/sda"));
+        assert!(!keeps_partitions(Some("/dev/sda"), ""));
+    }
 
     #[test]
     fn strips_firstboot_init_token() {

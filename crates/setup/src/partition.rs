@@ -63,7 +63,7 @@ fn partition_prefix(device: &str) -> &'static str {
 }
 
 /// Create partitions on an external DATA_DRIVE. Returns true if any work was performed.
-pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
+pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter, keep_existing: bool) -> Result<bool> {
     let data_drive = env.data_drive.as_deref()
         .context("DATA_DRIVE not set")?;
 
@@ -98,7 +98,8 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<
     // right answer over silently destroying their data. They can
     // delete the marker manually and re-run setup if they really
     // mean to wipe.
-    let setup_finished = std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
+    let setup_finished = keep_existing
+        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
 
@@ -164,8 +165,9 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<
              expected ({} backingfiles label match, {} mutable label match, \
              {} backingfiles is xfs, {} mutable is ext4). The drive contents \
              have NOT been modified. If the drive really needs to be \
-             reformatted, delete /sentryusb/SENTRYUSB_SETUP_FINISHED and \
-             re-run setup. Otherwise, reboot to let udev resettle and try again.",
+             reformatted, delete /sentryusb/last-data-drive and any \
+             SENTRYUSB_SETUP_FINISHED marker, then re-run setup. Otherwise, \
+             reboot to let udev resettle and try again.",
             data_drive,
             if bf_ok { "✓" } else { "✗" },
             if mut_ok { "✓" } else { "✗" },
@@ -245,10 +247,7 @@ pub async fn setup_data_drive(env: &SetupEnv, emitter: &SetupEmitter) -> Result<
 }
 
 /// Create partitions on the SD card (after the root partition). Returns true if work was done.
-pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
-    let boot_disk = env.boot_disk.as_deref()
-        .context("Could not detect boot disk")?;
-
+pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter, keep_existing: bool) -> Result<bool> {
     // Idempotency: if the partitions exist with the right labels, keep
     // them and just (re)write fstab. Fstab is output, not input.
     if partitions_exist().await {
@@ -260,7 +259,8 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     // never be carving fresh partitions on the SD card. Bail with a
     // clear error rather than running sfdisk against a working
     // install. Same reasoning as the data-drive path above.
-    let setup_finished = std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
+    let setup_finished = keep_existing
+        || std::path::Path::new("/sentryusb/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/firmware/SENTRYUSB_SETUP_FINISHED").exists()
         || std::path::Path::new("/boot/SENTRYUSB_SETUP_FINISHED").exists();
     if setup_finished {
@@ -268,10 +268,13 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
             "Refusing to repartition the SD card: setup previously completed \
              but partitions_exist() returned false (label symlinks may have \
              temporarily disappeared due to a udev race). Reboot and try \
-             again, or delete /sentryusb/SENTRYUSB_SETUP_FINISHED to force \
-             a fresh install."
+             again, or delete /sentryusb/last-data-drive and any \
+             SENTRYUSB_SETUP_FINISHED marker to force a fresh install."
         );
     }
+
+    let boot_disk = env.boot_disk.as_deref()
+        .context("Could not detect boot disk")?;
 
     emitter.begin_phase("partitions", "Disk partitioning");
 
@@ -357,7 +360,7 @@ pub async fn setup_sd_card(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
     let new_id = get_disk_identifier(boot_disk).await?;
     if orig_id != new_id {
         emitter.progress("Updating disk identifier in fstab and cmdline.txt...");
-        let fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+        let fstab = read_fstab(Path::new("/etc/fstab"))?;
         std::fs::write("/etc/fstab", fstab.replace(&orig_id, &new_id))?;
 
         if let Some(cmdline) = &env.cmdline_path {
@@ -444,6 +447,20 @@ async fn label_on_other_drive(data_drive: &str) -> Option<StaleLabel> {
         }
     }
     None
+}
+
+/// Whether the partition labelled `label` is on `drive` ("" = the boot disk).
+pub fn label_on(label: &str, drive: &str, boot_disk: Option<&str>) -> bool {
+    label_on_at(&Path::new("/dev/disk/by-label").join(label), drive, boot_disk)
+}
+
+fn label_on_at(label: &Path, drive: &str, boot_disk: Option<&str>) -> bool {
+    let disk = if drive.is_empty() { boot_disk } else { Some(drive) };
+    let resolve = |p: &Path| std::fs::canonicalize(p).ok().and_then(|p| p.to_str().map(str::to_string));
+    match (resolve(label), disk.and_then(|d| resolve(Path::new(d)))) {
+        (Some(part), Some(disk)) => strip_partition_suffix(&part) == disk,
+        _ => false,
+    }
 }
 
 /// Drop the trailing partition number from a partition device path.
@@ -611,8 +628,8 @@ async fn release_data_drive(drive: &str, emitter: &SetupEmitter) {
 }
 
 /// Ensure /etc/fstab has entries for backingfiles and mutable.
-async fn update_fstab() -> Result<()> {
-    let fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
+pub(crate) async fn update_fstab() -> Result<()> {
+    let fstab = read_fstab(Path::new("/etc/fstab"))?;
 
     let mut additions = String::new();
 
@@ -644,9 +661,51 @@ async fn update_fstab() -> Result<()> {
     Ok(())
 }
 
+/// A missing fstab reads as empty; one that exists but cannot be read is an error.
+pub(crate) fn read_fstab(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_fstab_that_cannot_be_read_is_not_taken_as_empty() {
+        let dir = std::env::temp_dir().join(format!("sentryusb-fstab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("unreadable")).unwrap();
+        std::fs::write(dir.join("fstab"), "proc /proc proc defaults 0 0\n").unwrap();
+        assert_eq!(read_fstab(&dir.join("fstab")).unwrap(), "proc /proc proc defaults 0 0\n");
+        assert_eq!(read_fstab(&dir.join("missing")).unwrap(), "");
+        assert!(read_fstab(&dir.join("unreadable")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_label_is_found_on_the_disk_it_points_into() {
+        let dir = std::env::temp_dir().join(format!("sentryusb-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("by-label")).unwrap();
+        for dev in ["sda", "sda2", "sdb"] {
+            std::fs::write(dir.join(dev), "").unwrap();
+        }
+        let label = dir.join("by-label/backingfiles");
+        let sda = dir.join("sda");
+        let sdb = dir.join("sdb");
+        let (sda, sdb) = (sda.to_str().unwrap(), sdb.to_str().unwrap());
+        assert!(!label_on_at(&label, sda, None));
+        std::os::unix::fs::symlink("../sda2", &label).unwrap();
+        assert!(label_on_at(&label, sda, None));
+        assert!(!label_on_at(&label, sdb, None));
+        assert!(label_on_at(&label, "", Some(sda)));
+        assert!(!label_on_at(&label, "", Some(sdb)));
+        assert!(!label_on_at(&label, "", None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Field sizes: an 8 TB T7 wants ~781k inodes but a 1.8 GiB mutable
     /// partition caps at bytes/4096 ≈ 472k; a small SD's backingfiles
