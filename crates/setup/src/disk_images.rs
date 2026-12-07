@@ -202,12 +202,18 @@ pub fn record_filesystem_change(
 ) -> std::io::Result<Option<FilesystemChangeRecord>> {
     let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
     if setup_finished
-        && exfat_setting(before) != exfat_setting(after)
+        && exfat_change(before, after).is_some()
         && !marker.parent().is_some_and(is_own_filesystem)
     {
         return Err(std::io::Error::other("/mutable is not mounted"));
     }
     record_filesystem_change_at(marker, before, after, setup_finished)
+}
+
+/// `None` unless the save sets USE_EXFAT to the other value.
+fn exfat_change(before: Option<&str>, after: Option<&str>) -> Option<bool> {
+    let after = exfat_setting(Some(after.filter(|value| !value.trim().is_empty())?));
+    (exfat_setting(before) != after).then_some(after)
 }
 
 fn record_filesystem_change_at(
@@ -216,10 +222,10 @@ fn record_filesystem_change_at(
     after: Option<&str>,
     setup_finished: bool,
 ) -> std::io::Result<Option<FilesystemChangeRecord>> {
-    let after = exfat_setting(after);
-    if exfat_setting(before) == after
-        || (!setup_finished && !marker.parent().is_some_and(Path::is_dir))
-    {
+    let Some(after) = exfat_change(before, after) else {
+        return Ok(None);
+    };
+    if !setup_finished && !marker.parent().is_some_and(Path::is_dir) {
         return Ok(None);
     }
     let previous = std::fs::read_to_string(marker).ok();
@@ -260,9 +266,10 @@ async fn finish_filesystem_change_locked(read: Option<String>, acted: bool) {
     .await;
 }
 
-fn filesystem_change_after_save_at(marker: &Path, saved: Option<bool>, use_exfat: bool) -> bool {
+fn filesystem_change_after_save_at(marker: &Path, saved: Option<bool>, requested: &str) -> bool {
+    let use_exfat = exfat_setting(Some(requested));
     match saved {
-        Some(saved) if saved != use_exfat => true,
+        Some(saved) if saved != use_exfat && !requested.trim().is_empty() => true,
         _ => filesystem_change_pending_at(marker, use_exfat),
     }
 }
@@ -324,9 +331,10 @@ async fn exfat_kernel_support() -> bool {
 /// images need no free space. `requested` returns the value of a setting
 /// (`*_SIZE`, `USE_EXFAT`), empty when unset.
 pub async fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
-    let use_exfat_cfg = exfat_setting(Some(requested("USE_EXFAT").as_str()));
+    let requested_exfat = requested("USE_EXFAT");
+    let use_exfat_cfg = exfat_setting(Some(requested_exfat.as_str()));
     let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
-    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), use_exfat_cfg) {
+    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), &requested_exfat) {
         Some(FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await))
     } else {
         None
@@ -775,7 +783,15 @@ mod tests {
         assert!(!filesystem_change_pending_at(&marker, true));
         assert!(!filesystem_change_pending_at(&marker, false));
 
-        for (before, after) in [(Some("true"), Some("true")), (None, Some("false")), (Some("false"), None), (None, None)] {
+        for (before, after) in [
+            (Some("true"), Some("true")),
+            (None, Some("false")),
+            (Some("false"), None),
+            (None, None),
+            (Some("true"), None),
+            (Some("true"), Some("")),
+            (Some("true"), Some("  ")),
+        ] {
             assert!(record_filesystem_change_at(&marker, before, after, true).unwrap().is_none());
         }
         assert!(!marker.exists());
@@ -785,7 +801,9 @@ mod tests {
         assert!(!filesystem_change_pending_at(&marker, false));
         assert!(record_filesystem_change_at(&marker, Some("true"), Some("true"), true).unwrap().is_none());
         assert!(filesystem_change_pending_at(&marker, true));
-        let back = record_filesystem_change_at(&marker, Some("true"), None, true).unwrap().unwrap();
+        assert!(record_filesystem_change_at(&marker, Some("true"), None, true).unwrap().is_none());
+        assert!(filesystem_change_pending_at(&marker, true));
+        let back = record_filesystem_change_at(&marker, Some("true"), Some("false"), true).unwrap().unwrap();
         assert!(filesystem_change_pending_at(&marker, false));
         assert!(!filesystem_change_pending_at(&marker, true));
         back.undo();
@@ -801,6 +819,8 @@ mod tests {
         let missing = dir.join("no-such-dir").join("filesystem-change");
         assert!(record_filesystem_change_at(&missing, None, Some("true"), false).unwrap().is_none());
         assert!(record_filesystem_change_at(&missing, None, Some("true"), true).is_err());
+        assert!(record_filesystem_change(Some("true"), None, true).unwrap().is_none());
+        assert!(record_filesystem_change(Some("true"), Some(""), true).unwrap().is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -876,14 +896,19 @@ mod tests {
         let dir = scratch("after-save");
         let marker = dir.join("filesystem-change");
 
-        assert!(!filesystem_change_after_save_at(&marker, Some(false), false));
-        assert!(!filesystem_change_after_save_at(&marker, Some(true), true));
-        assert!(filesystem_change_after_save_at(&marker, Some(false), true));
-        assert!(filesystem_change_after_save_at(&marker, Some(true), false));
+        assert!(!filesystem_change_after_save_at(&marker, Some(false), "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), "true"));
+        assert!(filesystem_change_after_save_at(&marker, Some(false), "true"));
+        assert!(filesystem_change_after_save_at(&marker, Some(true), "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), ""));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), " "));
         std::fs::write(&marker, "true").unwrap();
-        assert!(filesystem_change_after_save_at(&marker, Some(true), true));
-        assert!(filesystem_change_after_save_at(&marker, None, true));
-        assert!(!filesystem_change_after_save_at(&marker, None, false));
+        assert!(filesystem_change_after_save_at(&marker, Some(true), "true"));
+        assert!(filesystem_change_after_save_at(&marker, None, "true"));
+        assert!(!filesystem_change_after_save_at(&marker, None, "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), ""));
+        std::fs::write(&marker, "false").unwrap();
+        assert!(filesystem_change_after_save_at(&marker, Some(true), ""));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
