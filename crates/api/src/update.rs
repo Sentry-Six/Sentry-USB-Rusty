@@ -1087,6 +1087,27 @@ pub(crate) fn is_version_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// The pre-release a developer build can go back to. A developer build made
+/// on top of a pre-release is newer than it, so the pre-release is not an
+/// update, and the only way off the build would be the latest official
+/// release, which is older than what the Pi ran before. Offered on the
+/// pre-release channel when the pre-release is newer than the latest
+/// official release; one that is newer than the developer build is already
+/// offered as an ordinary pre-release update.
+fn developer_return_prerelease<'a>(
+    current: &str,
+    include_prerelease: bool,
+    stable: Option<&'a ReleaseInfo>,
+    prerelease: Option<&'a ReleaseInfo>,
+) -> Option<&'a ReleaseInfo> {
+    let pre = prerelease?;
+    (include_prerelease
+        && is_developer_build(current)
+        && !is_version_newer(&pre.tag_name, current)
+        && stable.is_none_or(|stable| is_version_newer(&pre.tag_name, &stable.tag_name)))
+    .then_some(pre)
+}
+
 /// Prereleases are tagged like stable releases (`v3.27.3`) and flagged only on
 /// GitHub, so the installed tag's own release record decides. A tag missing
 /// from the fetched page is not assumed to be a prerelease.
@@ -1206,6 +1227,14 @@ async fn check_releases(mut include_prerelease: bool) -> serde_json::Value {
         }
     } else {
         result["update_available"] = serde_json::Value::Bool(false);
+    }
+
+    if let Some(pre) = developer_return_prerelease(&current, include_prerelease, latest_stable, latest_prerelease) {
+        result["revert_prerelease"] = serde_json::json!({
+            "version": pre.tag_name,
+            "release_url": pre.html_url,
+            "release_notes": pre.body,
+        });
     }
 
     if include_prerelease {
@@ -1385,6 +1414,30 @@ mod developer_build_tests {
         assert!(is_version_newer("v2026.46.6", "v2026.46.5d"));
         // The same developer build is not an update to itself.
         assert!(!is_version_newer("v2026.46.5d", "2026.46.5d"));
+    }
+
+    #[test]
+    fn a_developer_build_can_go_back_to_the_pre_release_it_was_built_on() {
+        let release = |tag: &str, prerelease: bool| ReleaseInfo {
+            tag_name: tag.into(), html_url: String::new(), body: String::new(), draft: false, prerelease,
+        };
+        let stable = release("v2026.49.4", false);
+        let pre = release("v2026.50.2", true);
+        let back = |current: &str, channel: bool, stable: Option<&ReleaseInfo>, pre: Option<&ReleaseInfo>| {
+            developer_return_prerelease(current, channel, stable, pre).map(|r| r.tag_name.clone())
+        };
+        // A developer build newer than the pre-release, on the pre-release channel.
+        assert_eq!(back("2026.50.7d", true, Some(&stable), Some(&pre)).as_deref(), Some("v2026.50.2"));
+        assert_eq!(back("2026.50.7d", true, None, Some(&pre)).as_deref(), Some("v2026.50.2"));
+        // Only for someone who takes pre-releases, and only from a developer build.
+        assert_eq!(back("2026.50.7d", false, Some(&stable), Some(&pre)), None);
+        assert_eq!(back("v2026.50.2", true, Some(&stable), Some(&pre)), None);
+        // A pre-release newer than the build is an ordinary update, offered as one.
+        assert_eq!(back("2026.50.1d", true, Some(&stable), Some(&pre)), None);
+        // A pre-release older than the official release is no way back.
+        let newer_stable = release("v2026.51.1", false);
+        assert_eq!(back("2026.51.2d", true, Some(&newer_stable), Some(&pre)), None);
+        assert_eq!(back("2026.50.7d", true, Some(&stable), None), None);
     }
 
     #[test]

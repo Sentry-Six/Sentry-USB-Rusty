@@ -55,3 +55,54 @@ test('update installation starts only on explicit action and a failed preflight 
     win.close()
   }
 })
+
+test('a developer build offers the way back to the latest pre-release as well as the official release', async () => {
+  const win = new Window({ url: 'http://localhost/settings?area=updates' })
+  class TestSocket { static OPEN = 1; readyState = 1; close() {}; send() {}; addEventListener() {}; removeEventListener() {} }
+  const values = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, WebSocket: TestSocket, IS_REACT_ACT_ENVIRONMENT: true }
+  const descriptors = Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, value })
+  const oldFetch = globalThis.fetch
+  let status: Record<string, unknown> = {}
+  globalThis.fetch = (input) => {
+    const url = String(input)
+    if (url === '/api/system/update-status') return Promise.resolve(Response.json(status))
+    if (url === '/api/system/version') return Promise.resolve(Response.json({ version: '2026.50.7d', developer_build: true, device_mark: '3878', boot_id: 'boot' }))
+    return Promise.resolve(Response.json({}))
+  }
+  const { createRoot } = await import('react-dom/client')
+  const { default: UpdatesArea } = await import('../../../../pages/settings/areas/UpdatesArea.tsx')
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  const buttons = (container: HTMLElement) => [...container.querySelectorAll('button')].map(item => item.textContent?.trim())
+  const official = { version: 'v2026.49.4', release_url: '', release_notes: '' }
+  async function render(reply: Record<string, unknown>) {
+    status = reply
+    resetConfigDraftForTests()
+    const container = win.document.createElement('div') as unknown as HTMLElement
+    win.document.body.append(container as never)
+    const root = createRoot(container)
+    await act(async () => root.render(createElement(UpdatesArea)))
+    await settle()
+    return { container, root }
+  }
+  try {
+    // The Pi takes pre-releases and the build was made on one: both ways back.
+    const both = await render({ revert_stable: official, revert_prerelease: { version: 'v2026.50.2', release_url: '', release_notes: '' } })
+    assert.ok(buttons(both.container).includes('Return to pre-release v2026.50.2'))
+    assert.ok(buttons(both.container).includes('Return to official release'))
+    await act(async () => both.root.unmount())
+
+    // No pre-release to go back to: the official release only, as before.
+    const one = await render({ revert_stable: official })
+    assert.ok(buttons(one.container).includes('Return to official release'))
+    assert.equal(buttons(one.container).some(label => label?.startsWith('Return to pre-release')), false)
+    await act(async () => one.root.unmount())
+  } finally {
+    const { wsClient } = await import('../../../../lib/ws.ts')
+    wsClient.disconnect()
+    resetConfigDraftForTests()
+    globalThis.fetch = oldFetch
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key) }
+    win.close()
+  }
+})

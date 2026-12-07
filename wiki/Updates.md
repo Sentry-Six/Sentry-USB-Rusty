@@ -37,7 +37,7 @@ A developer build is a test version that Scott or Jhoan gives to someone to try,
 
 - Its version ends in `d`, for example `2026.46.5d`.
 - Every page of the web UI is watermarked as a developer build, with the version and a four-character code for your Pi, so a screenshot shows which build and which Pi it came from.
-- **Settings → Updates** marks it as a developer build and offers **Return to official release**, which installs the latest official release.
+- **Settings → Updates** marks it as a developer build and offers **Return to official release**, which installs the latest official release. With **Include pre-releases** on, it also offers **Return to pre-release**, which installs the latest pre-release when that is newer than the official release.
 - It ranks just below the official release with the same number. When `2026.46.5` or a later release comes out, a Pi running `2026.46.5d` gets it as a normal update, automatic updates included, and the developer build is replaced.
 
 ## Install from a file

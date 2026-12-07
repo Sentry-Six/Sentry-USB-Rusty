@@ -31,6 +31,8 @@ interface UpdateReply {
   stable?: { available?: boolean } & ReleaseInfo
   prerelease?: { available?: boolean } & ReleaseInfo
   revert_stable?: ReleaseInfo
+  /** On a developer build: the latest pre-release, when the Pi takes pre-releases. */
+  revert_prerelease?: ReleaseInfo
 }
 
 function release(info: ReleaseInfo): ReleaseInfo {
@@ -46,6 +48,7 @@ function offers(data: UpdateReply) {
     stable,
     prerelease: data.prerelease?.available ? release(data.prerelease) : null,
     revert: data.revert_stable ? release(data.revert_stable) : null,
+    revertPrerelease: data.revert_prerelease ? release(data.revert_prerelease) : null,
   }
 }
 
@@ -65,6 +68,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
   const [stable, setStable] = useState<ReleaseInfo | null>(null)
   const [prerelease, setPrerelease] = useState<ReleaseInfo | null>(null)
   const [revert, setRevert] = useState<ReleaseInfo | null>(null)
+  const [revertPrerelease, setRevertPrerelease] = useState<ReleaseInfo | null>(null)
   const [showModal, setShowModal] = useState(false)
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null)
   const initialRequest = useRef<AbortController | null>(null)
@@ -103,6 +107,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
         if (found.stable) setStable(found.stable)
         if (found.prerelease) setPrerelease(found.prerelease)
         if (found.revert) setRevert(found.revert)
+        if (found.revertPrerelease) setRevertPrerelease(found.revertPrerelease)
       })
       .catch(() => { if (!controller.signal.aborted) setUpdateError("Could not read available updates. Check again.") })
     return () => controller.abort()
@@ -114,6 +119,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
     setStable(null)
     setPrerelease(null)
     setRevert(null)
+    setRevertPrerelease(null)
     setUpdateError(null)
     try {
       const url = "/api/system/check-update" + (includePrerelease ? "?include_prerelease=true" : "")
@@ -128,7 +134,8 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       setStable(found.stable)
       setPrerelease(found.prerelease)
       setRevert(found.revert)
-      if (!found.stable && !found.prerelease && !found.revert) {
+      setRevertPrerelease(found.revertPrerelease)
+      if (!found.stable && !found.prerelease && !found.revert && !found.revertPrerelease) {
         setUpdateStatus("done")
         setUpdateMessage(`You're up to date (${data.current_version || version})`)
         setTimeout(() => {
@@ -245,6 +252,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
           setStable(null)
           setPrerelease(null)
           setRevert(null)
+          setRevertPrerelease(null)
           setUpdateStatus("done")
           setUpdateMessage(`Update complete — now running ${newVersion || polled || "latest"}`)
           setTimeout(() => {
@@ -300,6 +308,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       setUpdateMessage(null)
       setInstalledVersion(null)
       setRevert(null)
+      setRevertPrerelease(null)
     }
   }
 
@@ -307,7 +316,7 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
 
   return {
     version, developerBuild, updateStatus, updateError, updateMessage, installedVersion, checking,
-    stable, prerelease, revert, showModal, downloadPercent, installing,
+    stable, prerelease, revert, revertPrerelease, showModal, downloadPercent, installing,
     check, install, closeModal: () => setShowModal(false),
   }
 }

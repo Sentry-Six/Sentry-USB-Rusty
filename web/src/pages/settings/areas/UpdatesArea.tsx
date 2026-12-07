@@ -48,7 +48,7 @@ function OfferRow({ label, hint, release, action, kind, updates }: {
 
 function ThisVersion({ updates }: { updates: Updates }) {
   const { filter } = useAreaScope()
-  const { version, developerBuild, updateStatus, updateError, updateMessage, stable, prerelease, revert } = updates
+  const { version, developerBuild, updateStatus, updateError, updateMessage, stable, prerelease, revert, revertPrerelease } = updates
   const idle = updateStatus === "idle"
   const note = developerBuild ? "developer build"
     : updateStatus === "done" ? updateMessage ?? undefined
@@ -66,7 +66,14 @@ function ThisVersion({ updates }: { updates: Updates }) {
         <SettingRow id="installed">
           <div className="flex flex-wrap justify-end gap-2">
             {revert?.release_url && <LinkButton href={revert.release_url}>Notes</LinkButton>}
-            <RowButton kind="solid" disabled={updates.installing || updates.checking}
+            {/* The pre-release the build was made on is older than the build, so it is no update. */}
+            {revertPrerelease && (
+              <RowButton kind="solid" disabled={updates.installing || updates.checking}
+                onClick={() => { void updates.install(revertPrerelease.version) }}>
+                Return to pre-release {revertPrerelease.version}
+              </RowButton>
+            )}
+            <RowButton kind={revertPrerelease ? "default" : "solid"} disabled={updates.installing || updates.checking}
               onClick={() => { void (revert ? updates.install(revert.version) : updates.check()) }}>
               Return to official release
             </RowButton>

@@ -173,7 +173,7 @@ export function useFileInstall() {
   // The shape the release install's progress dialog reads.
   const progress: Updates = {
     version: previousVersion, developerBuild: false, updateStatus, updateError, updateMessage, installedVersion,
-    checking: false, stable: null, prerelease: null, revert: null, showModal, downloadPercent, installing,
+    checking: false, stable: null, prerelease: null, revert: null, revertPrerelease: null, showModal, downloadPercent, installing,
     check: async () => {}, install: async () => {}, closeModal: () => setShowModal(false),
   }
 
