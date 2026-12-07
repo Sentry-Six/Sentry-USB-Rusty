@@ -53,15 +53,52 @@ fn sync_retry_delay(failures:u32)->Duration {
     if failures==0 {SAFETY_TIMER} else {Duration::from_secs((15u64 << (failures-1).min(6)).min(600))}
 }
 
+/// What the sweep loop shows on the Dashboard for its own failures. One
+/// failed pass is not shown: the first pass after power-on can run before
+/// Wi-Fi is connected. A failure that repeats is shown, and it is cleared by
+/// the next clean pass. Before, only a stored route cleared it, so a brief
+/// outage stayed on the Dashboard, and held back automatic updates, until
+/// the next drive was uploaded.
+#[derive(Default)]
+struct SweepErrors {
+    failed_passes: u32,
+    shown: Option<String>,
+}
+
+impl SweepErrors {
+    /// `error` is the pass's last failure. `stored` is the error the
+    /// Dashboard reads; a sweep also writes its own codes there (storage
+    /// full, suspended), and those are never cleared here.
+    fn pass_finished(&mut self, error: Option<String>, stored: &mut Option<String>) {
+        match error {
+            Some(error) => {
+                self.failed_passes = self.failed_passes.saturating_add(1);
+                if self.failed_passes >= 2 {
+                    *stored = Some(error.clone());
+                    self.shown = Some(error);
+                }
+            }
+            None => {
+                self.failed_passes = 0;
+                if self.shown.is_some() && *stored == self.shown {
+                    *stored = None;
+                }
+                self.shown = None;
+            }
+        }
+    }
+}
+
 pub async fn run_sweep_loop(state: Arc<CloudStateInner>) {
     let mut sync_failures=0u32;
+    let mut sweep_errors = SweepErrors::default();
     loop {
 
         tokio::select! {
             _ = state.notify.notified() => {
                 debug!("cloud sweep: woken by Notify");
             }
-            _ = tokio::time::sleep(sync_retry_delay(sync_failures)) => {
+            _ = tokio::time::sleep(sync_retry_delay(sync_failures.max(sweep_errors.failed_passes))) => {
                 debug!("cloud sweep: woken by timer");
                 state.archive_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
             }
@@ -69,6 +106,7 @@ pub async fn run_sweep_loop(state: Arc<CloudStateInner>) {
 
         let Some(_work) = sentryusb_drives::archive_control::ArchiveWorkGuard::try_begin() else { continue; };
         if state.archive_cancel_requested() { continue; }
+        let mut pass_error: Option<String> = None;
         match sweep_once(state.clone()).await {
             Ok(uploaded) if uploaded > 0 => {
                 info!("cloud sweep complete: {} routes uploaded", uploaded);
@@ -77,8 +115,7 @@ pub async fn run_sweep_loop(state: Arc<CloudStateInner>) {
             Err(e) => {
                 warn!("cloud sweep error: {}", e);
                 sentryusb_drives::archive_control::mark_cycle_failed();
-                let mut last_err = state.last_upload_error.lock().await;
-                *last_err = Some(format!("{:#}", e));
+                pass_error = Some(format!("{:#}", e));
             }
         }
 
@@ -92,8 +129,7 @@ pub async fn run_sweep_loop(state: Arc<CloudStateInner>) {
             Err(e) => {
                 warn!("cloud charge sweep error: {}", e);
                 sentryusb_drives::archive_control::mark_cycle_failed();
-                let mut last_err = state.last_upload_error.lock().await;
-                *last_err = Some(format!("{:#}", e));
+                pass_error = Some(format!("{:#}", e));
             }
         }
 
@@ -107,10 +143,11 @@ pub async fn run_sweep_loop(state: Arc<CloudStateInner>) {
             Err(e) => {
                 warn!("cloud charge delete error: {}", e);
                 sentryusb_drives::archive_control::mark_cycle_failed();
-                let mut last_err = state.last_upload_error.lock().await;
-                *last_err = Some(format!("{:#}", e));
+                pass_error = Some(format!("{:#}", e));
             }
         }
+
+        sweep_errors.pass_finished(pass_error, &mut *state.last_upload_error.lock().await);
 
         if state.archive_cancel_requested() { continue; }
         match crate::sync::run_once(state.clone()).await {
@@ -534,6 +571,35 @@ mod retry_tests {
         server.abort();
         let refused = crate::client::CloudError::Http { status: 503, body: String::new() };
         assert!(!is_timeout(&refused));
+    }
+
+    #[test]
+    fn a_sweep_failure_is_shown_when_it_repeats_and_cleared_by_a_clean_pass() {
+        let mut errors = SweepErrors::default();
+        let mut stored: Option<String> = None;
+
+        // One failed pass (Wi-Fi not up yet at power-on) is not shown.
+        errors.pass_finished(Some("transport".into()), &mut stored);
+        assert_eq!(stored, None);
+        assert_eq!(errors.failed_passes, 1);
+        errors.pass_finished(None, &mut stored);
+        assert_eq!((stored.clone(), errors.failed_passes), (None, 0));
+
+        // A failure that repeats is shown, then cleared by a clean pass.
+        errors.pass_finished(Some("transport".into()), &mut stored);
+        errors.pass_finished(Some("HTTP 500".into()), &mut stored);
+        assert_eq!(stored.as_deref(), Some("HTTP 500"));
+        errors.pass_finished(None, &mut stored);
+        assert_eq!(stored, None);
+
+        // A code a sweep wrote itself is left alone by a clean pass.
+        errors.pass_finished(Some("a".into()), &mut stored);
+        errors.pass_finished(Some("a".into()), &mut stored);
+        stored = Some("storage_full".into());
+        errors.pass_finished(None, &mut stored);
+        assert_eq!(stored.as_deref(), Some("storage_full"));
+        errors.pass_finished(None, &mut stored);
+        assert_eq!(stored.as_deref(), Some("storage_full"));
     }
 
     #[test]
