@@ -57,7 +57,6 @@ pub async fn early_verify(env: &SetupEnv, emitter: &SetupEmitter) -> Result<()> 
     emitter.begin_phase("verify", "Verifying configuration");
     check_supported_hardware(env)?;
     check_xfs_support(emitter).await?;
-    check_required_config(env)?;
     Ok(())
 }
 
@@ -223,20 +222,23 @@ async fn check_xfs_support(emitter: &SetupEmitter) -> Result<()> {
     Ok(())
 }
 
-fn check_required_config(env: &SetupEnv) -> Result<()> {
-    // Bash bails if CAM_SIZE isn't set at all. In Rust the config already
-    // has a default of "0" (unset/zero triggers the SD fallback), so an
-    // explicitly empty or literal-0 CAM_SIZE still runs the setup — but
-    // a truly missing key is a user-config error we should surface.
-    if !env.config.contains_key("CAM_SIZE") {
+/// A missing or empty CAM_SIZE would read as 0 and delete the cam drive; checked on every run.
+pub(crate) fn check_required_config(env: &SetupEnv) -> Result<()> {
+    if env.config.get("CAM_SIZE").is_none_or(|size| size.trim().is_empty()) {
         // User-config error (a missing key fails identically on retry) →
         // ConfigError so the boot-loop auto-resume halts and surfaces it.
         return Err(ConfigError(
             "STOP: Define the variable CAM_SIZE in sentryusb.conf like this: \
-             export CAM_SIZE=32"
+             export CAM_SIZE=40G"
                 .into(),
         )
         .into());
+    }
+    for key in ["CAM_SIZE", "MUSIC_SIZE", "LIGHTSHOW_SIZE", "BOOMBOX_SIZE"] {
+        let Some(raw) = env.config.get(key) else { continue };
+        if !raw.contains('%') && crate::disk_images::dehumanize(raw).is_err() {
+            return Err(ConfigError(crate::disk_images::size_error(key, raw)).into());
+        }
     }
     Ok(())
 }
@@ -429,6 +431,24 @@ mod tests {
             root_partition: None,
             data_drive: None,
             config,
+        }
+    }
+
+    #[test]
+    fn an_empty_cam_size_is_a_config_error_and_zero_is_not() {
+        let err = check_required_config(&env_with(&[("CAM_SIZE", " ")])).unwrap_err();
+        assert!(err.downcast_ref::<ConfigError>().is_some(), "got: {err:?}");
+        assert!(check_required_config(&env_with(&[("CAM_SIZE", "0")])).is_ok());
+        assert!(check_required_config(&env_with(&[("CAM_SIZE", "40G")])).is_ok());
+        assert!(check_required_config(&env_with(&[("CAM_SIZE", "40"), ("LIGHTSHOW_SIZE", "50%"), ("MUSIC_SIZE", "")])).is_ok());
+    }
+
+    #[test]
+    fn a_drive_size_setup_cannot_read_is_a_config_error() {
+        for (key, raw) in [("CAM_SIZE", "forty"), ("CAM_SIZE", "34359738368"), ("MUSIC_SIZE", "nan"), ("BOOMBOX_SIZE", "-1M")] {
+            let err = check_required_config(&env_with(&[("CAM_SIZE", "40G"), (key, raw)])).unwrap_err();
+            assert!(err.downcast_ref::<ConfigError>().is_some(), "{key}={raw}: {err:?}");
+            assert!(err.to_string().contains(key), "{err}");
         }
     }
 

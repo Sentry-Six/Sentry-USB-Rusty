@@ -39,7 +39,7 @@ fn purge_legacy_wraps_disk() {
     let _ = std::fs::remove_dir("/mnt/wraps");
 }
 
-/// Parse a human-readable size like "30G", "4G", "100M" into KB.
+/// Parse a size like "30G", "4G", "100M" into KB; a number without a unit is GB.
 pub fn dehumanize(s: &str) -> Result<u64> {
     let s = s.trim().to_uppercase()
         .replace("GB", "G")
@@ -50,20 +50,26 @@ pub fn dehumanize(s: &str) -> Result<u64> {
         return Ok(0);
     }
 
-    if s.ends_with('G') {
-        let n: f64 = s.trim_end_matches('G').parse()?;
-        Ok((n * 1024.0 * 1024.0) as u64) // KB
-    } else if s.ends_with('M') {
-        let n: f64 = s.trim_end_matches('M').parse()?;
-        Ok((n * 1024.0) as u64)
-    } else if s.ends_with('K') {
-        let n: f64 = s.trim_end_matches('K').parse()?;
-        Ok(n as u64)
-    } else {
-        // Assume bytes
-        let n: u64 = s.parse()?;
-        Ok(n / 1024)
+    let (number, kb_per_unit) = match s.as_bytes()[s.len() - 1] {
+        b'G' => (&s[..s.len() - 1], 1024.0 * 1024.0),
+        b'M' => (&s[..s.len() - 1], 1024.0),
+        b'K' => (&s[..s.len() - 1], 1.0),
+        _ => (s.as_str(), 1024.0 * 1024.0),
+    };
+    let n: f64 = number.parse()?;
+    let kb = n * kb_per_unit;
+    if !kb.is_finite() || kb < 0.0 || kb >= u64::MAX as f64 {
+        bail!("not a size: {s}");
     }
+    if number.len() == s.len() && n >= 1024.0 * 1024.0 {
+        bail!("{s} has no unit, so it reads as gigabytes; give the unit, like 40G");
+    }
+    Ok(kb as u64)
+}
+
+/// The message for a drive size setup cannot read.
+pub fn size_error(key: &str, raw: &str) -> String {
+    format!("{key}={raw} is not a drive size. Write it like 40G, 512M or 0 for no drive.")
 }
 
 /// Get available space in KB on /backingfiles, minus a safety margin.
@@ -408,7 +414,7 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     // breakdown. The wizard pre-flight surfaces the same calculation
     // before submit (see verify::verify_disk_space). Never auto-delete
     // snapshots as a side effect of a settings change.
-    let total_requested: u64 = sizes.iter().map(|(_, _, sz, _)| sz).sum();
+    let total_requested = sizes.iter().fold(0u64, |total, (_, _, sz, _)| total.saturating_add(*sz));
     let available = available_space_kb().await.unwrap_or(0);
     if total_requested > available {
         let need_gb = (total_requested - available) / 1024 / 1024;
@@ -460,6 +466,23 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_size_without_a_unit_is_gigabytes_and_nonsense_is_refused() {
+        assert_eq!(dehumanize("40").unwrap(), 40 * 1024 * 1024);
+        assert_eq!(dehumanize("32").unwrap(), dehumanize("32G").unwrap());
+        assert_eq!(dehumanize("1.5").unwrap(), 1536 * 1024);
+        assert_eq!(dehumanize(" 40GB ").unwrap(), 40 * 1024 * 1024);
+        assert_eq!(dehumanize("512M").unwrap(), 512 * 1024);
+        assert_eq!(dehumanize("100k").unwrap(), 100);
+        assert_eq!(dehumanize("0").unwrap(), 0);
+        assert_eq!(dehumanize("").unwrap(), 0);
+        assert_eq!(dehumanize("0G").unwrap(), 0);
+        assert_eq!(dehumanize("65536").unwrap(), 65536 * 1024 * 1024);
+        for bad in ["nan", "inf", "-infG", "-1", "-4G", "abc", "G", "40X", "1e300G", "1e20", "34359738368"] {
+            assert!(dehumanize(bad).is_err(), "{bad} must not parse as a size");
+        }
+    }
 
     fn image(dir: &Path, name: &str, mib: u64) {
         std::fs::File::create(dir.join(name)).unwrap().set_len(mib * 1024 * 1024).unwrap();

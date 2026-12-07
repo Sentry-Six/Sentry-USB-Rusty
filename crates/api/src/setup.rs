@@ -1217,7 +1217,20 @@ pub async fn preflight(
     let mut breakdown = serde_json::Map::new();
     for key in SIZE_KEYS {
         let raw = body.get(*key).cloned().unwrap_or_default();
-        let kb = sentryusb_setup::disk_images::dehumanize(&raw).unwrap_or(0);
+        let kb = if raw.contains('%') {
+            0
+        } else {
+            match sentryusb_setup::disk_images::dehumanize(&raw) {
+                Ok(kb) => kb,
+                Err(_) => {
+                    return (StatusCode::OK, Json(serde_json::json!({
+                        "ok": false,
+                        "checked": true,
+                        "error": sentryusb_setup::disk_images::size_error(key, &raw),
+                    })));
+                }
+            }
+        };
         requested_kb = requested_kb.saturating_add(kb);
         breakdown.insert((*key).to_string(), serde_json::json!({
             "raw": raw,

@@ -125,6 +125,7 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     if !resuming {
         emitter.progress(&format!("Detected: {}", env.pi_model.display_name()));
     }
+    crate::verify::check_required_config(&env)?;
 
     // Pre-setup sanity checks — hardware model, XFS + reflink support,
     // required config vars, disk space. Deliberately does NOT include
@@ -623,6 +624,16 @@ async fn root_partition_sectors(root_dev: &str) -> Option<u64> {
     ).await.ok()?.trim().parse::<u64>().ok()
 }
 
+/// The extra root space INCREASE_ROOT_SIZE asks for, in whole GB; a value setup cannot read stops setup.
+fn root_headroom_gb(raw: Option<&str>) -> Result<u64> {
+    match raw.filter(|raw| !raw.trim().is_empty()) {
+        None => Ok(0),
+        Some(raw) => crate::disk_images::dehumanize(raw)
+            .map(|kb| kb.div_ceil(1024 * 1024))
+            .map_err(|_| crate::error::ConfigError(crate::disk_images::size_error("INCREASE_ROOT_SIZE", raw)).into()),
+    }
+}
+
 async fn check_root_shrink(env: &SetupEnv, emitter: &SetupEmitter) -> Result<bool> {
     // Mirror the verify_disk_space branch: the shrink exists solely to free
     // 8 GB on the SD for backingfiles+mutable. When DATA_DRIVE is set those
@@ -641,6 +652,7 @@ async fn check_root_shrink(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
         Some(d) => d.clone(),
         None => return Ok(false),
     };
+    let extra_gb = root_headroom_gb(env.config.get("INCREASE_ROOT_SIZE").map(String::as_str))?;
 
     let root_dev = sentryusb_shell::run(
         "bash", &["-c", "lsblk -dpno name \"$(findmnt -D -no SOURCE --target /)\""],
@@ -779,20 +791,6 @@ async fn check_root_shrink(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
         "bash", &["-c", "df --output=used -k / | tail -1 | tr -d ' '"],
     ).await?;
     let used_kb: u64 = used_output.trim().parse().unwrap_or(0);
-
-    // Honor INCREASE_ROOT_SIZE from sentryusb.conf / wizard advanced step.
-    // The wizard exposed this field but the shrink path was ignoring it,
-    // so users who asked for headroom (e.g. for extra apt packages) ended
-    // up with a root partition trimmed to the bare minimum. Round the
-    // requested bytes up to whole GB so we never give them less than they
-    // asked for.
-    let extra_gb: u64 = env
-        .config
-        .get("INCREASE_ROOT_SIZE")
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| crate::disk_images::dehumanize(s).ok())
-        .map(|kb_in_gb_units| kb_in_gb_units.div_ceil(1024 * 1024))
-        .unwrap_or(0);
 
     let target_gb = ((used_kb / 1024 / 1024) + 2 + extra_gb).max(6);
 
@@ -1453,5 +1451,22 @@ mod uas_quirk_tests {
             plan_uas_quirks(&cmdline, KNOWN),
             UasQuirkPlan::Skip(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod root_headroom_tests {
+    use super::root_headroom_gb;
+
+    #[test]
+    fn root_headroom_is_read_like_a_drive_size_and_nonsense_stops_setup() {
+        assert_eq!(root_headroom_gb(None).unwrap(), 0);
+        assert_eq!(root_headroom_gb(Some(" ")).unwrap(), 0);
+        assert_eq!(root_headroom_gb(Some("2")).unwrap(), 2);
+        assert_eq!(root_headroom_gb(Some("1536M")).unwrap(), 2);
+        for raw in ["50%", "34359738368", "lots"] {
+            let err = root_headroom_gb(Some(raw)).unwrap_err();
+            assert!(err.downcast_ref::<crate::error::ConfigError>().is_some(), "{raw}: {err:?}");
+        }
     }
 }
