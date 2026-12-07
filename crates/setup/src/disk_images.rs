@@ -426,29 +426,12 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     release_all_images().await;
 
     // Create/update each drive
-    let cam_changed = !image_matches(&sizes[0].3, sizes[0].2, wanted);
     for (name, label, size_kb, filename) in &sizes {
         if image_matches(filename, *size_kb, wanted) {
             continue;
         }
         emitter.progress(&format!("Recreating {} drive ({}K)...", name, size_kb));
         create_drive(name, label, *size_kb, use_exfat, emitter).await?;
-    }
-
-    // Clean up stale /mutable/TeslaCam symlinks when cam drive was
-    // changed/removed — those symlinks point into the old cam_disk and
-    // are dangling after the recreate. Snapshots are intentionally NOT
-    // touched: they live independently on backingfiles and represent
-    // the user's archived footage history. Wiping them on a CAM_SIZE
-    // change is the same "I changed a setting, why did I lose data"
-    // failure mode the partition wipe used to cause.
-    if sizes[0].2 == 0 || cam_changed {
-        if Path::new("/mutable/TeslaCam").is_dir() {
-            for dir in &["RecentClips", "SavedClips", "SentryClips", "TeslaTrackMode"] {
-                let _ = std::fs::remove_dir_all(format!("/mutable/TeslaCam/{}", dir));
-            }
-            let _ = std::fs::remove_file("/mutable/sentry_files_archived");
-        }
     }
 
     emitter.progress("Disk image creation complete.");
