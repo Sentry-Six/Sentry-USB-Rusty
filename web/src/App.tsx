@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route } from "react-router-dom"
 import { ProgressActivityIcon, WarningIcon } from "@/components/icons"
 import { AppShell } from "@/components/layout/AppShell"
 import { SetupWizard } from "@/components/setup/SetupWizard"
+import { DeviceSetupWizard } from "@/components/setup/DeviceSetupWizard"
 import { SetupProgress } from "@/components/setup/SetupProgress"
 import { AuthProvider, useAuth } from "@/hooks/useAuth"
 import { ErrorBoundary } from "@/components/ErrorBoundary"
@@ -73,6 +74,7 @@ function CrashScreen({ error }: { error: Error }) {
 function AppContent() {
   const [appState, setAppState] = useState<AppState>("loading")
   const [setupError, setSetupError] = useState<SetupErrorInfo | null>(null)
+  const [fixingSetup, setFixingSetup] = useState(false)
   // Boot ID when setup reported finished; the final reboot changes it.
   const finalBootIdRef = useRef<string | undefined>(undefined)
   const { state: authState, login } = useAuth()
@@ -186,7 +188,7 @@ function AppContent() {
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3">
             <button
-              onClick={() => { setSetupError(null); setAppState("setup") }}
+              onClick={() => { setSetupError(null); setFixingSetup(true); setAppState("setup") }}
               className="rounded-lg bg-blue-500/15 px-4 py-2 text-sm font-medium text-blue-400 transition-colors hover:bg-blue-500/25"
             >
               Open setup to fix
@@ -263,7 +265,9 @@ function AppContent() {
   if (appState === "setup") {
     return (
       <div className="min-h-screen bg-slate-950 p-4">
-        <SetupWizard onClose={() => setAppState("ready")} />
+        {fixingSetup
+          ? <DeviceSetupWizard onClose={() => setAppState("ready")} />
+          : <SetupWizard onClose={() => setAppState("ready")} />}
       </div>
     )
   }
