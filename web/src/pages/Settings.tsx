@@ -144,7 +144,7 @@ export default function Settings() {
   return (
     <SettingsShellContext.Provider value={shell}>
       {/* As tall as the window, so the pending bar rests at its bottom edge. */}
-      <div className="flex min-h-[calc(100dvh-5.5rem)] flex-col md:min-h-[calc(100dvh-3rem)]">
+      <div className="flex min-h-[calc(100dvh-6.5rem-var(--page-end,0px))] flex-col md:min-h-[calc(100dvh-3.5rem-var(--page-end,0px))]">
         {store.status === "error" && (
           <div role="alert" className="banner banner--error mb-3">
             <div className="banner-body"><div className="banner-title text-red-300">{store.loadError}</div></div>

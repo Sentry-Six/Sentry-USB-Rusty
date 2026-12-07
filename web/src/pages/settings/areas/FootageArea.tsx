@@ -44,7 +44,7 @@ export default function FootageArea() {
       <SettingsGroup title="Storage">
         <StorageSummary status={status} />
         <SettingsBlock id="repair-storage">
-          <div className="-mt-px border-t border-white/[0.06] p-2.5"><StorageRepairCard onRunSetup={runSetup} /></div>
+          <div className="settings-flat -mt-px border-t border-white/[0.06]"><StorageRepairCard onRunSetup={runSetup} /></div>
         </SettingsBlock>
       </SettingsGroup>
 

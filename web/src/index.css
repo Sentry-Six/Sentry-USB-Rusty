@@ -252,6 +252,15 @@ html[data-holiday] main[data-holiday-cards] {
     radial-gradient(ellipse 10px 4px at 50% 0, rgb(238 243 251 / 0.32) 55%, transparent 100%) 16px 0 / 25px 5px repeat-x,
     linear-gradient(rgb(238 243 251 / 0.3), transparent) 0 0 / 100% 2px no-repeat;
 }
+/* Room at the end of every page, so the last thing on it clears the snow
+   drift along the bottom of the window. */
+html[data-holiday] main[data-holiday-cards] { --page-end: 40px; }
+html[data-holiday] main[data-holiday-cards]::after {
+  content: "";
+  display: block;
+  flex: none;
+  height: var(--page-end);
+}
 @keyframes holiday-twinkle {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
@@ -313,6 +322,18 @@ code, pre, .font-mono {
   border: 1px solid #1e242f;
   border-radius: 14px;
   box-shadow: 0 2px 16px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+/* A card borrowed by Settings, drawn flat inside a group's box: the group
+   is already the card. Written to outrank both card styles above. */
+html .settings-flat .glass-card,
+html[data-style="liquid"] .settings-flat .glass-card {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .glass-card-hover:hover {
@@ -439,6 +460,12 @@ code, pre, .font-mono {
 /* Safe-area bottom padding for iOS notch devices */
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+/* A page of cards: room below the last card, plus the phone's safe area.
+   (.pb-safe alone replaces the page's own bottom padding with the safe
+   area, which is nothing on a desktop.) */
+.pb-page {
+  padding-bottom: calc(2rem + env(safe-area-inset-bottom, 0px));
 }
 
 /* ── Scrollbar styling ─────────────────────────────────────────── */

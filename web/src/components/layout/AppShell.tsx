@@ -110,7 +110,7 @@ export function AppShell() {
             {/* Bound card width on wide or zoomed-out viewports. The Viewer is
                 a video player, not a page of cards: it takes the whole window,
                 less whatever the connection banner needs while it is up. */}
-            <div className={cn("w-full pb-safe", fullBleed ? "mx-auto flex min-h-0 flex-1 flex-col p-2 md:p-3" : "max-w-[1280px] p-4 md:p-6")}>
+            <div className={cn("w-full", fullBleed ? "pb-safe mx-auto flex min-h-0 flex-1 flex-col p-2 md:p-3" : "pb-page max-w-[1280px] p-4 md:p-6")}>
               <ConnectionBanner />
               <Outlet />
             </div>

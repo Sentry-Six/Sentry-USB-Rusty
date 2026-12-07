@@ -76,7 +76,8 @@ export function BluetoothRows({ onTelemetryChange }: { onTelemetryChange?: (enab
           onChange={(next) => { void telemetry.set(next).then((ok) => { if (ok) setPairingKey((key) => key + 1) }) }} />
       </SettingRow>
       <SettingsBlock id="car-ble-pairing">
-        <div className="-mt-px border-t border-white/[0.06] p-2.5">
+        {/* The pairing card, drawn flat inside the group's box. */}
+        <div className="settings-flat -mt-px border-t border-white/[0.06]">
           <BlePairButton key={pairingKey} />
         </div>
       </SettingsBlock>
