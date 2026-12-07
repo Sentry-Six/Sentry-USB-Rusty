@@ -519,8 +519,18 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
     };
     let mut mounted = resolve_mount_source(&read_proc_mounts().await, BACKINGFILES).is_some();
 
+    // A listed mount isn't proof of health: XFS can shut a filesystem down
+    // (CRC / metadata errors) and leave it in /proc/mounts while every access
+    // fails. Treat that as corrupt; run_repair unmounts it before repairing.
+    let shut_down = mounted && backingfiles_shut_down().await;
+    if shut_down {
+        tracing::warn!("[storage-boot] /backingfiles is mounted but XFS has shut it down (I/O errors)");
+        mounted = false;
+    }
+
     // Mount retry: separates "corrupt" from "wasn't there when fstab ran".
-    if auto_enabled && repairable && !mounted {
+    // Pointless for a shut-down mount: it is still mounted, just unusable.
+    if auto_enabled && repairable && !mounted && !shut_down {
         if let Some(d) = &device {
             let r = run_capture(CMD_TIMEOUT, "mount", &[d.as_str(), BACKINGFILES]).await;
             if r.ok {
@@ -566,6 +576,31 @@ async fn boot_check(hub: sentryusb_ws::Hub, marker: &str) {
             );
             run_repair(hub, device, RepairMode::AutoBoot { force_allowed }, permit).await;
         }
+    }
+}
+
+/// True when an I/O error is what a shut-down or corrupt XFS returns:
+/// EIO (5) after a forced shutdown, EUCLEAN (117, "Structure needs
+/// cleaning") for detected metadata corruption.
+fn is_shutdown_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 117))
+}
+
+/// Probe the mounted `/backingfiles` with a directory read. A healthy XFS
+/// answers at once; one XFS has shut down fails with EIO. A probe that
+/// errors otherwise or hangs is not treated as corruption.
+async fn backingfiles_shut_down() -> bool {
+    let probe = tokio::task::spawn_blocking(|| {
+        let mut dir = std::fs::read_dir(BACKINGFILES)?;
+        dir.next().transpose().map(|_| ())
+    });
+    match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(Err(e))) => {
+            let shut = is_shutdown_error(&e);
+            tracing::info!("[storage-boot] /backingfiles probe failed: {e} (shut down: {shut})");
+            shut
+        }
+        _ => false,
     }
 }
 
@@ -1655,6 +1690,18 @@ tmpfs /run tmpfs rw 0 0";
         assert!(!is_xfs_error_line("XFS (sdb1): Metadata CRC error detected", dev));
         // Non-XFS lines are ignored.
         assert!(!is_xfs_error_line("EXT4-fs (sda1): error count", dev));
+    }
+
+    #[test]
+    fn shutdown_errors_are_eio_and_euclean_only() {
+        // EIO: XFS forced shutdown ("Shutting down filesystem").
+        assert!(is_shutdown_error(&std::io::Error::from_raw_os_error(5)));
+        // EUCLEAN: "Structure needs cleaning" (metadata corruption).
+        assert!(is_shutdown_error(&std::io::Error::from_raw_os_error(117)));
+        // ENOENT / EACCES are not corruption.
+        assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(2)));
+        assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(13)));
+        assert!(!is_shutdown_error(&std::io::Error::other("no os code")));
     }
 
     #[test]
