@@ -845,12 +845,15 @@ cat << EOF > /lib/systemd/system/sentryusb-archive.service
 [Unit]
 Description=SentryUSB archiveloop service
 DefaultDependencies=no
-After=mutable.mount backingfiles.mount
+After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
 Restart=always
+TimeoutStopSec=25
 
 [Install]
 WantedBy=backingfiles.mount

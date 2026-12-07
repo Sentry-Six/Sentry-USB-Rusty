@@ -2003,6 +2003,72 @@ Mechanism=none'
     return 0
 }
 
+# ── The archive loop stops at shutdown ──────────────────────────────────
+#
+# The archive service has no default dependencies (it starts early, so the
+# car gets its drives without waiting for the network), and systemd leaves
+# such a unit running at shutdown. A transfer in progress then keeps the
+# NFS or SMB share busy, the share cannot be unmounted before the network
+# goes down, and the final sync waits on the unreachable server until the
+# hardware watchdog resets the Pi two minutes later: every restart during an
+# archive, an update's included, took over two minutes.
+#
+# The unit now asks to be stopped at shutdown, before the shares are
+# unmounted, with a bounded stop. Same text as ARCHIVE_SERVICE in
+# crates/setup/src/system.rs. A unit someone has edited (another ExecStart)
+# is left alone.
+apply_archive_service_shutdown() {
+    local unit=${SENTRYUSB_ARCHIVE_UNIT:-/lib/systemd/system/sentryusb-archive.service}
+    local want='[Unit]
+Description=SentryUSB archiveloop service
+DefaultDependencies=no
+After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/bin/archiveloop
+Restart=always
+TimeoutStopSec=25
+
+[Install]
+WantedBy=backingfiles.mount'
+
+    [ -f "$unit" ] || { log "archive-shutdown: no archive service — skipping"; return 0; }
+    if [ "$(cat "$unit" 2>/dev/null)" = "$want" ]; then
+        log "archive-shutdown: unit already current"
+        return 0
+    fi
+    if ! grep -qx 'ExecStart=/bin/bash /root/bin/archiveloop' "$unit"; then
+        log "archive-shutdown: the archive service is not the standard one — leaving it alone"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    printf '%s\n' "$want" > "$unit.sentryusb-new" 2>/dev/null && mv -f "$unit.sentryusb-new" "$unit" 2>/dev/null || true
+    local written=no
+    [ "$(cat "$unit" 2>/dev/null)" = "$want" ] && written=yes
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ "$written" != yes ]; then
+        rm -f "$unit.sentryusb-new" 2>/dev/null || true
+        err "archive-shutdown: failed to write $unit (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    # The running loop keeps running; the new ordering applies to its stop.
+    systemctl daemon-reload 2>/dev/null || true
+    log "archive-shutdown: the archive loop now stops at shutdown, before its shares are unmounted"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -2029,6 +2095,7 @@ run_patch apply_snapshot_slot_pick_hardening
 run_patch apply_malloc_arena_cap
 run_patch apply_wifi_powersave_off
 run_patch apply_swap_off
+run_patch apply_archive_service_shutdown
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

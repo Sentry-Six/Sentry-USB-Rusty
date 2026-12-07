@@ -356,6 +356,10 @@ if [ -d "$TMPDIR/run" ]; then
   for f in "$TMPDIR"/run/*; do
     [ -f "$f" ] || continue
     name=$(basename "$f")
+    # A script that is already this one is left alone: replacing it gives a
+    # running archive loop a deleted file to hold, and root cannot be made
+    # read-only again while one exists.
+    if [ -x "/root/bin/$name" ] && cmp -s "$f" "/root/bin/$name"; then continue; fi
     staged=$(mktemp "/root/bin/.$name.XXXXXX")
     cp "$f" "$staged"
     chmod +x "$staged"
@@ -377,6 +381,7 @@ if [ -n "$ARCHIVE_SYSTEM" ]; then
     for f in "$TMPDIR/run/$subdir"/*; do
       [ -f "$f" ] || continue
       name=$(basename "$f")
+      if [ -x "/root/bin/$name" ] && cmp -s "$f" "/root/bin/$name"; then continue; fi
       staged=$(mktemp "/root/bin/.$name.XXXXXX")
       cp "$f" "$staged"
       chmod +x "$staged"
@@ -867,6 +872,17 @@ mod tests {
         let output = std::process::Command::new("bash").args(["-c", &harness]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(std::fs::read_to_string(bin.join("archiveloop")).unwrap(), "#!/bin/bash\n# from the update file\n");
+
+        // Run again, as the next start does: a script that is already
+        // current keeps its file, so a running archive loop holds nothing
+        // that was deleted.
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            let installed = std::fs::metadata(bin.join("archiveloop")).unwrap().ino();
+            let output = std::process::Command::new("bash").args(["-c", &harness]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(std::fs::metadata(bin.join("archiveloop")).unwrap().ino(), installed);
+        }
 
         // Once the migration has run, the kept source goes.
         sentryusb_api::update_file::remove_kept_sources(&opt);

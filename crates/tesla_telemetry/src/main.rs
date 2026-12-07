@@ -182,6 +182,36 @@ const RADIO_CONTENDED_BACKOFF: Duration = Duration::from_secs(5);
 /// to be aggressive — settings changes are infrequent.
 const DISABLED_POLL: Duration = Duration::from_secs(60);
 
+/// How long a stop request waits for the main loop to exit by itself
+/// before the stop guard ends the process.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Ends the process shortly after a stop request, whatever the main loop is
+/// doing. The loop answers SIGTERM only between ticks, and a tick can spend
+/// well over the service's 20 s stop limit on Bluetooth (the first one after
+/// a start scans, connects and polls everything; with bluetoothd stopping
+/// alongside it waits on timeouts). systemd then killed the process and the
+/// rest of the shutdown queued behind it. Runs on its own thread and
+/// runtime, so a tick that blocks the main one cannot starve it.
+fn spawn_stop_guard() {
+    let guard = || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else { return };
+        runtime.block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+            tokio::select! { _ = term.recv() => {} _ = int.recv() => {} }
+            tokio::time::sleep(STOP_GRACE).await;
+            warn!("still busy {}s after the stop request; releasing the radio and exiting", STOP_GRACE.as_secs());
+            // Only removes the lock when this process holds it.
+            let _ = lock::release(OWNER);
+            std::process::exit(0);
+        });
+    };
+    if let Err(e) = std::thread::Builder::new().name("stop-guard".into()).spawn(guard) {
+        warn!("could not start the stop guard: {e}");
+    }
+}
+
 /// True when the held gear is a fresh Drive, Reverse or Neutral reading.
 fn is_driving(shift: Option<&TimedReading<sample::ShiftState>>) -> bool {
     use sample::ShiftState::{Drive, Neutral, Reverse};
@@ -426,6 +456,9 @@ async fn main() -> Result<()> {
     let mut next_nudge_due_at: Option<Instant> = None;
     let mut nudge_retry_count: u32 = 0;
     let mut last_nudge_notification_at: Option<Instant> = None;
+
+    // A stop request must not wait out a tick in flight.
+    spawn_stop_guard();
 
     // SIGTERM handler — release the radio on shutdown so the iOS
     // GATT daemon can come back up cleanly.

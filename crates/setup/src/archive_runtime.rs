@@ -25,7 +25,38 @@ pub fn refresh(directory: &Path, system: ArchiveSystem) -> Result<()> {
     install(directory, &scripts(system))
 }
 
+/// The installed script already is this one: a regular, executable file with
+/// the same content.
+fn is_current(path: &Path, content: &str) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else { return false };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o755 {
+            return false;
+        }
+    }
+    fs::read(path).is_ok_and(|installed| installed == content.as_bytes())
+}
+
 fn install(directory: &Path, scripts: &[(&str, &str)]) -> Result<()> {
+    for (name, _) in scripts {
+        ensure!(!name.contains('/') && !name.starts_with('.'), "Invalid runtime script name");
+    }
+    // A script that is already current is left alone. Replacing it would
+    // give the running archive loop a deleted file to hold open, and the
+    // system drive cannot be made read-only again while one exists: after
+    // an update the same scripts are refreshed once more on the next start,
+    // with the loop already running.
+    let scripts: Vec<(&str, &str)> = scripts.iter().copied()
+        .filter(|(name, content)| !is_current(&directory.join(name), content))
+        .collect();
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let scripts = scripts.as_slice();
     fs::create_dir_all(directory)?;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let stage = directory.join(format!(".archive-runtime-{}-{nonce}", std::process::id()));
@@ -128,7 +159,33 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(fs::metadata(directory.join("archiveloop")).unwrap().permissions().mode() & 0o777, 0o755);
             }
+            // A second refresh of the same release replaces nothing: the
+            // running loop's file stays the installed one.
+            #[cfg(unix)] {
+                use std::os::unix::fs::MetadataExt;
+                let inodes = |directory: &Path| -> Vec<u64> {
+                    script_names(system).iter().map(|name| fs::metadata(directory.join(name)).unwrap().ino()).collect()
+                };
+                let before = inodes(&directory);
+                refresh(&directory, system).unwrap();
+                assert_eq!(inodes(&directory), before, "current scripts are not replaced");
+                // One changed script is replaced on its own.
+                fs::write(directory.join("waitforidle"), "edited").unwrap();
+                let edited = fs::metadata(directory.join("waitforidle")).unwrap().ino();
+                refresh(&directory, system).unwrap();
+                let after = inodes(&directory);
+                let names = script_names(system);
+                for (index, name) in names.iter().enumerate() {
+                    if *name == "waitforidle" {
+                        assert_ne!(after[index], edited, "the changed script is replaced");
+                    } else {
+                        assert_eq!(after[index], before[index], "{name} is left alone");
+                    }
+                }
+                assert_ne!(fs::read_to_string(directory.join("waitforidle")).unwrap(), "edited");
+            }
             refresh(&directory, system).unwrap();
+            assert_eq!(fs::read_dir(&directory).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with(".archive-runtime-")).count(), 0);
             fs::remove_dir_all(directory).unwrap();
         }
     }

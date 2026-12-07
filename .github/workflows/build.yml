@@ -377,6 +377,7 @@ jobs:
           bash test/wifi-watchdog.test.sh
           bash test/wifi-powersave.test.sh
           bash test/swap-off.test.sh
+          bash test/archive-service-shutdown.test.sh
           bash test/fstab-bind-nofail.test.sh
           bash test/cifs-compatibility.test.sh
           bash test/nfs-version.test.sh

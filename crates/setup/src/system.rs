@@ -454,23 +454,41 @@ fn sed_delete_line_matching<F: Fn(&str) -> bool>(path: &str, pred: F) -> Result<
     Ok(())
 }
 
-/// Installs the archiveloop systemd service.
-pub fn install_archive_service() -> Result<()> {
-    let service = r#"[Unit]
+/// The archiveloop service.
+///
+/// It starts early (no default dependencies), so the car gets its drives
+/// without waiting for the network. Without default dependencies systemd
+/// also leaves a unit running at shutdown, so the unit asks to be stopped
+/// itself (`Conflicts=`/`Before=shutdown.target`), and before the archive
+/// shares are unmounted (`After=` the mount units, which only orders the
+/// stop: the loop mounts them itself, so they are never part of the boot).
+/// Left running, a transfer keeps the share busy; it then cannot be
+/// unmounted before the network goes down, and the final sync waits on the
+/// unreachable server until the hardware watchdog resets the Pi two minutes
+/// later. The stop is bounded: the loop's exit trap releases keep-awake
+/// over Bluetooth, which must not hold up a restart.
+/// apply_archive_service_shutdown in setup/pi/apply-runtime-patches.sh
+/// writes the same text on units that are already set up.
+pub(crate) const ARCHIVE_SERVICE: &str = r#"[Unit]
 Description=SentryUSB archiveloop service
 DefaultDependencies=no
-After=mutable.mount backingfiles.mount
+After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
 Restart=always
+TimeoutStopSec=25
 
 [Install]
 WantedBy=backingfiles.mount
 "#;
 
-    std::fs::write("/lib/systemd/system/sentryusb-archive.service", service)?;
+/// Installs the archiveloop systemd service.
+pub fn install_archive_service() -> Result<()> {
+    std::fs::write("/lib/systemd/system/sentryusb-archive.service", ARCHIVE_SERVICE)?;
     Ok(())
 }
 
@@ -1051,5 +1069,28 @@ mod avahi_service_tests {
         assert!(xml.contains("<txt-record>suffix=EC92</txt-record>"));
         assert!(xml.contains("<type>_http._tcp</type>"));
         assert!(!xml.contains("@DEVICE_SUFFIX@"));
+    }
+}
+
+#[cfg(test)]
+mod archive_service_tests {
+    use super::ARCHIVE_SERVICE;
+
+    #[test]
+    fn the_archive_service_starts_early_and_stops_at_shutdown() {
+        let has = |line: &str| ARCHIVE_SERVICE.lines().any(|l| l == line);
+        // Early start: the car gets its drives without waiting for the network.
+        assert!(has("DefaultDependencies=no"));
+        assert!(has("WantedBy=backingfiles.mount"));
+        assert!(!ARCHIVE_SERVICE.contains("network"));
+        // Stopped at shutdown, before its shares are unmounted, within a bound.
+        assert!(has("Conflicts=shutdown.target") && has("Before=shutdown.target"));
+        assert!(has("After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount"));
+        assert!(has("TimeoutStopSec=25"));
+        // The after-update patch and the legacy setup script write the same unit.
+        let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
+        let legacy = include_str!("../../../setup/pi/configure.sh");
+        assert!(patch.contains(ARCHIVE_SERVICE.trim_end()), "apply-runtime-patches.sh has another unit text");
+        assert!(legacy.contains(ARCHIVE_SERVICE), "configure.sh has another unit text");
     }
 }
