@@ -25,3 +25,8 @@ export const WIZARD_DEFAULTS: SetupFormData = {
   // On unless the config turns it off, as the Pi reads it.
   [HOME_ASSISTANT_SETTING]: "true",
 }
+
+/** What the wizard starts from: a device's own settings when it has them, the defaults on a new one. */
+export function wizardStart(initialData?: SetupFormData): SetupFormData {
+  return initialData ? { ...initialData } : { ...WIZARD_DEFAULTS }
+}

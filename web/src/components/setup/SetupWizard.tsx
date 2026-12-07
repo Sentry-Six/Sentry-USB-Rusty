@@ -8,7 +8,7 @@ import {
 } from "@/components/icons"
 import { cn } from "@/lib/utils"
 import { applySetup } from "@/lib/setup/apply"
-import { WIZARD_DEFAULTS } from "@/lib/setup/defaults"
+import { wizardStart } from "@/lib/setup/defaults"
 import { detectDestructiveChanges, revertDestructiveChanges, type DestructiveChange } from "@/lib/setup/destructive"
 import type { SetupFormData } from "@/lib/setup/types"
 import { useSetupMonitor } from "@/lib/setup/useSetupMonitor"
@@ -72,9 +72,7 @@ export function SetupWizard({ initialData, initialStepId, onClose }: SetupWizard
     const requested = steps.findIndex((step) => step.id === initialStepId)
     return requested >= 0 ? requested : 0
   })
-  // Defaults for fields that appear pre-selected in the UI but may not exist
-  // in the config file yet. Without this, untouched defaults never get saved.
-  const [formData, setFormData] = useState<SetupFormData>({ ...WIZARD_DEFAULTS, ...(initialData ?? {}) })
+  const [formData, setFormData] = useState<SetupFormData>(() => wizardStart(initialData))
   // Mirror formData into a ref so handleApply can read the latest value
   // after forcing a blur on the active input — the blur-triggered
   // onChange schedules a setState, and the ref is updated post-render
