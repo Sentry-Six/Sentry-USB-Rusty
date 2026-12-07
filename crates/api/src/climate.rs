@@ -16,6 +16,13 @@ pub struct ClimateActionRequest {
     value: Option<f64>,
 }
 
+impl ClimateActionRequest {
+    /// For the Home Assistant command route, which sends the same actions.
+    pub(crate) fn new(action: &str, value: Option<f64>) -> Self {
+        Self { action: action.into(), value }
+    }
+}
+
 /// Map a request to its BLE verb. Setpoints match the verb parser: 15.0–28.0
 /// °C with at most one decimal place.
 fn climate_action_verb(req: &ClimateActionRequest) -> Result<String, String> {

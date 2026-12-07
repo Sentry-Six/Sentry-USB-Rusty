@@ -344,6 +344,7 @@ pub fn build_router(state: AppState) -> Router {
         // sign-in that issues the key, and the Settings page's list of
         // connections. The auth middleware gates `/api/integration/*`.
         .route(crate::integration::STATUS_PATH, get(crate::integration::status))
+        .route(crate::integration::control::COMMAND_PATH, post(crate::integration::control::command))
         .merge(crate::integration::routes());
 
     api.with_state(state)

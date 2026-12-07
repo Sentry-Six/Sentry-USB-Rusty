@@ -2,7 +2,7 @@
 
 Sentry USB can show up in [Home Assistant](https://www.home-assistant.io/) as a device with sensors for the car and the Pi: battery, charging, temperatures, tire pressures, archive state, storage and more. Home Assistant reads the Pi directly over your own network. Nothing goes through a cloud service.
 
-Home Assistant can only read. It can't see where the car is, it can't control the car or the Pi, and it has no access to your footage.
+Home Assistant can't see where the car is and has no access to your footage. It can only read, unless you allow it to control charging, climate or Sentry Mode: see [Controls](#controls).
 
 ## What you need
 
@@ -20,7 +20,7 @@ While it's off, the Pi turns Home Assistant's requests away, the entities in Hom
 
 ## Signing in
 
-What Home Assistant needs depends on whether your Pi has a web login (**Settings → Security & privacy → Web login**).
+What Home Assistant needs depends on whether your Pi has a web login (**Settings → Security & Privacy → Web login**).
 
 **With a web login:** Home Assistant asks for that username and password once, when you add the Pi.
 
@@ -48,11 +48,23 @@ About the Pi:
 - Number of snapshots
 - Installed version, and whether an update is available
 
-These are the values the Pi already has; reading them sends nothing to the car. Home Assistant shows distances, temperatures and tire pressures in the units you chose in **Settings → Display & units**.
+These are the values the Pi already has; reading them sends nothing to the car. Home Assistant shows distances, temperatures and tire pressures in the units you chose in **Settings → Display & Units**.
 
 The one thing Home Assistant can do besides read is **Check for updates**: it asks the Pi to look for a new release now, the same check as the button in Settings. It installs nothing. The result of the last check is kept across restarts.
 
 The car's location is not part of what the Pi offers to Home Assistant.
+
+## Controls
+
+With Sentry USB v2026.50.4 or newer, Home Assistant can also change a few things on the car. Each group is off until you turn it on in **Settings → Integrations → Home Assistant**:
+
+- **Control charging**: set the charge limit (50 to 100%) and the charging current, start and stop charging, open and close the charge port.
+- **Control climate**: turn climate on or off, set the temperature (15 to 28 °C).
+- **Control Sentry Mode**: turn Sentry Mode on or off.
+
+The commands go to the car over Bluetooth, the same way as the buttons on the Dashboard, so the car has to be in range of the Pi. A sleeping car is woken first, which can take up to half a minute. Starting and stopping a charge, and changing the current, need the car awake with the cable connected.
+
+Turning a switch off takes effect at once: the entities in Home Assistant go away at its next refresh, and a command sent anyway is refused. Home Assistant can't lock or unlock the car.
 
 ## Connections and Revoke
 

@@ -401,6 +401,11 @@ fn a_key_reads_and_may_ask_for_an_update_check_and_nothing_else() {
         assert!(!key_may(&method, CHECK_UPDATE_PATH), "{method}");
     }
     assert!(!key_may(&Method::POST, "/api/integration/v1/check-update/"));
+    // A car command may be sent; whether it runs is the owner's permission.
+    assert!(key_may(&Method::POST, control::COMMAND_PATH));
+    for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+        assert!(!key_may(&method, control::COMMAND_PATH), "{method}");
+    }
 }
 
 #[tokio::test]

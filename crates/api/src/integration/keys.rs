@@ -332,6 +332,25 @@ impl KeyStore {
         connections
     }
 
+    /// Removes the connection that holds `presented`, the key itself. For a
+    /// Home Assistant that signs in again: its new key takes the old one's
+    /// place instead of being listed beside it. False when no connection
+    /// holds that key.
+    pub fn revoke_key(&self, presented: &str, now: i64) -> bool {
+        let mut state = self.ready();
+        if !state.loaded || !presented.starts_with(KEY_PREFIX) {
+            return false;
+        }
+        let hash = hash_hex(presented);
+        let before = state.stored.keys.len();
+        state.stored.keys.retain(|key| !same_bytes(hash.as_bytes(), key.hash.as_bytes()));
+        if state.stored.keys.len() == before {
+            return false;
+        }
+        self.save(&mut state, now);
+        true
+    }
+
     /// Removes one connection. False when there is none with that id.
     pub fn revoke(&self, id: &str, now: i64) -> bool {
         let mut state = self.ready();
@@ -399,6 +418,23 @@ mod tests {
         assert!(store.revoke(&listed[0].id, 300));
         assert_eq!(store.verify(&key, 400), Verdict::Invalid);
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn signing_in_again_can_replace_the_key_it_held() {
+        let store = KeyStore::in_memory(Some(("scott", "pw")));
+        let old = store.create("Home Assistant", 100).unwrap();
+        let other = store.create("Home Assistant", 110).unwrap();
+        let new = store.create("Home Assistant", 200).unwrap();
+        assert!(store.revoke_key(&old, 200));
+        assert_eq!(store.verify(&old, 201), Verdict::Invalid);
+        assert_eq!(store.verify(&other, 201), Verdict::Valid);
+        assert_eq!(store.verify(&new, 201), Verdict::Valid);
+        assert_eq!(store.list().len(), 2);
+        // A key nobody holds, or text that is not a key, removes nothing.
+        assert!(!store.revoke_key(&old, 202));
+        assert!(!store.revoke_key("not-a-key", 202));
+        assert_eq!(store.list().len(), 2);
     }
 
     #[test]

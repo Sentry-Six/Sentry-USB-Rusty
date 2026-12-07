@@ -1004,6 +1004,18 @@ pub struct ChargingActionRequest {
     value: Option<i64>,
 }
 
+/// Drops the cached charging values after a command that changes them.
+pub(crate) fn invalidate_latest_charge() {
+    LATEST_CHARGE_CACHE.clear();
+}
+
+impl ChargingActionRequest {
+    /// For the Home Assistant command route, which sends the same actions.
+    pub(crate) fn new(action: &str, value: Option<i64>) -> Self {
+        Self { action: action.into(), value }
+    }
+}
+
 fn charging_action_verb(
     req: &ChargingActionRequest,
     max_charging_amps: Option<i64>,

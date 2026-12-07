@@ -40,7 +40,7 @@ test("the Security step has one Home Assistant toggle, on by default, with a pla
   render(step({}), (document) => {
     assert.equal(toggle(document).checked, true)
     assert.ok(document.body.textContent?.includes(HOME_ASSISTANT_HINT))
-    assert.match(HOME_ASSISTANT_HINT, /can't see the car's location or control anything/)
+    assert.match(HOME_ASSISTANT_HINT, /can't see the car's location, and it can't control the car unless you allow it/)
     assert.doesNotMatch(document.body.textContent ?? "", /MQTT|broker|announc/i)
   })
   render(step({ HOME_ASSISTANT_ENABLED: "true" }), (document) => assert.equal(toggle(document).checked, true))

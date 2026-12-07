@@ -11,12 +11,17 @@
 //!   release now, as the button in Settings does. Same key. It is the one
 //!   thing a key may do besides read, and it changes nothing on the Pi.
 //!
+//! - `POST /api/integration/v1/command`: a car command; see [`control`].
+//!   Same key, and only what the owner allowed in Settings > Integrations.
+//!
 //! `HOME_ASSISTANT_ENABLED=false` in sentryusb.conf turns all of it off:
 //! every route under `/api/integration/` then answers 404.
 //!
+//! - [`control`]: the car commands and their permissions.
 //! - [`reading`]: the status values, this Pi's id and the status JSON.
 //! - [`keys`]: the access keys.
 
+pub mod control;
 pub mod keys;
 pub mod reading;
 
@@ -160,9 +165,11 @@ pub(crate) async fn gate(auth: &AuthState, req: Request, next: Next) -> Response
     }
 }
 
-/// What an access key is good for: reading, and asking for an update check.
+/// What an access key is good for: reading, asking for an update check, and
+/// sending a car command (which the owner's permissions then allow or not).
 fn key_may(method: &Method, path: &str) -> bool {
-    matches!(*method, Method::GET | Method::HEAD) || (*method == Method::POST && path == CHECK_UPDATE_PATH)
+    matches!(*method, Method::GET | Method::HEAD)
+        || (*method == Method::POST && (path == CHECK_UPDATE_PATH || path == control::COMMAND_PATH))
 }
 
 /// What never changes while the daemon runs: this Pi's id and board model.
@@ -244,12 +251,16 @@ pub struct PairRequest {
     password: String,
     #[serde(default)]
     client_name: Option<String>,
+    /// The access key this client held until now, when it signs in again.
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 /// POST /api/integration/v1/pair
 ///
-/// Body: `{"username": …, "password": …, "client_name": …}` (the name is
-/// optional). Checks the web login exactly as the login page does, lockout
+/// Body: `{"username": …, "password": …, "client_name": …, "replaces": …}`
+/// (the name is optional; `replaces` is the key a client signing in again
+/// held before, which the new key then takes the place of). Checks the web login exactly as the login page does, lockout
 /// included, and answers `{"access_key": …}`: a new read-only key for
 /// `/api/integration/*`, shown this once. Neither the password nor the key
 /// is logged.
@@ -274,7 +285,8 @@ pub async fn pair(
     let Some(key) = auth.integration().keys().create(&name, unix_now()) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, NOT_READY);
     };
-    info!("[integration] {:?} signed in from {}", name, ip);
+    let replaced = request.replaces.as_deref().is_some_and(|old| auth.integration().keys().revoke_key(old, unix_now()));
+    info!("[integration] {:?} signed in from {}{}", name, ip, if replaced { ", replacing its earlier key" } else { "" });
     let mut response = Json(json!({ "access_key": key })).into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     response

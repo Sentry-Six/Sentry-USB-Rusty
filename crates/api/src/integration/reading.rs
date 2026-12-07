@@ -56,6 +56,14 @@ pub struct Snapshot {
     pub charger_power_kw: Option<f64>,
     pub inside_temp_c: Option<f64>,
     pub outside_temp_c: Option<f64>,
+    pub sentry_mode: Option<bool>,
+    pub charge_port_open: Option<bool>,
+    /// The charging current the car is set to, and the most it allows.
+    pub charging_amps: Option<i64>,
+    pub max_charging_amps: Option<i64>,
+    pub climate_on: Option<bool>,
+    /// The driver's temperature setting.
+    pub climate_target_c: Option<f64>,
     /// Front left, front right, rear left, rear right.
     pub tire_pressure_psi: [Option<f64>; 4],
     pub odometer_miles: Option<f64>,
@@ -115,6 +123,8 @@ pub struct Reading {
     /// The running version, e.g. `v2026.49.4`.
     pub version: String,
     pub units: Units,
+    /// What Home Assistant may change on the car.
+    pub controls: super::control::Controls,
     pub snapshot: Snapshot,
 }
 
@@ -173,11 +183,11 @@ pub fn host_name() -> Option<String> {
 
 /// Reads the daemon's cached values. Nothing here talks to the car.
 pub async fn collect(state: AppState) -> Reading {
-    let (car, pi, units) = tokio::task::spawn_blocking(|| {
-        let units = sentryusb_config::parse_file(sentryusb_config::find_config_path())
-            .map(|(active, _)| Units::from_config(&active))
+    let (car, pi, units, controls) = tokio::task::spawn_blocking(|| {
+        let (units, controls) = sentryusb_config::parse_file(sentryusb_config::find_config_path())
+            .map(|(active, _)| (Units::from_config(&active), super::control::Controls::from_config(&active)))
             .unwrap_or_default();
-        (crate::ble::is_ble_enabled(), PiValues::read(), units)
+        (crate::ble::is_ble_enabled(), PiValues::read(), units, controls)
     })
     .await
     .unwrap_or_default();
@@ -190,7 +200,7 @@ pub async fn collect(state: AppState) -> Reading {
     }
     let version = pi.version.clone();
     pi.fill(&mut snapshot);
-    Reading { car, version, units, snapshot }
+    Reading { car, version, units, controls, snapshot }
 }
 
 /// Copies the car values out of the responses the dashboard reads:
@@ -202,6 +212,13 @@ fn fill_car(snapshot: &mut Snapshot, sample: &Value, charge: &Value, bluetooth: 
     snapshot.charging_state = sample["charging_state"].as_str().map(str::to_owned);
     snapshot.inside_temp_c = number(&sample["interior_temp_c"]);
     snapshot.outside_temp_c = number(&sample["exterior_temp_c"]);
+    snapshot.sentry_mode = match sample["sentry_mode"].as_str().map(str::trim) {
+        Some("On") => Some(true),
+        Some("Off") => Some(false),
+        _ => None,
+    };
+    snapshot.climate_on = sample["hvac_on"].as_bool();
+    snapshot.climate_target_c = number(&sample["driver_temp_setting_c"]);
     snapshot.tire_pressure_psi =
         ["tire_fl_psi", "tire_fr_psi", "tire_rl_psi", "tire_rr_psi"].map(|field| number(&sample[field]));
     snapshot.odometer_miles = number(&sample["odometer_mi"]);
@@ -211,6 +228,9 @@ fn fill_car(snapshot: &mut Snapshot, sample: &Value, charge: &Value, bluetooth: 
     snapshot.charge_limit_percent = charge["limitSoc"].as_i64();
     snapshot.range_miles = number(&charge["rangeMi"]);
     snapshot.charger_power_kw = number(&charge["powerKw"]);
+    snapshot.charge_port_open = charge["chargePortOpen"].as_bool();
+    snapshot.charging_amps = charge["chargingAmps"].as_i64();
+    snapshot.max_charging_amps = charge["maxChargingAmps"].as_i64();
 
     // Up while authenticated replies from the car are arriving; off when it
     // is asleep, out of range, paused for an archive, or needs pairing again.
@@ -302,6 +322,7 @@ pub fn status_json(id: &str, reading: &Reading, now: DateTime<Utc>) -> Value {
         "version": text(Some(&reading.version)),
         "updated_at": now.to_rfc3339_opts(SecondsFormat::Secs, true),
         "units": reading.units.json(),
+        "controls": reading.controls.json(),
         "car": {
             "enabled": reading.car,
             "battery_level": rounded(snapshot.battery_percent, 0),
@@ -311,6 +332,12 @@ pub fn status_json(id: &str, reading: &Reading, now: DateTime<Utc>) -> Value {
             "charger_power_kw": rounded(snapshot.charger_power_kw, 1),
             "inside_temp_c": rounded(snapshot.inside_temp_c, 1),
             "outside_temp_c": rounded(snapshot.outside_temp_c, 1),
+            "sentry_mode": snapshot.sentry_mode,
+            "charge_port_open": snapshot.charge_port_open,
+            "charging_amps": snapshot.charging_amps,
+            "max_charging_amps": snapshot.max_charging_amps,
+            "climate_on": snapshot.climate_on,
+            "climate_target_temp_c": rounded(snapshot.climate_target_c, 1),
             "tire_pressure_fl_bar": bar(front_left),
             "tire_pressure_fr_bar": bar(front_right),
             "tire_pressure_rl_bar": bar(rear_left),
@@ -346,7 +373,14 @@ mod tests {
             car: true,
             version: "v2026.49.4".into(),
             units: Units { fahrenheit: false, miles: true, psi: true },
+            controls: crate::integration::control::Controls { charging: true, climate: false, sentry: false },
             snapshot: Snapshot {
+                sentry_mode: Some(true),
+                charge_port_open: Some(true),
+                charging_amps: Some(16),
+                max_charging_amps: Some(32),
+                climate_on: Some(false),
+                climate_target_c: Some(21.04),
                 battery_percent: Some(71.96),
                 charging_state: Some("Charging".into()),
                 charge_limit_percent: Some(80),
@@ -413,10 +447,13 @@ mod tests {
     #[test]
     fn the_status_has_the_contract_shape_with_or_without_values() {
         let expected = [
-            "car.battery_level", "car.bluetooth_connected", "car.charge_limit", "car.charger_power_kw",
-            "car.charging_state", "car.data_updated_at", "car.enabled", "car.inside_temp_c",
-            "car.odometer_km", "car.outside_temp_c", "car.range_km", "car.tire_pressure_fl_bar",
+            "car.battery_level", "car.bluetooth_connected", "car.charge_limit", "car.charge_port_open",
+            "car.charger_power_kw", "car.charging_amps",
+            "car.charging_state", "car.climate_on", "car.climate_target_temp_c",
+            "car.data_updated_at", "car.enabled", "car.inside_temp_c", "car.max_charging_amps",
+            "car.odometer_km", "car.outside_temp_c", "car.range_km", "car.sentry_mode", "car.tire_pressure_fl_bar",
             "car.tire_pressure_fr_bar", "car.tire_pressure_rl_bar", "car.tire_pressure_rr_bar",
+            "controls.charging", "controls.climate", "controls.sentry",
             "id",
             "pi.archive_state", "pi.last_archive_at", "pi.latest_version", "pi.snapshot_count",
             "pi.storage_free_gb", "pi.storage_used_percent", "pi.update_available",
@@ -437,6 +474,7 @@ mod tests {
                 "version": "v2026.49.4",
                 "updated_at": "2026-12-05T10:11:00Z",
                 "units": { "temperature": "c", "distance": "mi", "pressure": "psi" },
+                "controls": { "charging": true, "climate": false, "sentry": false },
                 "car": {
                     "enabled": true,
                     "battery_level": 72,
@@ -446,6 +484,12 @@ mod tests {
                     "charger_power_kw": 11.0,
                     "inside_temp_c": 21.4,
                     "outside_temp_c": -3.0,
+                    "sentry_mode": true,
+                    "charge_port_open": true,
+                    "charging_amps": 16,
+                    "max_charging_amps": 32,
+                    "climate_on": false,
+                    "climate_target_temp_c": 21.0,
                     "tire_pressure_fl_bar": 2.9,
                     "tire_pressure_fr_bar": 2.86,
                     "tire_pressure_rl_bar": 2.76,
@@ -530,6 +574,7 @@ mod tests {
             "0123456789",
             &Reading {
                 car: true,
+                controls: Default::default(),
                 version: "  ".into(),
                 units: Units::default(),
                 snapshot: Snapshot {
@@ -617,7 +662,7 @@ mod tests {
         sample["location_name"] = json!("1600 Amphitheatre Parkway");
         let mut snapshot = Snapshot::default();
         fill_car(&mut snapshot, &sample, &charge, &bluetooth);
-        let reading = Reading { car: true, version: "v2026.49.4".into(), units: Units::default(), snapshot };
+        let reading = Reading { car: true, version: "v2026.49.4".into(), units: Units::default(), controls: Default::default(), snapshot };
         let status = status_json("0123456789", &reading, now()).to_string();
         for private in ["37.4219", "122.084", "Amphitheatre", "Home", "at_home", "location"] {
             assert!(!status.contains(private), "{private} was reported");

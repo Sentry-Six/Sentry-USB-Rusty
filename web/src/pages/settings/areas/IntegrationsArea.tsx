@@ -11,6 +11,10 @@ function featureOn(value: unknown): boolean {
 export default function IntegrationsArea() {
   const homeAssistant = useSetting("HOME_ASSISTANT_ENABLED")
   const haOn = homeAssistantEnabled({ HOME_ASSISTANT_ENABLED: homeAssistant.value })
+  // What Home Assistant may change on the car: nothing until turned on.
+  const charging = useSetting("HOME_ASSISTANT_CONTROL_CHARGING")
+  const climate = useSetting("HOME_ASSISTANT_CONTROL_CLIMATE")
+  const sentry = useSetting("HOME_ASSISTANT_CONTROL_SENTRY")
   const wraps = usePref("community_wraps_enabled")
   const chimes = usePref("community_chimes_enabled")
   const wrapsOn = featureOn(wraps.value)
@@ -20,10 +24,28 @@ export default function IntegrationsArea() {
     <>
       <SettingsGroup title="Home Assistant">
         <SettingRow id="home-assistant" settingKey="HOME_ASSISTANT_ENABLED" label="Let Home Assistant read this Sentry USB"
-          hint="It can't see the car's location or control anything.">
+          hint="It can't see the car's location.">
           <RowSwitch label="Let Home Assistant read this Sentry USB" checked={haOn} disabled={!homeAssistant.ready}
             onChange={(next) => homeAssistant.set(String(next))} />
         </SettingRow>
+        {haOn && homeAssistant.ready && (
+          <>
+            <SettingRow id="home-assistant-charging" settingKey="HOME_ASSISTANT_CONTROL_CHARGING" label="Control charging"
+              hint="Limit, current, port, start and stop">
+              <RowSwitch label="Control charging" checked={charging.value === "true"} disabled={!charging.ready}
+                onChange={(next) => charging.set(String(next))} />
+            </SettingRow>
+            <SettingRow id="home-assistant-climate" settingKey="HOME_ASSISTANT_CONTROL_CLIMATE" label="Control climate"
+              hint="On, off and temperature">
+              <RowSwitch label="Control climate" checked={climate.value === "true"} disabled={!climate.ready}
+                onChange={(next) => climate.set(String(next))} />
+            </SettingRow>
+            <SettingRow id="home-assistant-sentry" settingKey="HOME_ASSISTANT_CONTROL_SENTRY" label="Control Sentry Mode">
+              <RowSwitch label="Control Sentry Mode" checked={sentry.value === "true"} disabled={!sentry.ready}
+                onChange={(next) => sentry.set(String(next))} />
+            </SettingRow>
+          </>
+        )}
         {haOn && homeAssistant.ready && (
           <SettingRow id="home-assistant-connections">
             {/* Read again when the switch turns on. */}
