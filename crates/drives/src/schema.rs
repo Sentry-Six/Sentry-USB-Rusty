@@ -284,6 +284,20 @@ const ROUTE_OVERVIEW_META_INDEX: &str =
      ON routes(file, point_count, raw_park_count, raw_frame_count, source, \
                external_signature, gear_runs_blob, gear_states_blob)";
 
+/// Opening the store asks two things of every route: the newest
+/// `updated_at` (is the drive-list cache still valid?) and whether any row
+/// still waits for its summary numbers (`max_speed_mps IS NULL`). Both
+/// columns sit after the point BLOBs in the row, so without an index each
+/// question walks every row's overflow pages: 9 s apiece on a 43k-route,
+/// 900 MB library with the file cache warm, 20-50 s in total on a cold
+/// start, during which the web server is not yet listening.
+const ROUTE_UPDATED_AT_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_routes_updated_at ON routes(updated_at)";
+/// Holds only the rows still to be backfilled, so it is normally empty.
+const ROUTE_BACKFILL_PENDING_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_routes_backfill_pending \
+     ON routes(file) WHERE max_speed_mps IS NULL";
+
 /// TPMS rows are ~5% of `telemetry_samples` (7,977 of a 30-day window on
 /// a measured device), but `/api/telemetry/tire-history` had to walk the
 /// whole window to find them — 5.2s during an archive, holding one of
@@ -740,6 +754,32 @@ fn try_create_index(conn: &Connection, stmt: &str, name: &str) -> Result<()> {
     }
 }
 
+/// The covering index RouteSummary reads are answered from (see
+/// `db::ROUTE_SUMMARY_COLUMNS`). Rebuilt when the column list changes, so it
+/// keeps covering the read. Never fatal: without it the reads still work,
+/// only slowly, and the next start tries again.
+fn ensure_route_summary_index(conn: &Connection) {
+    const NAME: &str = "idx_routes_summary";
+    let wanted = format!("CREATE INDEX {NAME} ON routes({})", crate::db::ROUTE_SUMMARY_COLUMNS);
+    let existing: Option<String> = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE type='index' AND name=?1", [NAME], |r| r.get(0))
+        .ok();
+    if existing.as_deref() == Some(wanted.as_str()) {
+        return;
+    }
+    if existing.is_some() {
+        if let Err(e) = conn.execute(&format!("DROP INDEX IF EXISTS {NAME}"), []) {
+            tracing::warn!("[drives] could not replace {NAME}: {e}");
+            return;
+        }
+    }
+    tracing::info!("[drives] Building {NAME} (once; can take tens of seconds on a large library)...");
+    match conn.execute(&wanted, []) {
+        Ok(_) => tracing::info!("[drives] {NAME} built"),
+        Err(e) => tracing::warn!("[drives] could not build {NAME}: {e}; drive lists stay slow until it can be built"),
+    }
+}
+
 pub fn migrate(conn: &Connection) -> Result<()> {
     for stmt in V1_SCHEMA {
         if is_index_ddl(stmt) {
@@ -902,6 +942,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         (CLOUD_ROUTE_ID_INDEX, "idx_routes_cloud_route_id"),
         (TELEMETRY_TIRE_INDEX, "idx_telemetry_tire_ts"),
         (ROUTE_OVERVIEW_META_INDEX, "idx_routes_overview_meta"),
+        (ROUTE_UPDATED_AT_INDEX, "idx_routes_updated_at"),
+        (ROUTE_BACKFILL_PENDING_INDEX, "idx_routes_backfill_pending"),
     ] {
         // Existence probe is for LOGGING only — never fail migration on
         // it. Treat an unreadable catalog as "unknown" and carry on; the
@@ -976,6 +1018,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             let _ = conn.execute(&bar_to_psi_sql("routes", col), []);
         }
     }
+
+    // Last, as it names columns the steps above add.
+    ensure_route_summary_index(conn);
 
     // schema_version handling:
     //   * first-ever migrate: seed to CURRENT_SCHEMA_VERSION.

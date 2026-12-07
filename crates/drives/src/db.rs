@@ -4615,6 +4615,28 @@ fn select_all_route_summaries(conn: &Connection) -> Result<Vec<RouteSummary>> {
     select_route_summaries_where(conn, "", &[])
 }
 
+/// Every column a RouteSummary is read from, in the order the row mapper
+/// takes them. schema.rs builds idx_routes_summary from this same list, so
+/// the summaries are answered from that index: most of these columns sit
+/// after the point BLOBs in the row, and reading them from the table walks
+/// every route's overflow pages (8-11 s on a 43k-route, 900 MB library; the
+/// wait before the first drive opens after a restart or an archive).
+pub(crate) const ROUTE_SUMMARY_COLUMNS: &str =
+    "file, date_dir, raw_park_count, raw_frame_count, gear_runs_blob, distance_m, \
+     max_speed_mps, avg_speed_mps, speed_sample_count, valid_point_count, fsd_engaged_ms, \
+     autosteer_engaged_ms, tacc_engaged_ms, fsd_distance_m, autosteer_distance_m, \
+     tacc_distance_m, assisted_distance_m, fsd_disengagements, fsd_accel_pushes, start_lat, \
+     start_lon, end_lat, end_lon, source, external_signature, battery_pct_start, \
+     battery_pct_end, interior_temp_min, interior_temp_max, exterior_temp_avg, \
+     hvac_runtime_s, tire_fl_psi, tire_fr_psi, tire_rl_psi, tire_rr_psi, odometer_mi_start, \
+     odometer_mi_end, location_name_start, location_name_end, fsd_pend_ms_end, \
+     park_ms_start, fsd_at_end, fsd_accel_pushes_early, ap_at_start, flag_runs_blob, \
+     sei_speed_abs_max, safety_hard_brake_ms, safety_hard_brake_events, \
+     safety_aggr_turn_ms, safety_aggr_turn_events, safety_speeding_ms, safety_moving_ms, \
+     safety_manual_moving_ms, safety_brake_any_ms, safety_turn_any_ms, ap_runs_blob, \
+     ap_at_end, safety_imu_moving_ms, safety_night_ms, safety_night_weighted_ms, \
+     safety_grace_ms_end, safety_grace_prefix_blob, cloud_route_id";
+
 /// Shared column list + row mapper for RouteSummary selects. `where_sql`
 /// is appended verbatim (empty for the full table); rows always come
 /// back ORDER BY file so subsets preserve the full query's relative
@@ -4625,32 +4647,7 @@ fn select_route_summaries_where(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<RouteSummary>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT file, date_dir, raw_park_count, raw_frame_count, gear_runs_blob,
-                distance_m, max_speed_mps, avg_speed_mps, speed_sample_count,
-                valid_point_count, fsd_engaged_ms, autosteer_engaged_ms,
-                tacc_engaged_ms, fsd_distance_m, autosteer_distance_m,
-                tacc_distance_m, assisted_distance_m,
-                fsd_disengagements, fsd_accel_pushes,
-                start_lat, start_lon, end_lat, end_lon,
-                source, external_signature,
-                battery_pct_start, battery_pct_end,
-                interior_temp_min, interior_temp_max, exterior_temp_avg,
-                hvac_runtime_s,
-                tire_fl_psi, tire_fr_psi, tire_rl_psi, tire_rr_psi,
-                odometer_mi_start, odometer_mi_end,
-                location_name_start, location_name_end,
-                fsd_pend_ms_end, park_ms_start, fsd_at_end, fsd_accel_pushes_early,
-                ap_at_start,
-                flag_runs_blob, sei_speed_abs_max,
-                safety_hard_brake_ms, safety_hard_brake_events,
-                safety_aggr_turn_ms, safety_aggr_turn_events,
-                safety_speeding_ms, safety_moving_ms, safety_manual_moving_ms,
-                safety_brake_any_ms, safety_turn_any_ms,
-                ap_runs_blob,
-                ap_at_end, safety_imu_moving_ms, safety_night_ms,
-                safety_night_weighted_ms, safety_grace_ms_end,
-                safety_grace_prefix_blob,
-                cloud_route_id
+        "SELECT {ROUTE_SUMMARY_COLUMNS}
          FROM routes
          {where_sql}
          ORDER BY file",
@@ -6813,6 +6810,38 @@ mod tests {
             stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
         });
         assert!(plan.iter().any(|p| p.contains("COVERING INDEX idx_routes_overview_meta")), "{plan:?}");
+    }
+
+    #[test]
+    fn the_questions_asked_at_open_are_answered_from_indexes() {
+        let store = DriveStore::open_memory().unwrap();
+        let plan = |sql: &str| -> String {
+            store.with_read_conn(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+            })
+        };
+        // Neither may walk the table: its rows carry the point BLOBs.
+        let newest = plan("SELECT COALESCE(MAX(updated_at), 0) FROM routes");
+        assert!(newest.contains("idx_routes_updated_at"), "{newest}");
+        let pending = plan("SELECT COUNT(*) FROM routes WHERE max_speed_mps IS NULL");
+        assert!(pending.contains("idx_routes_backfill_pending"), "{pending}");
+    }
+
+    #[test]
+    fn route_summaries_are_read_from_their_covering_index() {
+        let store = DriveStore::open_memory().unwrap();
+        let plan: String = store.with_read_conn(|c| {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN SELECT {ROUTE_SUMMARY_COLUMNS} FROM routes ORDER BY file")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+        });
+        assert!(plan.contains("COVERING INDEX idx_routes_summary"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "the index gives file order: {plan}");
+        // Opening again leaves the index as it is.
+        store.with_read_conn(|c| {
+            let before: String = c.query_row("SELECT sql FROM sqlite_master WHERE name='idx_routes_summary'", [], |r| r.get(0)).unwrap();
+            assert!(before.contains("safety_grace_prefix_blob") && before.contains("cloud_route_id"));
+        });
     }
 
     #[test]
