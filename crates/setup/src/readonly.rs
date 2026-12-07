@@ -455,27 +455,122 @@ Mechanism=none
 /// and root then cannot be made read-only again until the next restart.
 /// rpi-swap reads the file at boot. Returns whether the file was written.
 pub fn disable_os_swap() -> bool {
+    let memory_kb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|info| {
+            info.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap_or(u64::MAX);
     disable_os_swap_in(
         Path::new("/etc/rpi"),
         &[Path::new("/usr/lib/systemd/system-generators"), Path::new("/lib/systemd/system-generators")],
+        memory_kb,
     )
 }
 
-fn disable_os_swap_in(conf_dir: &Path, generator_dirs: &[&Path]) -> bool {
+/// On boards with 1 GB or less (Zero 2 W, Pi 3, the 1 GB Pi 4 and 5) swap is
+/// kept, but in compressed memory only: nothing on the system drive, so root
+/// can still be made read-only, and a burst of work has room before the
+/// kernel starts killing programs. The same text as apply_swap_off.
+const ZRAM_SWAP_DROPIN: &str = "# Managed by Sentry USB: swap in compressed memory only. A swap file on the
+# system drive would keep it from being made read-only again after a
+# settings save.
+[Main]
+Mechanism=zram
+";
+
+/// MemTotal, in kB, up to which swap in compressed memory is kept.
+const SMALL_MEMORY_KB: u64 = 1_200_000;
+
+fn disable_os_swap_in(conf_dir: &Path, generator_dirs: &[&Path], memory_kb: u64) -> bool {
     let installed = conf_dir.join("swap.conf").exists()
         || generator_dirs.iter().any(|dir| dir.join("rpi-swap-generator").exists());
     let dropin = conf_dir.join("swap.conf.d/90-sentryusb-no-swap.conf");
-    if !installed || std::fs::read_to_string(&dropin).is_ok_and(|current| current == NO_SWAP_DROPIN) {
+    let wanted = if memory_kb <= SMALL_MEMORY_KB { ZRAM_SWAP_DROPIN } else { NO_SWAP_DROPIN };
+    if !installed || std::fs::read_to_string(&dropin).is_ok_and(|current| current == wanted) {
         return false;
     }
     let _ = std::fs::create_dir_all(conf_dir.join("swap.conf.d"));
-    match std::fs::write(&dropin, NO_SWAP_DROPIN) {
+    match std::fs::write(&dropin, wanted) {
         Ok(()) => true,
         Err(e) => {
             info!("could not write {}: {}", dropin.display(), e);
             false
         }
     }
+}
+
+/// Deletes the swap file rpi-swap's earlier default left on the system
+/// drive, once nothing uses it. rpi-swap tries to delete it at every boot and
+/// fails, because root is read-only by then. A file still in use, as swap or
+/// behind a loop device, is left for apply_swap_file_removed in
+/// setup/pi/apply-runtime-patches.sh at the next update.
+pub fn remove_unused_swap_file() -> bool {
+    remove_unused_swap_file_in(Path::new("/var/swap"), Path::new("/proc/swaps"), Path::new("/sys/block"))
+}
+
+fn remove_unused_swap_file_in(swap_file: &Path, proc_swaps: &Path, sys_block: &Path) -> bool {
+    if !swap_file.is_file() {
+        return false;
+    }
+    let name = swap_file.to_string_lossy();
+    let is_swap = std::fs::read_to_string(proc_swaps)
+        .is_ok_and(|swaps| swaps.lines().any(|line| line.split_whitespace().next() == Some(&*name)));
+    let behind_loop = std::fs::read_dir(sys_block).is_ok_and(|devices| {
+        devices.flatten().any(|device| {
+            std::fs::read_to_string(device.path().join("loop/backing_file")).is_ok_and(|backing| backing.trim() == name)
+        })
+    });
+    !is_swap && !behind_loop && std::fs::remove_file(swap_file).is_ok()
+}
+
+/// Stock services that only cost boot time on a Sentry USB: registering
+/// extra program formats, and a bootloader firmware check that also installs
+/// whatever is waiting. The same list as apply_boot_services_off in
+/// setup/pi/apply-runtime-patches.sh.
+const UNUSED_BOOT_SERVICES: &[&str] = &["systemd-binfmt.service", "rpi-eeprom-update.service"];
+
+/// Turns off the stock boot services a Sentry USB has no use for. Returns
+/// what was turned off, for the setup log.
+pub fn disable_unused_boot_services() -> Vec<&'static str> {
+    disable_unused_boot_services_in(
+        Path::new("/etc/systemd/system"),
+        &[Path::new("/usr/lib/systemd/system"), Path::new("/lib/systemd/system")],
+        Path::new("/etc/cloud"),
+        Path::new("/var/lib/cloud"),
+    )
+}
+
+fn disable_unused_boot_services_in(
+    systemd_dir: &Path,
+    unit_dirs: &[&Path],
+    cloud_conf: &Path,
+    cloud_state: &Path,
+) -> Vec<&'static str> {
+    let mut turned_off = Vec::new();
+    for unit in UNUSED_BOOT_SERVICES {
+        let mask = systemd_dir.join(unit);
+        // Anything already at that path (a mask, or someone's own unit) stays.
+        if mask.symlink_metadata().is_ok() || !unit_dirs.iter().any(|dir| dir.join(unit).exists()) {
+            continue;
+        }
+        match std::os::unix::fs::symlink("/dev/null", &mask) {
+            Ok(()) => turned_off.push(*unit),
+            Err(e) => info!("could not mask {}: {}", unit, e),
+        }
+    }
+    // cloud-init applies the Wi-Fi and user that Raspberry Pi Imager set, on
+    // the first boot. After that it runs at every boot and fails, because its
+    // records are on the read-only system drive. Its own off switch is this
+    // file; it is only written once the first boot has finished.
+    let off_switch = cloud_conf.join("cloud-init.disabled");
+    if cloud_conf.is_dir() && !off_switch.exists() && cloud_state.join("instance/boot-finished").exists() {
+        match std::fs::write(&off_switch, "Turned off by Sentry USB once the first boot had finished.\n") {
+            Ok(()) => turned_off.push("cloud-init"),
+            Err(e) => info!("could not write {}: {}", off_switch.display(), e),
+        }
+    }
+    turned_off
 }
 
 pub async fn ensure_boot_rw() {
@@ -968,30 +1063,98 @@ mod tests {
         let dropin = conf.join("swap.conf.d/90-sentryusb-no-swap.conf");
 
         // No rpi-swap (older Raspberry Pi OS, Armbian): nothing is written.
-        assert!(!disable_os_swap_in(&conf, &[&generators]));
+        assert!(!disable_os_swap_in(&conf, &[&generators], 8_000_000));
         assert!(!conf.exists());
 
         std::fs::create_dir_all(&generators).unwrap();
         std::fs::write(generators.join("rpi-swap-generator"), "").unwrap();
-        assert!(disable_os_swap_in(&conf, &[&generators]));
+        assert!(disable_os_swap_in(&conf, &[&generators], 8_000_000));
         let written = std::fs::read_to_string(&dropin).unwrap();
         assert!(written.lines().any(|line| line == "[Main]"));
         assert!(written.lines().any(|line| line == "Mechanism=none"));
         // Already current: left alone.
-        assert!(!disable_os_swap_in(&conf, &[&generators]));
+        assert!(!disable_os_swap_in(&conf, &[&generators], 8_000_000));
 
         // The vendor config alone shows rpi-swap is installed, and another setting is replaced.
         std::fs::remove_dir_all(&generators).unwrap();
         std::fs::write(conf.join("swap.conf"), "").unwrap();
         std::fs::write(&dropin, "[Main]\nMechanism=zram+file\n").unwrap();
-        assert!(disable_os_swap_in(&conf, &[&generators]));
+        assert!(disable_os_swap_in(&conf, &[&generators], 8_000_000));
         assert_eq!(std::fs::read_to_string(&dropin).unwrap(), NO_SWAP_DROPIN);
 
-        // The after-update patch writes the same file.
+        // A board with 1 GB or less keeps swap, in compressed memory only.
+        assert!(disable_os_swap_in(&conf, &[&generators], 950_000));
+        assert_eq!(std::fs::read_to_string(&dropin).unwrap(), ZRAM_SWAP_DROPIN);
+        assert!(!disable_os_swap_in(&conf, &[&generators], 430_000));
+
+        // The after-update patch writes the same files.
         let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
-        for line in NO_SWAP_DROPIN.lines() {
+        for line in NO_SWAP_DROPIN.lines().chain(ZRAM_SWAP_DROPIN.lines()) {
             assert!(patch.contains(line), "the patch script is missing: {line}");
         }
+        assert!(patch.contains(&format!("-le {SMALL_MEMORY_KB} ")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_old_swap_file_is_removed_only_when_nothing_uses_it() {
+        let root = std::env::temp_dir().join(format!("sentryusb-swap-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (file, swaps, block) = (root.join("swap"), root.join("swaps"), root.join("block"));
+        std::fs::create_dir_all(block.join("loop0/loop")).unwrap();
+        let run = || remove_unused_swap_file_in(&file, &swaps, &block);
+
+        assert!(!run());
+        std::fs::write(&file, "x").unwrap();
+
+        // In use as swap, or behind a loop device: left alone.
+        std::fs::write(&swaps, format!("Filename Type\n{} file 1 0 -2\n", file.display())).unwrap();
+        assert!(!run());
+        std::fs::write(&swaps, "Filename Type\n/dev/zram0 partition 1 0 100\n").unwrap();
+        std::fs::write(block.join("loop0/loop/backing_file"), format!("{}\n", file.display())).unwrap();
+        assert!(!run());
+        assert!(file.exists());
+
+        std::fs::write(block.join("loop0/loop/backing_file"), "/other\n").unwrap();
+        assert!(run());
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unused_boot_services_are_turned_off_once() {
+        let root = std::env::temp_dir().join(format!("sentryusb-boot-services-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let systemd = root.join("etc-systemd");
+        let units = root.join("units");
+        let cloud_conf = root.join("cloud");
+        let cloud_state = root.join("cloud-state");
+        std::fs::create_dir_all(&systemd).unwrap();
+        std::fs::create_dir_all(&units).unwrap();
+        let run = || disable_unused_boot_services_in(&systemd, &[&units], &cloud_conf, &cloud_state);
+
+        // A board with none of them is left alone.
+        assert!(run().is_empty());
+        assert_eq!(std::fs::read_dir(&systemd).unwrap().count(), 0);
+
+        // Only installed services are masked; cloud-init waits for its first boot.
+        std::fs::write(units.join("systemd-binfmt.service"), "").unwrap();
+        std::fs::create_dir_all(&cloud_conf).unwrap();
+        assert_eq!(run(), vec!["systemd-binfmt.service"]);
+        assert_eq!(std::fs::read_link(systemd.join("systemd-binfmt.service")).unwrap(), Path::new("/dev/null"));
+        assert!(!systemd.join("rpi-eeprom-update.service").exists());
+        assert!(!cloud_conf.join("cloud-init.disabled").exists());
+
+        // After the first boot it is turned off, and someone's own unit stays.
+        std::fs::create_dir_all(cloud_state.join("instance")).unwrap();
+        std::fs::write(cloud_state.join("instance/boot-finished"), "").unwrap();
+        std::fs::write(units.join("rpi-eeprom-update.service"), "").unwrap();
+        std::fs::write(systemd.join("rpi-eeprom-update.service"), "[Unit]\n").unwrap();
+        assert_eq!(run(), vec!["cloud-init"]);
+        assert!(cloud_conf.join("cloud-init.disabled").exists());
+        assert_eq!(std::fs::read_to_string(systemd.join("rpi-eeprom-update.service")).unwrap(), "[Unit]\n");
+
+        assert!(run().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

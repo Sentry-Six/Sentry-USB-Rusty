@@ -239,14 +239,32 @@ apply_ble_adv_helper() {
     local tmpdir; tmpdir="$(mktemp -d)" || { warn "BLE adv: mktemp -d failed"; return 0; }
     local -a tmps dsts modes
     local i=0 spec rest dst mode url
+    # One curl for all the files, over one connection: eight separate calls
+    # took two to five seconds of every update, mostly in TLS handshakes.
+    # A curl without --parallel (before 7.66) falls back to one call each.
+    local -a fetch_args
     for spec in "${specs[@]}"; do
         url="${spec%%|*}"; rest="${spec#*|}"; dst="${rest%%|*}"; mode="${rest##*|}"
-        if ! curl -fsSL --max-time 15 "$url" -o "$tmpdir/$i" 2>/dev/null; then
-            warn "BLE adv: fetch failed for ${url##*/} — aborting BLE update (no partial apply)"
-            rm -rf "$tmpdir"; return 0
-        fi
+        fetch_args+=("$url" -o "$tmpdir/$i")
         tmps[i]="$tmpdir/$i"; dsts[i]="$dst"; modes[i]="$mode"; i=$((i+1))
     done
+    if ! curl -fsSL --max-time 20 --parallel --parallel-max 8 "${fetch_args[@]}" 2>/dev/null; then
+        for (( i = 0; i < ${#tmps[@]}; i++ )); do
+            url="${specs[i]%%|*}"
+            if ! curl -fsSL --max-time 15 "$url" -o "${tmps[i]}" 2>/dev/null; then
+                warn "BLE adv: fetch failed for ${url##*/} — aborting BLE update (no partial apply)"
+                rm -rf "$tmpdir"; return 0
+            fi
+        done
+    fi
+    # Every file must have arrived whole before anything is installed.
+    for (( i = 0; i < ${#tmps[@]}; i++ )); do
+        if [ ! -s "${tmps[i]}" ]; then
+            warn "BLE adv: fetch returned nothing for ${specs[i]%%|*} — aborting BLE update (no partial apply)"
+            rm -rf "$tmpdir"; return 0
+        fi
+    done
+    i=${#tmps[@]}
 
     # Atomic install: back up changed files / track new ones, and on ANY install
     # failure roll the whole set back (a mixed set would dark/dual-own on reboot).
@@ -1962,6 +1980,18 @@ apply_swap_off() {
 # keep it from being made read-only again after a settings save.
 [Main]
 Mechanism=none'
+    # Boards with 1 GB or less keep swap, in compressed memory only: nothing
+    # on the system drive, and a burst of work has room before the kernel
+    # starts killing programs.
+    local memory_kb
+    memory_kb=$(awk '/^MemTotal:/ {print $2; exit}' "${SENTRYUSB_MEMINFO:-/proc/meminfo}" 2>/dev/null)
+    if [ -n "$memory_kb" ] && [ "$memory_kb" -le 1200000 ] 2>/dev/null; then
+        want='# Managed by Sentry USB: swap in compressed memory only. A swap file on the
+# system drive would keep it from being made read-only again after a
+# settings save.
+[Main]
+Mechanism=zram'
+    fi
 
     local present=no dir
     [ -e "$conf_dir/swap.conf" ] && present=yes
@@ -1999,7 +2029,56 @@ Mechanism=none'
         err "swap-off: failed to write $dropin (read-only fs? check remountfs_rw)"
         return 1
     fi
-    log "swap-off: the operating system sets up no swap from the next restart"
+    log "swap-off: the operating system uses no swap file on the system drive from the next restart"
+    return 0
+}
+
+# ── The old swap file is removed ────────────────────────────────────────
+#
+# rpi-swap's earlier default left a swap file on the system drive (about as
+# large as the board's memory). With no swap file in use any more, rpi-swap
+# tries to delete it at every boot, and fails because root is read-only by
+# then: a failed unit on each boot and the space never comes back. Delete it
+# here, while root can be unlocked. A file still in use, as swap or behind
+# a loop device, is left for the next run.
+apply_swap_file_removed() {
+    local conf_dir=${SENTRYUSB_RPI_SWAP_DIR:-/etc/rpi}
+    local swap_file=${SENTRYUSB_SWAP_FILE:-/var/swap}
+    local proc_swaps=${SENTRYUSB_PROC_SWAPS:-/proc/swaps}
+    local sys_block=${SENTRYUSB_SYS_BLOCK:-/sys/block}
+
+    if [ ! -e "$conf_dir/swap.conf.d/90-sentryusb-no-swap.conf" ] || [ ! -f "$swap_file" ]; then
+        log "swap-file: nothing to remove"
+        return 0
+    fi
+    local backing
+    if grep -q "^$swap_file[[:space:]]" "$proc_swaps" 2>/dev/null; then
+        log "swap-file: $swap_file is still in use — left for the next run"
+        return 0
+    fi
+    for backing in "$sys_block"/loop*/loop/backing_file; do
+        [ -e "$backing" ] || continue
+        if [ "$(cat "$backing" 2>/dev/null)" = "$swap_file" ]; then
+            log "swap-file: $swap_file is still in use — left for the next run"
+            return 0
+        fi
+    done
+
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    rm -f "$swap_file" 2>/dev/null || true
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ -e "$swap_file" ]; then
+        err "swap-file: could not remove $swap_file (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "swap-file: removed the unused $swap_file"
     return 0
 }
 
@@ -2069,6 +2148,76 @@ WantedBy=backingfiles.mount'
     return 0
 }
 
+# ── Stock boot services with no use here ────────────────────────────────
+#
+# The old shell setup turned these off; the Rust setup did not, so units set
+# up since then run them at every boot:
+#   systemd-binfmt     registers extra program formats; nothing here uses them
+#   rpi-eeprom-update  checks the bootloader firmware and installs whatever
+#                      is waiting, at every boot
+#   cloud-init         applies the Wi-Fi and user that Raspberry Pi Imager
+#                      set, on the first boot; after that it runs at every
+#                      boot and fails, because its records are on the
+#                      read-only system drive
+# The first two are masked. cloud-init is turned off with its own off switch,
+# and only once its first boot has finished. Same list as
+# UNUSED_BOOT_SERVICES in crates/setup/src/readonly.rs. Takes effect from the
+# next restart.
+apply_boot_services_off() {
+    local systemd_dir=${SENTRYUSB_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit_dirs=${SENTRYUSB_UNIT_DIRS:-/usr/lib/systemd/system /lib/systemd/system}
+    local cloud_conf=${SENTRYUSB_CLOUD_CONF_DIR:-/etc/cloud}
+    local cloud_state=${SENTRYUSB_CLOUD_STATE_DIR:-/var/lib/cloud}
+
+    local todo="" unit dir installed
+    for unit in systemd-binfmt.service rpi-eeprom-update.service; do
+        # Anything already at that path (a mask, or someone's own unit) stays.
+        if [ -e "$systemd_dir/$unit" ] || [ -L "$systemd_dir/$unit" ]; then
+            continue
+        fi
+        installed=no
+        for dir in $unit_dirs; do
+            [ -e "$dir/$unit" ] && installed=yes
+        done
+        [ "$installed" = yes ] && todo="$todo $unit"
+    done
+    local cloud_off=no
+    if [ -d "$cloud_conf" ] && [ ! -e "$cloud_conf/cloud-init.disabled" ] \
+        && [ -e "$cloud_state/instance/boot-finished" ]; then
+        cloud_off=yes
+    fi
+    if [ -z "$todo" ] && [ "$cloud_off" = no ]; then
+        log "boot-services: nothing to turn off"
+        return 0
+    fi
+
+    # Root is read-only on a deployed unit: unlock, write, then lock back.
+    local ro_before=no
+    findmnt -no OPTIONS / 2>/dev/null | grep -qE '(^|,)ro(,|$)' && ro_before=yes
+    if [ "$ro_before" = yes ]; then
+        mount -o remount,rw / 2>/dev/null || true
+    fi
+    local failed=""
+    for unit in $todo; do
+        ln -s /dev/null "$systemd_dir/$unit" 2>/dev/null || failed="$failed $unit"
+    done
+    if [ "$cloud_off" = yes ]; then
+        echo "Turned off by Sentry USB once the first boot had finished." \
+            > "$cloud_conf/cloud-init.disabled" 2>/dev/null || failed="$failed cloud-init"
+        todo="$todo cloud-init"
+    fi
+    if [ "$ro_before" = yes ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+    fi
+    if [ -n "$failed" ]; then
+        err "boot-services: could not turn off$failed (read-only fs? check remountfs_rw)"
+        return 1
+    fi
+    log "boot-services: turned off from the next restart:$todo"
+    return 0
+}
+
 # The offline refresh comes first; then cap inode reserves to prevent data loss
 # on single-disk installs
 # running v3.20.0-v3.20.8, and the updater bounds this whole script
@@ -2095,7 +2244,9 @@ run_patch apply_snapshot_slot_pick_hardening
 run_patch apply_malloc_arena_cap
 run_patch apply_wifi_powersave_off
 run_patch apply_swap_off
+run_patch apply_swap_file_removed
 run_patch apply_archive_service_shutdown
+run_patch apply_boot_services_off
 
 # Future patches that must survive an OTA update get appended here. Each
 # one self-checks board / precondition / marker so the whole script stays

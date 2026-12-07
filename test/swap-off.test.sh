@@ -11,8 +11,11 @@ import re, sys
 source = open(sys.argv[1]).read()
 match = re.search(r'^apply_swap_off\(\) \{.*?^\}', source, re.M | re.S)
 assert match, 'apply_swap_off is missing'
+removal = re.search(r'^apply_swap_file_removed\(\) \{.*?^\}', source, re.M | re.S)
+assert removal, 'apply_swap_file_removed is missing'
+assert 'run_patch apply_swap_file_removed' in source, 'the removal is not in the run list'
 assert 'run_patch apply_swap_off' in source, 'the patch is not in the run list'
-open(sys.argv[2], 'w').write(match[0] + '\n')
+open(sys.argv[2], 'w').write(match[0] + '\n' + removal[0] + '\n')
 PY
 
 # Stub tools: record every call and pretend root is read-only.
@@ -39,6 +42,8 @@ source "$scratch/patch.sh"
 export SENTRYUSB_RPI_SWAP_DIR=$scratch/rpi
 export SENTRYUSB_GENERATOR_DIRS="$scratch/gen-a $scratch/gen-b"
 dropin=$SENTRYUSB_RPI_SWAP_DIR/swap.conf.d/90-sentryusb-no-swap.conf
+export SENTRYUSB_MEMINFO=$scratch/meminfo
+printf 'MemTotal:        8000000 kB\n' > "$SENTRYUSB_MEMINFO"
 
 # 1. A board without rpi-swap is left alone: nothing written, root untouched.
 apply_swap_off | grep -q 'not installed'
@@ -70,5 +75,33 @@ printf '[Main]\nMechanism=zram+file\n' > "$dropin"
 apply_swap_off >/dev/null
 grep -qx 'Mechanism=none' "$dropin"
 ! grep -q 'zram' "$dropin"
+
+# 5. A board with 1 GB or less keeps swap, in compressed memory only.
+printf 'MemTotal:         430000 kB\n' > "$SENTRYUSB_MEMINFO"
+apply_swap_off >/dev/null
+grep -qx 'Mechanism=zram' "$dropin"
+! grep -q 'Mechanism=none' "$dropin"
+apply_swap_off | grep -q 'already current'
+
+# 6. The old swap file is removed once nothing uses it, with root unlocked
+#    for it and locked again.
+export SENTRYUSB_SWAP_FILE=$scratch/var-swap
+export SENTRYUSB_PROC_SWAPS=$scratch/swaps
+export SENTRYUSB_SYS_BLOCK=$scratch/block
+mkdir -p "$SENTRYUSB_SYS_BLOCK/loop0/loop"
+apply_swap_file_removed | grep -q 'nothing to remove'
+: > "$SENTRYUSB_SWAP_FILE"
+printf 'Filename Type\n%s file 1 0 -2\n' "$SENTRYUSB_SWAP_FILE" > "$SENTRYUSB_PROC_SWAPS"
+apply_swap_file_removed | grep -q 'still in use'
+printf 'Filename Type\n/dev/zram0 partition 1 0 100\n' > "$SENTRYUSB_PROC_SWAPS"
+printf '%s\n' "$SENTRYUSB_SWAP_FILE" > "$SENTRYUSB_SYS_BLOCK/loop0/loop/backing_file"
+apply_swap_file_removed | grep -q 'still in use'
+[ -e "$SENTRYUSB_SWAP_FILE" ]
+printf '/other\n' > "$SENTRYUSB_SYS_BLOCK/loop0/loop/backing_file"
+: > "$calls"
+apply_swap_file_removed | grep -q 'removed the unused'
+[ ! -e "$SENTRYUSB_SWAP_FILE" ]
+[ "$(head -1 "$calls")" = 'mount -o remount,rw /' ]
+[ "$(tail -1 "$calls")" = 'mount -o remount,ro /' ]
 
 echo "swap off: ok"

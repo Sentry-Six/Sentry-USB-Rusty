@@ -295,7 +295,17 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // read-only again after a settings save. Done on every run, as
     // make_readonly returns early on a Pi that is already read-only.
     if crate::readonly::disable_os_swap() {
-        emitter.progress("Turned off the operating system's swap (takes effect after the restart).");
+        emitter.progress("Set the operating system's swap to use no file on the system drive (takes effect after the restart).");
+    }
+
+    if crate::readonly::remove_unused_swap_file() {
+        emitter.progress("Removed the unused swap file from the system drive.");
+    }
+
+    // Stock boot services with no use here; also done on every run.
+    let turned_off = crate::readonly::disable_unused_boot_services();
+    if !turned_off.is_empty() {
+        emitter.progress(&format!("Turned off unused boot services: {}.", turned_off.join(", ")));
     }
 
     // Read-only filesystem.
