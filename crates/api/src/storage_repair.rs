@@ -473,10 +473,102 @@ async fn finish_boot_notice(
 /// starts promptly after a corrupting power loss.
 const BOOT_CHECK_DELAY: Duration = Duration::from_secs(20);
 
-/// Spawn the boot-time storage check (see `boot_check`). Called once
-/// from the server binary's startup path.
+/// Interval between daily health checks of the mounted footage drive.
+const DAILY_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+const MSG_DAILY_SHUTDOWN: &str = "Daily storage check: XFS has shut down the footage drive (I/O errors), so the car can't record. Rebooting the Pi to run the automatic repair.";
+const MSG_DAILY_REPEAT: &str = "Daily storage check: XFS has shut down the footage drive again after a recent auto repair. Not retrying automatically. The drive may be failing: check its power and cable, then run Repair Storage manually.";
+
+/// Spawn the boot-time storage check (see `boot_check`), then the daily
+/// check (see `daily_check`). Called once from the server binary's startup
+/// path.
 pub fn spawn_boot_check(hub: sentryusb_ws::Hub) {
-    tokio::spawn(async move { boot_check(hub, AUTO_REPAIR_MARKER).await });
+    tokio::spawn(async move {
+        boot_check(hub, AUTO_REPAIR_MARKER).await;
+        loop {
+            tokio::time::sleep(DAILY_CHECK_INTERVAL).await;
+            daily_check(AUTO_REPAIR_MARKER).await;
+        }
+    });
+}
+
+/// What the daily check should do. Pure, like [`decide_boot_action`].
+#[derive(Debug, PartialEq, Eq)]
+enum DailyAction {
+    /// Feature off, not eligible, or healthy: do nothing.
+    Skip,
+    /// Shut down again after a recent auto repair: notify, never loop.
+    NotifyRepeatCorruption,
+    /// Shut down: reboot so the boot check repairs it.
+    Reboot,
+}
+
+fn decide_daily_action(
+    auto_enabled: bool,
+    repairable: bool,
+    shut_down: bool,
+    marker_present: bool,
+) -> DailyAction {
+    if !auto_enabled || !repairable || !shut_down {
+        return DailyAction::Skip;
+    }
+    if marker_present {
+        return DailyAction::NotifyRepeatCorruption;
+    }
+    DailyAction::Reboot
+}
+
+/// Daily health check for Pis that rarely reboot. The repair can't run
+/// while the server holds the drive database open on /backingfiles, so a
+/// shut-down drive is handed to the boot path: reboot, the database open
+/// fails, the server enters degraded mode and `boot_check` repairs it.
+/// The incident marker stops this from becoming a reboot loop.
+async fn daily_check(marker: &str) {
+    let prefs = crate::preferences::load_prefs();
+    let auto_enabled = crate::notification_center::bool_pref(&prefs, "storage_auto_repair", false);
+    if !auto_enabled {
+        return;
+    }
+    // A repair (manual or boot) is running or pending: leave it alone.
+    let Ok(permit) = REPAIR_LOCK.try_lock() else {
+        return;
+    };
+    if xfs_repair_running().await {
+        return;
+    }
+    if resolve_mount_source(&read_proc_mounts().await, BACKINGFILES).is_none() {
+        // Not mounted: the boot check or a manual repair owns this case.
+        return;
+    }
+    let shut_down = backingfiles_shut_down().await;
+    let repairable = match resolve_backing_device().await {
+        Some(d) => repair_eligibility(&d).await.is_ok(),
+        None => false,
+    };
+    match decide_daily_action(auto_enabled, repairable, shut_down, marker_exists(marker)) {
+        DailyAction::Skip => {
+            tracing::info!("[storage-daily] footage drive healthy (or not eligible); nothing to do");
+        }
+        DailyAction::NotifyRepeatCorruption => {
+            tracing::warn!("[storage-daily] drive shut down again after a recent auto repair; not rebooting");
+            finish_boot_notice(permit, notify_storage_repair(
+                MSG_DAILY_REPEAT,
+                "Drive corruption returned. Check power and cables, then run Repair Storage manually.",
+            )).await;
+        }
+        DailyAction::Reboot => {
+            tracing::warn!("[storage-daily] /backingfiles shut down by XFS; rebooting to auto repair");
+            notify_storage_repair(
+                MSG_DAILY_SHUTDOWN,
+                "Footage drive shut down. Rebooting to repair it.",
+            ).await;
+            let r = run_capture(CMD_TIMEOUT, "reboot", &[]).await;
+            if !r.ok {
+                tracing::error!("[storage-daily] reboot failed: {}", r.output);
+            }
+            drop(permit);
+        }
+    }
 }
 
 /// Boot-time auto repair for /backingfiles, gated by the
@@ -1702,6 +1794,20 @@ tmpfs /run tmpfs rw 0 0";
         assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(2)));
         assert!(!is_shutdown_error(&std::io::Error::from_raw_os_error(13)));
         assert!(!is_shutdown_error(&std::io::Error::other("no os code")));
+    }
+
+    #[test]
+    fn decide_daily_action_covers_all_branches() {
+        use DailyAction::*;
+        // Toggle off, not eligible, or healthy: never reboot.
+        assert_eq!(decide_daily_action(false, true, true, false), Skip);
+        assert_eq!(decide_daily_action(true, false, true, false), Skip);
+        assert_eq!(decide_daily_action(true, true, false, false), Skip);
+        assert_eq!(decide_daily_action(true, true, false, true), Skip);
+        // Shut down after a recent auto repair: notify, don't loop.
+        assert_eq!(decide_daily_action(true, true, true, true), NotifyRepeatCorruption);
+        // Shut down, first time: reboot so the boot check repairs it.
+        assert_eq!(decide_daily_action(true, true, true, false), Reboot);
     }
 
     #[test]
