@@ -1907,11 +1907,6 @@ https://github.com/reduxjs/reselect
 Copyright (c) 2015-2018 Reselect Contributors
 MIT: the standard text in "Standard licence texts: MIT", above.
 
-resolve-protobuf-schema (MIT)
-https://github.com/mafintosh/resolve-protobuf-schema
-Copyright (c) 2014 Mathias Buus
-MIT: the standard text in "Standard licence texts: MIT", above.
-
 rolldown (MIT)
 https://github.com/rolldown/rolldown
 --- rolldown: LICENSE ---
