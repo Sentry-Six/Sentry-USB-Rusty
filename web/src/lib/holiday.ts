@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react"
+import { readPreference } from "@/lib/preferences"
 
-/** The preference behind Settings > Display & units > Holiday theme. */
+/** The preference behind Settings > Display & Units > Holiday theme. */
 export const HOLIDAY_THEME_PREF = "holiday_theme"
 /** Sent by the preference store once a change to the preference is saved. */
 export const HOLIDAY_THEME_EVENT = "holiday-theme-changed"
@@ -25,10 +26,7 @@ const listeners = new Set<() => void>()
 
 async function readPref() {
   try {
-    const response = await fetch(`/api/config/preference?key=${HOLIDAY_THEME_PREF}`, { cache: "no-store" })
-    if (!response.ok) return
-    const data = await response.json() as { value?: unknown } | null
-    const next = holidayPrefOn(data?.value)
+    const next = holidayPrefOn(await readPreference(HOLIDAY_THEME_PREF))
     if (next === prefOn) return
     prefOn = next
     for (const listener of listeners) listener()

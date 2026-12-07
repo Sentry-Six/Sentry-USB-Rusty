@@ -9,6 +9,8 @@ export type { DateRange, DatePreset } from "@/lib/date-range"
 export type { DrivesFilteredStats }
 
 const PAGE_SIZE = 10
+/** How many rows the first preview request covers: about what fits on screen. */
+const FIRST_PREVIEW_BATCH = 5
 const pages = new Map<string, { value: DrivePage; at: number }>()
 const previews = new Map<string, { points: RouteOverview["points"]; status: "ready" | "unavailable" }>()
 export interface DrivesFilters { tag?: string; minDistanceMi?: number }
@@ -73,21 +75,46 @@ export function useDrivesList() {
     let cancelled = false
     let activeRequest: AbortController | undefined
     const loadPreviews = async () => {
-      // Render each row as soon as its preview arrives, in the displayed order.
-      for (const start of missing) {
-        if (cancelled) return
+      // Two requests for a page instead of one per row: the rows at the top
+      // first, so they fill at once, then the rest (the Pi takes at most 20
+      // per request). Each request costs a round trip over Wi-Fi, which is
+      // slow while an archive is uploading.
+      const batches = [missing.slice(0, FIRST_PREVIEW_BATCH)]
+      for (let at = FIRST_PREVIEW_BATCH; at < missing.length; at += 20) batches.push(missing.slice(at, at + 20))
+      const load = async (starts: string[]): Promise<boolean> => {
         const request = new AbortController()
         activeRequest = request
         try {
-          const routes = await fetchVisibleRoutePreviews([start], request.signal)
-          if (cancelled) return
-          previews.set(start, { points: routes.find((route) => route.startTime === start)?.points ?? [], status: "ready" })
+          const routes = await fetchVisibleRoutePreviews(starts, request.signal)
+          if (cancelled) return true
+          for (const start of starts) previews.set(start, { points: routes.find((route) => route.startTime === start)?.points ?? [], status: "ready" })
+          return true
         } catch {
-          if (cancelled) return
-          previews.set(start, { points: [], status: "unavailable" })
+          return cancelled
         }
+      }
+      const shown = () => {
         while (previews.size > 200) previews.delete(previews.keys().next().value!)
         setRouteVersion((version) => version + 1)
+      }
+      for (const batch of batches) {
+        if (cancelled) return
+        if (await load(batch)) {
+          if (cancelled) return
+          shown()
+          continue
+        }
+        // One route that cannot be read must not cost the others theirs:
+        // ask again row by row.
+        for (const start of batch) {
+          if (cancelled) return
+          if (batch.length === 1 || !(await load([start]))) {
+            if (cancelled) return
+            previews.set(start, { points: [], status: "unavailable" })
+          }
+          if (cancelled) return
+          shown()
+        }
       }
     }
     void loadPreviews()

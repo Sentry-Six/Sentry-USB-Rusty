@@ -151,14 +151,35 @@ pub struct DriveListQuery {
     tag: Option<String>, min_distance: Option<f64>, sort: Option<String>,
 }
 
+/// The drive list as read from its JSON, kept until the list changes. Each
+/// page request used to parse the whole list (about 2 MB for 1,500 drives)
+/// to return 25 of them.
+struct ParsedDriveList {
+    revision: String,
+    drives: Vec<sentryusb_drives::types::DriveSummary>,
+    tags: std::collections::BTreeSet<String>,
+}
+
+fn parsed_drive_list(revision: &str, json: &str) -> anyhow::Result<std::sync::Arc<ParsedDriveList>> {
+    static LAST: std::sync::Mutex<Option<std::sync::Arc<ParsedDriveList>>> = std::sync::Mutex::new(None);
+    if let Some(last) = LAST.lock().unwrap().as_ref() {
+        if last.revision == revision { return Ok(last.clone()); }
+    }
+    let drives: Vec<sentryusb_drives::types::DriveSummary> = serde_json::from_str(json)?;
+    let tags = drives.iter().flat_map(|drive| drive.tags.iter().cloned()).collect();
+    let parsed = std::sync::Arc::new(ParsedDriveList { revision: revision.to_string(), drives, tags });
+    *LAST.lock().unwrap() = Some(parsed.clone());
+    Ok(parsed)
+}
+
 fn drive_list_page(json: &str, query: &DriveListQuery) -> anyhow::Result<serde_json::Value> {
     use std::hash::{Hash, Hasher};
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
     json.hash(&mut fingerprint);
     let revision = format!("{:016x}",fingerprint.finish());
-    let all: Vec<sentryusb_drives::types::DriveSummary> = serde_json::from_str(json)?;
-    let tags: std::collections::BTreeSet<_> = all.iter().flat_map(|drive| drive.tags.iter().cloned()).collect();
-    let mut matching: Vec<_> = all.into_iter().filter(|drive| {
+    let parsed = parsed_drive_list(&revision, json)?;
+    let tags = &parsed.tags;
+    let mut matching: Vec<&sentryusb_drives::types::DriveSummary> = parsed.drives.iter().filter(|drive| {
         query.from.as_ref().is_none_or(|from| &drive.start_time >= from)
             && query.to.as_ref().is_none_or(|to| &drive.start_time < to)
             && query.tag.as_ref().is_none_or(|tag| drive.tags.contains(tag))
@@ -179,7 +200,7 @@ fn drive_list_page(json: &str, query: &DriveListQuery) -> anyhow::Result<serde_j
     }
     let total=matching.len(); let limit=query.limit.unwrap_or(10).clamp(1,100);
     let page=query.page.unwrap_or(1).max(1).min(total.div_ceil(limit).max(1));
-    let drives: Vec<_> = matching.into_iter().skip((page-1)*limit).take(limit).collect();
+    let drives: Vec<_> = matching.into_iter().skip((page-1)*limit).take(limit).cloned().collect();
     Ok(serde_json::json!({ "drives":drives, "tags":tags, "total":total, "page":page, "limit":limit, "revision":revision, "capabilities": { "additiveTags": true },
         "stats": { "count":total, "totalDistanceMi":mi, "totalDistanceKm":km, "totalDurationMs":duration,
             "fsdEngagedMs":fsd_ms, "fsdDistanceMi":fsd_mi, "fsdDistanceKm":fsd_km,

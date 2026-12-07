@@ -907,6 +907,51 @@ fn read_hostapd_profile(hostapd: &str, ap_interfaces: &str, interfaces: &str) ->
     bail!("The hostapd AP configuration exists, but the ap0 interface has no IPv4 address");
 }
 
+/// The hotspot's name and address as the status poll last found them, or the
+/// reason the lookup failed.
+type ApLookup = Result<Option<(String, String)>, String>;
+
+/// How long the status poll reuses a hotspot lookup. Every open page asks for
+/// the status every five seconds, and each lookup starts three programs
+/// (two `systemctl`, one `nmcli`). The hotspot's name and address change only
+/// in a setup run, which restarts the Pi.
+const AP_STATUS_REUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// A failed lookup is asked again sooner: NetworkManager may just be starting.
+const AP_STATUS_REUSE_FAILED: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn ap_status_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, ApLookup)>> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, ApLookup)>> = std::sync::Mutex::new(None);
+    &CACHE
+}
+
+/// The remembered lookup, while it is still recent enough to reuse.
+fn reusable_ap_lookup(cached: &Option<(std::time::Instant, ApLookup)>, now: std::time::Instant) -> Option<ApLookup> {
+    let (at, lookup) = cached.as_ref()?;
+    let reuse = if lookup.is_ok() { AP_STATUS_REUSE } else { AP_STATUS_REUSE_FAILED };
+    (now.saturating_duration_since(*at) < reuse).then(|| lookup.clone())
+}
+
+/// The hotspot for the status poll only. Turning Away Mode on asks afresh.
+async fn ap_info_for_status() -> anyhow::Result<Option<ApProfile>> {
+    let now = std::time::Instant::now();
+    let reusable = reusable_ap_lookup(&ap_status_cache().lock().unwrap_or_else(|p| p.into_inner()), now);
+    let lookup = match reusable {
+        Some(lookup) => lookup,
+        None => {
+            let lookup: ApLookup = match get_ap_info().await {
+                Ok(profile) => Ok(profile.map(|profile| (profile.ssid, profile.ip))),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            *ap_status_cache().lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), lookup.clone()));
+            lookup
+        }
+    };
+    match lookup {
+        Ok(profile) => Ok(profile.map(|(ssid, ip)| ApProfile { ssid, ip })),
+        Err(message) => Err(anyhow::anyhow!(message)),
+    }
+}
+
 fn add_ap_status(snap: &mut serde_json::Value, profile: anyhow::Result<Option<ApProfile>>) {
     snap["ap_configured"] = serde_json::json!(matches!(profile, Ok(Some(_))));
     match profile {
@@ -1168,7 +1213,7 @@ pub async fn status(State(_s): State<AppState>) -> (StatusCode, Json<serde_json:
         let inner = mgr().lock().unwrap();
         (status_snapshot_sync(&inner), inner.mode)
     };
-    add_ap_status(&mut snap, get_ap_info().await);
+    add_ap_status(&mut snap, ap_info_for_status().await);
     // Automatic mode also exposes its geofence and GPS freshness.
     if mode == "auto" {
         let (home_lat, home_lon, radius) = read_away_geofence();
@@ -1439,6 +1484,16 @@ mod tests {
     #[test]
     fn ap_status_distinguishes_missing_profile_from_detection_error() {
         let mut missing = serde_json::json!({ "state": "idle" });
+        // The status poll reuses a lookup for a while: a good one longer than a failed one.
+        let start = std::time::Instant::now();
+        let found: Option<(std::time::Instant, ApLookup)> = Some((start, Ok(Some(("Road WiFi".into(), "192.168.66.1".into())))));
+        assert_eq!(reusable_ap_lookup(&found, start + std::time::Duration::from_secs(29)), found.as_ref().map(|(_, l)| l.clone()));
+        assert_eq!(reusable_ap_lookup(&found, start + AP_STATUS_REUSE), None);
+        let failed: Option<(std::time::Instant, ApLookup)> = Some((start, Err("NetworkManager is not running".into())));
+        assert!(reusable_ap_lookup(&failed, start + std::time::Duration::from_secs(4)).is_some());
+        assert_eq!(reusable_ap_lookup(&failed, start + AP_STATUS_REUSE_FAILED), None);
+        assert_eq!(reusable_ap_lookup(&None, start), None);
+
         add_ap_status(&mut missing, Ok(None));
         assert_eq!(missing["ap_configured"], false);
         assert!(missing.get("ap_error").is_none());

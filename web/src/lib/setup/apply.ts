@@ -1,4 +1,5 @@
 import { buildConfigBody } from "./requestBody"
+import { preferencesChanged } from "@/lib/preferences"
 import type { SetupFormData } from "./types"
 
 export type ApplyOutcome =
@@ -15,7 +16,7 @@ function putPreference(key: string, value: string): Promise<unknown> {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key, value }),
-  }).catch(() => {}) // best-effort
+  }).then(() => preferencesChanged()).catch(() => {}) // best-effort
 }
 
 /**

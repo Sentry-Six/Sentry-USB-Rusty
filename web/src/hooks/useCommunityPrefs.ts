@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react"
+import { readPreference } from "@/lib/preferences"
 
 type CommunityMode = "both" | "wraps-only" | "chimes-only" | "none"
 
@@ -19,11 +20,9 @@ function computeMode(wraps: boolean, chimes: boolean): CommunityMode {
 
 async function fetchPref(key: string): Promise<boolean | null> {
   try {
-    const res = await fetch(`/api/config/preference?key=${encodeURIComponent(key)}`)
-    if (!res.ok) return null
-    const data = await res.json()
-    if (data.value === null || data.value === undefined) return null
-    return data.value !== "disabled"
+    const value = await readPreference(key)
+    if (value === null || value === undefined) return null
+    return value !== "disabled"
   } catch {
     return null
   }

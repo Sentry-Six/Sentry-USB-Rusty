@@ -48,23 +48,28 @@ function status(history: ReturnType<typeof useDrivesList>) {
   return history.visible.map(d => `${d.id}:${history.routePreviewStatus.get(d.startTime) ?? "loading"}:${history.routesByStartTime.get(d.startTime)?.length ?? 0}`).join(";")
 }
 
-test("previews load one row at a time in display order; empty and failed routes finish without blocking later rows", async () => environment(async (container,root) => {
+const starts = (...hours: number[]) => hours.map(hour => drive(hour).startTime).join(",")
+
+test("previews load in two requests in display order, and a failed request is asked again row by row", async () => environment(async (container,root) => {
   const requests = previewRequests()
-  globalThis.fetch = async (url, options) => String(url).includes("/routes?") ? requests.fetch(String(url),options?.signal) : json(page([13,12,11,10]))
+  globalThis.fetch = async (url, options) => String(url).includes("/routes?") ? requests.fetch(String(url),options?.signal) : json(page([13,12,11,10,9,8,7]))
   function Probe() { return createElement("p",null,status(useDrivesList())) }
   await act(async () => root.render(createElement(MemoryRouter,{initialEntries:["/drives?range=all&tag=ordered"]},createElement(Probe))))
-  assert.equal(container.textContent,"13:loading:0;12:loading:0;11:loading:0;10:loading:0")
-  assert.deepEqual(requests.pending.map(r=>r.start),[drive(13).startTime])
+  assert.equal(container.textContent,"13:loading:0;12:loading:0;11:loading:0;10:loading:0;9:loading:0;8:loading:0;7:loading:0")
+  // The top rows first, in one request.
+  assert.deepEqual(requests.pending.map(r=>r.start),[starts(13,12,11,10,9)])
   await act(async () => requests.pending[0].resolve(json([{ startTime: drive(13).startTime, points: [[53,-113],[54,-114]] }])))
-  assert.equal(container.textContent,"13:ready:2;12:loading:0;11:loading:0;10:loading:0")
-  assert.equal(requests.pending.length,2)
-  await act(async () => requests.pending[1].resolve(json([])))
-  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:loading:0;10:loading:0")
-  await act(async () => requests.pending[2].resolve(json({error:"unavailable"},503)))
-  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:unavailable:0;10:loading:0")
-  assert.deepEqual(requests.pending.map(r=>r.start),[13,12,11,10].map(hour=>drive(hour).startTime))
-  await act(async () => requests.pending[3].resolve(json([{startTime:drive(10).startTime,points:[[53,-113]]}])))
-  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:unavailable:0;10:ready:1")
+  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:ready:0;10:ready:0;9:ready:0;8:loading:0;7:loading:0")
+  // Then the rest; when that request fails, each row is asked for alone.
+  assert.equal(requests.pending[1].start,starts(8,7))
+  await act(async () => requests.pending[1].resolve(json({error:"unavailable"},503)))
+  assert.equal(requests.pending[2].start,starts(8))
+  await act(async () => requests.pending[2].resolve(json([{startTime:drive(8).startTime,points:[[53,-113]]}])))
+  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:ready:0;10:ready:0;9:ready:0;8:ready:1;7:loading:0")
+  assert.equal(requests.pending[3].start,starts(7))
+  await act(async () => requests.pending[3].resolve(json({error:"unavailable"},503)))
+  assert.equal(container.textContent,"13:ready:2;12:ready:0;11:ready:0;10:ready:0;9:ready:0;8:ready:1;7:unavailable:0")
+  assert.equal(requests.pending.length,4)
 }))
 
 test("changing pages aborts old previews, ignores their late response and stops their queue", async () => environment(async (container,root) => {
@@ -73,7 +78,7 @@ test("changing pages aborts old previews, ignores their late response and stops 
   globalThis.fetch = async (url, options) => String(url).includes("/routes?") ? requests.fetch(String(url),options?.signal) : json(new URL(String(url),"http://localhost").searchParams.get("page") === "2" ? page([6],2,11) : page([9,8],1,11))
   function Probe() { history=useDrivesList(); return createElement("p",null,status(history)) }
   await act(async () => root.render(createElement(MemoryRouter,{initialEntries:["/drives?range=all&tag=cancel"]},createElement(Probe))))
-  assert.equal(requests.pending[0].start,drive(9).startTime)
+  assert.equal(requests.pending[0].start,starts(9,8))
   await act(async () => history.setPage(2))
   assert.equal(requests.pending[0].signal?.aborted,true)
   assert.equal(requests.pending[1].start,drive(6).startTime)
@@ -85,7 +90,7 @@ test("changing pages aborts old previews, ignores their late response and stops 
   assert.equal(container.textContent,"6:ready:0")
 }))
 
-test("a timed-out preview does not keep the rest of the page waiting", async () => environment(async (container,root) => {
+test("a timed-out preview request is asked again row by row", async () => environment(async (container,root) => {
   const originalTimeout=globalThis.setTimeout
   let expire: (() => void) | undefined
   globalThis.setTimeout=((callback: () => void,delay?: number) => {
@@ -103,8 +108,8 @@ test("a timed-out preview does not keep the rest of the page waiting", async () 
     await act(async () => root.render(createElement(MemoryRouter,{initialEntries:["/drives?range=all&tag=timeout"]},createElement(Probe))))
     assert.equal(container.textContent,"5:loading:0;4:loading:0")
     await act(async () => expire?.())
-    assert.equal(container.textContent,"5:unavailable:0;4:ready:0")
-    assert.equal(requests,2)
+    assert.equal(container.textContent,"5:ready:0;4:ready:0")
+    assert.equal(requests,3)
   } finally { globalThis.setTimeout=originalTimeout }
 }))
 
@@ -114,20 +119,20 @@ test("a failed refresh retains completed maps and ends loading for unfinished pr
   let history!: ReturnType<typeof useDrivesList>
   let failList = false
   globalThis.fetch = async (url, options) => String(url).includes("/routes?") ? requests.fetch(String(url),options?.signal)
-    : failList ? json({ error: "unavailable" }, 503) : json(page([3,2]))
+    : failList ? json({ error: "unavailable" }, 503) : json(page([8,7,6,5,4,3,2]))
   function Probe() { history=useDrivesList(); return createElement("p",null,status(history)) }
   await act(async () => root.render(createElement(MemoryRouter,{initialEntries:["/drives?range=all&tag=refresh"]},createElement(Probe))))
-  await act(async () => requests.pending[0].resolve(json([{startTime:drive(3).startTime,points:[[53,-113]]}])))
-  assert.equal(container.textContent,"3:ready:1;2:loading:0")
+  await act(async () => requests.pending[0].resolve(json([{startTime:drive(8).startTime,points:[[53,-113]]}])))
+  assert.equal(container.textContent,"8:ready:1;7:ready:0;6:ready:0;5:ready:0;4:ready:0;3:loading:0;2:loading:0")
   failList = true
   await act(async () => { await history.refresh() })
   assert.equal(requests.pending[1].signal?.aborted,true)
   assert.ok(history.error)
-  assert.equal(container.textContent,"3:ready:1;2:unavailable:0")
+  assert.equal(container.textContent,"8:ready:1;7:ready:0;6:ready:0;5:ready:0;4:ready:0;3:unavailable:0;2:unavailable:0")
   await act(async () => requests.pending[1].resolve(json([{startTime:drive(2).startTime,points:[[53,-113]]}])))
-  assert.equal(container.textContent,"3:ready:1;2:unavailable:0")
+  assert.equal(container.textContent,"8:ready:1;7:ready:0;6:ready:0;5:ready:0;4:ready:0;3:unavailable:0;2:unavailable:0")
   failList = false
   await act(async () => { await history.refresh() })
-  assert.equal(container.textContent,"3:loading:0;2:loading:0")
-  assert.equal(requests.pending[2].start,drive(3).startTime)
+  assert.equal(container.textContent,"8:loading:0;7:loading:0;6:loading:0;5:loading:0;4:loading:0;3:loading:0;2:loading:0")
+  assert.equal(requests.pending[2].start,starts(8,7,6,5,4))
 }))

@@ -22,7 +22,7 @@ test('failed keep-awake mutations preserve server-confirmed mode and status', as
   globalThis.fetch = async (input, init) => {
     if (init?.method === 'DELETE') return new Response('', { status: failStop ? 500 : 200 })
     if (init?.method) return new Response('', { status: 500 })
-    return String(input).includes('/preference') ? Response.json({ value: 'manual' }) : Response.json({ state: 'active', mode: 'manual' })
+    return String(input).includes('/preference') ? Response.json({ keep_awake_webui_mode: 'manual' }) : Response.json({ state: 'active', mode: 'manual' })
   }
   const { createRoot } = await import('react-dom/client')
   const container = win.document.createElement('div')

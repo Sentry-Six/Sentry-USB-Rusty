@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom"
 import { ArrowBackIcon, ExpandMoreIcon, ConversionPathIcon, DataUsageIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { SafetyAnalytics as SafetyAnalyticsData, SafetyDayStats, SafetyScoreBreakdown } from "@/lib/api"
-import { fetchDrives } from "@/api/drives"
+import { fetchDrivePage } from "@/api/drives"
 import type { DriveSummary } from "@/types/drives"
 import { cn } from "@/lib/utils"
 import { formatDistance, formatDuration } from "@/lib/drive-format"
@@ -143,8 +143,10 @@ export default function SafetyScore() {
         }
       })
       .catch(() => {})
-    fetchDrives()
-      .then((list) => setDrives(Array.isArray(list) ? list : []))
+    // Only the latest drive is shown, so the newest page is enough. The full
+    // list is 2 MB on a large library.
+    fetchDrivePage("limit=25&page=1&sort=desc")
+      .then((page) => setDrives(page.drives))
       .catch(() => setDrives([]))
   }, [])
 

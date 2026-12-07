@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import {
   BuildIcon,
   CheckCircleIcon,
@@ -174,16 +175,9 @@ export function StorageRepairCard({ onRunSetup }: {
   // Preferences may contain booleans or their string representations.
   useEffect(() => {
     const isOn = (v: unknown) => v === true || v === "true"
-    Promise.all([
-      fetch("/api/config/preference?key=storage_auto_repair")
-        .then((r) => r.json())
-        .catch(() => ({ value: null })),
-      fetch("/api/config/preference?key=storage_auto_force_repair")
-        .then((r) => r.json())
-        .catch(() => ({ value: null })),
-    ]).then(([auto, force]) => {
-      setAutoRepair(isOn(auto?.value))
-      setAutoForce(isOn(force?.value))
+    readAllPreferences().catch(() => ({} as Record<string, unknown>)).then((prefs) => {
+      setAutoRepair(isOn(prefs.storage_auto_repair))
+      setAutoForce(isOn(prefs.storage_auto_force_repair))
       setPrefsLoaded(true)
     })
   }, [])
@@ -199,6 +193,7 @@ export function StorageRepairCard({ onRunSetup }: {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key, value }),
     }).catch(() => {})
+    preferencesChanged()
   }
 
   const applyRepairMsg = useCallback((d: RepairMsg) => {

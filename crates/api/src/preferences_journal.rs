@@ -48,6 +48,14 @@ fn finish(store:&DriveStore,raw:&str)->Result<()> {
     })
 }
 
+/// Whether an interrupted rate save is waiting to be recovered. Asked on a
+/// read connection, so a page that only shows preferences does not wait for
+/// the single write connection, which the archive's clip ingest holds for
+/// seconds at a time.
+pub(super) fn pending(store:&DriveStore)->Result<bool> {
+    Ok(store.with_read_conn(|conn|schema::meta_get(conn,RATE_PREFERENCES_JOURNAL))?.is_some())
+}
+
 /// The caller holds PREFS_LOCK. Recover before any new edit or rate upload read.
 pub(super) fn recover(primary:&Path,legacy:&Path,store:&DriveStore)->Result<Map<String,Value>> {
     let raw=store.with_locked_conn(|conn|schema::meta_get(conn,RATE_PREFERENCES_JOURNAL))?;

@@ -714,9 +714,32 @@ type ClimateSetpoint = (Option<f64>, Option<f64>, Option<f64>);
 static LATEST_SAMPLE_CACHE: crate::ttl_cache::StaleWhileRevalidate<(), Option<LatestSample>> =
     crate::ttl_cache::StaleWhileRevalidate::new(std::time::Duration::from_secs(10));
 
+/// The sample as it was last read, with the telemetry revision it was read
+/// at. Building it takes about eighteen searches of `telemetry_samples`, most
+/// with no index to help, and it is rebuilt every ten seconds while any page
+/// is open. `charge_projection_clock.revision` goes up with every row
+/// written, changed or removed there, so while it stands still the searches
+/// would find what they found before. Rebuilt anyway once an hour, as the
+/// 30-day window the searches look in moves on.
+static LAST_BUILT_SAMPLE: std::sync::Mutex<Option<(i64, std::time::Instant, Option<LatestSample>)>> =
+    std::sync::Mutex::new(None);
+const SAMPLE_REBUILD_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The remembered sample, when nothing has been written since it was built.
+fn sample_built_at(
+    remembered: &Option<(i64, std::time::Instant, Option<LatestSample>)>,
+    revision: Option<i64>,
+    now: std::time::Instant,
+) -> Option<Option<LatestSample>> {
+    let (built_at_revision, built, sample) = remembered.as_ref()?;
+    (revision == Some(*built_at_revision) && now.saturating_duration_since(*built) < SAMPLE_REBUILD_AT_LEAST_EVERY)
+        .then(|| sample.clone())
+}
+
 /// Drop the cached sample so the next read reflects a just-sent command.
 pub(crate) fn invalidate_latest_sample() {
     LATEST_SAMPLE_CACHE.clear();
+    *LAST_BUILT_SAMPLE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 /// A tire's latest pressure and the time it was measured. Parked, TPMS
@@ -783,6 +806,14 @@ pub(crate) async fn latest_car_sample(s: &AppState) -> Option<serde_json::Value>
         .get((), move || {
         // The outer Option distinguishes read failure from a successful empty result.
         Some(store.with_read_conn(|conn| {
+            let revision: Option<i64> = conn
+                .query_row("SELECT revision FROM charge_projection_clock WHERE id=1", [], |r| r.get(0))
+                .ok();
+            let remembered = sample_built_at(
+                &LAST_BUILT_SAMPLE.lock().unwrap_or_else(|p| p.into_inner()), revision, std::time::Instant::now());
+            if let Some(sample) = remembered {
+                return sample;
+            }
             // Pair an authenticated state-sample envelope with each field's
             // latest non-null value. Field ages expose older retained readings;
             // battery_temp_c is omitted because Tesla never supplies it here.
@@ -855,7 +886,7 @@ pub(crate) async fn latest_car_sample(s: &AppState) -> Option<serde_json::Value>
                     |r| r.get(0),
                 )
                 .ok();
-            envelope.map(|(ts, source)| {
+            let sample = envelope.map(|(ts, source)| {
                 (
                     ts,
                     source,
@@ -879,7 +910,12 @@ pub(crate) async fn latest_car_sample(s: &AppState) -> Option<serde_json::Value>
                         latest_col_f64("max_avail_temp_c"),
                     ),
                 )
-            })
+            });
+            if let Some(revision) = revision {
+                *LAST_BUILT_SAMPLE.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((revision, std::time::Instant::now(), sample.clone()));
+            }
+            sample
         }))
         })
         .await?;
@@ -1308,6 +1344,23 @@ mod tests {
             false,
             1_030,
         ));
+    }
+
+    #[test]
+    fn the_car_sample_is_reused_only_while_no_telemetry_was_written() {
+        let built = std::time::Instant::now();
+        let remembered: Option<(i64, std::time::Instant, Option<LatestSample>)> = Some((41, built, None));
+        let later = |secs| built + std::time::Duration::from_secs(secs);
+        let reused = |revision, at| sample_built_at(&remembered, revision, at).is_some();
+        // Same revision: nothing was written, so the searches are skipped.
+        assert!(reused(Some(41), later(600)));
+        // A row was written, changed or removed.
+        assert!(!reused(Some(42), later(1)));
+        // The revision could not be read: build it the long way.
+        assert!(!reused(None, later(1)));
+        // Rebuilt once an hour regardless, as the 30-day window moves on.
+        assert!(!reused(Some(41), later(3600)));
+        assert!(sample_built_at(&None, Some(41), later(1)).is_none());
     }
 
     #[test]

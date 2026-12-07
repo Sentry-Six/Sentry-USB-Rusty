@@ -109,7 +109,7 @@ test('optional keep-awake menu is keyboard operable and automatic Away Mode has 
   globalThis.fetch = async (input, init) => {
     const path = String(input)
     if (init?.method) writes.push(path)
-    if (path.includes('keep_awake_webui_mode')) return Response.json({ value: 'manual' })
+    if (path === '/api/config/preference') return Response.json({ keep_awake_webui_mode: 'manual' })
     if (path === '/api/keep-awake/status') return Response.json({ state: 'idle', mode: 'manual' })
     if (path === '/api/away-mode/status') return Response.json({ state: 'active', mode: 'auto', ap_on: true, ap_ssid: 'Sentry AP' })
     if (path === '/api/status') return Response.json({ cpu_temp: '55000', num_snapshots: '86', snapshot_oldest: '', snapshot_newest: '', total_space: '1000000', free_space: '45000', uptime: '60', drives_active: 'yes', udc_state: 'configured', wifi_ssid: 'Test', wifi_strength: '60/70', wifi_ip: '192.0.2.1', ether_ip: '', ether_speed: '', fan_speed: '2000' })

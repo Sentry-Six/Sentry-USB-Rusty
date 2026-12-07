@@ -67,12 +67,12 @@ test("abandoned auth checks cannot undo login or logout under StrictMode", async
 
 test("a stale preference read cannot enable automatic keep-awake after a manual choice", async () => environment(async (container, root) => {
   const preference = deferred()
-  let preferenceSignal: AbortSignal | null | undefined
+  let preferenceReads = 0
   let heartbeats = 0
   globalThis.fetch = async (url, options) => {
     if (String(url).includes("/heartbeat")) heartbeats++
-    if (String(url).includes("/preference?") && !options?.method) {
-      preferenceSignal = options?.signal
+    if (String(url) === "/api/config/preference" && !options?.method) {
+      preferenceReads++
       return preference.promise
     }
     return json({ state: "idle", mode: "manual" })
@@ -84,8 +84,10 @@ test("a stale preference read cannot enable automatic keep-awake after a manual 
   }
   await act(async () => root.render(createElement(KeepAwakeProvider, { children: createElement(Probe) })))
   await act(async () => container.querySelector("button")!.click())
-  assert.equal(preferenceSignal?.aborted, true)
-  await act(async () => preference.resolve(json({ value: "auto" })))
+  // The read is shared with the rest of the page, so it is not cancelled;
+  // its answer arrives after the choice and must not win.
+  assert.equal(preferenceReads, 1)
+  await act(async () => preference.resolve(json({ keep_awake_webui_mode: "auto" })))
   assert.equal(container.querySelector("output")?.textContent, "manual")
   assert.equal(heartbeats, 0)
 }))

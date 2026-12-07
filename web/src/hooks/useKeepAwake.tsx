@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react"
+import { preferencesChanged, readPreference } from "@/lib/preferences"
 
 interface KeepAwakeStatus {
   state: "idle" | "pending" | "active"
@@ -46,11 +47,11 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
     preferenceRequest.current = request
     const version = mutation.current
     const current = () => mounted.current && !request.signal.aborted && preferenceRequest.current === request && version === mutation.current
-    return checkedFetch("/api/config/preference?key=keep_awake_webui_mode", { signal: request.signal })
-      .then((response) => response.json())
-      .then((data) => {
+    // Shared with the other parts of the page that read a preference at load.
+    return readPreference("keep_awake_webui_mode")
+      .then((value) => {
         if (!current()) return
-        setMode(data.value || "")
+        setMode(typeof value === "string" ? value : "")
         setError(null)
       })
       .catch((reason) => {
@@ -142,6 +143,7 @@ export function KeepAwakeProvider({ children }: { children: React.ReactNode }) {
       method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key: "keep_awake_webui_mode", value: newMode }),
     })
+    preferencesChanged()
     if (!mounted.current) return
     setMode(newMode)
     if (newMode === "auto") {

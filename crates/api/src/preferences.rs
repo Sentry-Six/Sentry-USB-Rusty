@@ -58,6 +58,26 @@ pub(crate) fn load_prefs_checked(store:&sentryusb_drives::DriveStore) -> anyhow:
     journal::recover(std::path::Path::new(&prefs_file()),std::path::Path::new(&legacy_prefs_file()),store)
 }
 
+/// The preferences, for showing. Every page asks for them when it loads.
+///
+/// With no interrupted rate save waiting, the file is the whole truth and is
+/// read as it is: no lock, so one slow read does not queue the others behind
+/// it, and no write connection. The file is replaced by rename, so a read
+/// beside a save sees the old document or the new one, never a mix. While a
+/// rate save is waiting, the read goes the checked way and recovers it first.
+/// Anything that edits preferences, or reads rates to act on them, still
+/// uses [`load_prefs_checked`].
+pub(crate) fn load_prefs_for_display(store:&sentryusb_drives::DriveStore) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    load_prefs_for_display_at(std::path::Path::new(&prefs_file()),std::path::Path::new(&legacy_prefs_file()),store)
+}
+fn load_prefs_for_display_at(primary:&std::path::Path,legacy:&std::path::Path,store:&sentryusb_drives::DriveStore) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    if journal::pending(store)? {
+        let _guard=PREFS_LOCK.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+        return journal::recover(primary,legacy,store);
+    }
+    file_store::load(primary,legacy)
+}
+
 /// Preserve the exact Home-freeze label without asserting unrelated rates.
 pub(crate) fn update_rate_plan<F>(store:&sentryusb_drives::DriveStore,tag:&str,f:F)->anyhow::Result<bool>
 where F:FnOnce(&mut serde_json::Map<String,serde_json::Value>)->anyhow::Result<bool> {
@@ -105,7 +125,7 @@ pub async fn get_preference(
     Query(params): Query<PrefQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let store=state.drives.store.clone();
-    let prefs=match tokio::task::spawn_blocking(move||load_prefs_checked(&store)).await {
+    let prefs=match tokio::task::spawn_blocking(move||load_prefs_for_display(&store)).await {
         Ok(Ok(prefs))=>prefs,
         _=>return crate::json_error(StatusCode::INTERNAL_SERVER_ERROR,"Preferences could not be read."),
     };
@@ -281,6 +301,29 @@ fn store_rate_doc(primary: &std::path::Path, legacy: &std::path::Path,
 mod rate_sync_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn showing_preferences_takes_no_lock_unless_a_rate_save_is_waiting() {
+        let dir=tempfile::tempdir().unwrap();let file=dir.path().join("prefs.json");
+        let legacy=dir.path().join("legacy.json");let db=dir.path().join("drive.db");
+        let prefs=json!({"holiday_theme":"disabled","charging_currency":"CAD"});
+        file_store::save(&file,prefs.as_object().unwrap()).unwrap();
+        let store=std::sync::Arc::new(sentryusb_drives::DriveStore::open(db.to_str().unwrap()).unwrap());
+
+        // A save elsewhere holds the lock: the read still answers.
+        let held=PREFS_LOCK.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+        let (sent,received)=std::sync::mpsc::channel();
+        let reader={let (file,legacy,store)=(file.clone(),legacy.clone(),store.clone());
+            std::thread::spawn(move||{let _=sent.send(load_prefs_for_display_at(&file,&legacy,&store).unwrap());})};
+        let shown=received.recv_timeout(std::time::Duration::from_secs(10)).expect("the read waited for the lock");
+        drop(held);reader.join().unwrap();
+        assert_eq!(serde_json::Value::Object(shown),prefs);
+
+        // An interrupted rate save is never skipped over: the read goes the
+        // checked way, which refuses a journal it cannot make sense of.
+        store.with_locked_conn(|conn|sentryusb_drives::schema::meta_set(conn,sentryusb_drives::mutable_intent::RATE_PREFERENCES_JOURNAL,"not a journal")).unwrap();
+        assert!(load_prefs_for_display_at(&file,&legacy,&store).is_err());
+    }
 
     #[test]
     fn initial_rates_are_durable_without_changing_preferences_or_copying_private_fields() {

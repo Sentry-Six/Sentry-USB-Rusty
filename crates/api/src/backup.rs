@@ -657,6 +657,9 @@ static BACKUP_LIST_CACHE: std::sync::Mutex<
 
 /// Called by the backup-creation paths so a fresh backup shows up
 /// immediately instead of after the TTL.
+/// One background refresh of the listing at a time.
+static BACKUP_LIST_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn invalidate_backup_list() {
     *BACKUP_LIST_CACHE.lock().unwrap() = None;
 }
@@ -666,12 +669,30 @@ pub(crate) fn invalidate_backup_list() {
 /// Merges local and archive listings, deduping by date (archive wins over
 /// local when both exist).
 pub async fn list_backups(State(_s): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    // An older listing is shown at once and brought up to date behind it:
+    // reading the archive's backup folder takes 4-6 s over a network link the
+    // archive itself is filling, and the page opening should not wait for
+    // that each time. A backup made or removed here clears the listing
+    // (invalidate_backup_list), so the next read is always a fresh one.
     {
         let guard = BACKUP_LIST_CACHE.lock().unwrap();
         if let Some((at, v)) = guard.as_ref() {
-            if at.elapsed() < BACKUP_LIST_TTL {
-                return (StatusCode::OK, Json(v.clone()));
+            let listing = v.clone();
+            let stale = at.elapsed() >= BACKUP_LIST_TTL;
+            drop(guard);
+            if stale && !BACKUP_LIST_REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                tokio::spawn(async {
+                    if let Ok((StatusCode::OK, body)) = tokio::task::spawn_blocking(list_backups_blocking).await {
+                        let mut cache = BACKUP_LIST_CACHE.lock().unwrap();
+                        // Cleared meanwhile: a backup changed, and this listing may predate it.
+                        if cache.is_some() {
+                            *cache = Some((std::time::Instant::now(), body.0));
+                        }
+                    }
+                    BACKUP_LIST_REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
             }
+            return (StatusCode::OK, Json(listing));
         }
     }
     // Keep local and network directory scans off the async runtime.
