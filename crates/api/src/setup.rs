@@ -229,10 +229,13 @@ pub async fn save_setup_config(
     let hostname = hostname_to_apply(&body, is_setup_finished());
     let config_path = sentryusb_config::find_config_path();
     let written = tokio::task::spawn_blocking(move || {
+        let _change = sentryusb_setup::disk_images::lock_filesystem_change()?;
+        let recorded = record_filesystem_change(config_path, &body)?;
         let _rw = sentryusb_config::rootfs::WritableRoot::acquire();
         let written = sentryusb_config::write_file(config_path, &body);
-        if written.is_ok() {
-            apply_kernel_settings(&body);
+        match &written {
+            Ok(()) => apply_kernel_settings(&body),
+            Err(_) => recorded.into_iter().for_each(|r| r.undo()),
         }
         written
     })
@@ -247,6 +250,21 @@ pub async fn save_setup_config(
         }
         Err(e) => crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write config: {}", e)),
     }
+}
+
+fn record_filesystem_change(
+    config_path: &str,
+    body: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<Option<sentryusb_setup::disk_images::FilesystemChangeRecord>> {
+    let Ok((active, _)) = sentryusb_config::parse_file(config_path) else {
+        return Ok(None);
+    };
+    sentryusb_setup::disk_images::record_filesystem_change(
+        active.get("USE_EXFAT").map(String::as_str),
+        body.get("USE_EXFAT").map(String::as_str),
+        is_setup_finished(),
+    )
+    .map_err(|e| anyhow::anyhow!("could not record the USE_EXFAT change: {e}"))
 }
 
 /// The hostname a config save should apply at once: the saved name. None
