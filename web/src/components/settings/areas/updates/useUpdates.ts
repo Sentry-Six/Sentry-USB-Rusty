@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { wsClient } from "@/lib/ws"
+import { pollRestart, probeRestart } from "@/lib/update/restartWatch"
 
 // Checking for and installing updates.
 
@@ -235,41 +236,39 @@ export function useUpdates({ includePrerelease }: { includePrerelease: boolean }
       setUpdateStatus("reconnecting")
       setUpdateMessage("Waiting for device to come back online...")
 
-      const poll = setInterval(async () => {
-        try {
-          const response = await fetch("/api/system/version", { cache: "no-store" })
-          if (!response.ok) return
-          const data = await response.json()
-          const polled = (data.version || "").trim()
-          const bootId = data.boot_id || null
-          // Require both a proven reboot and the expected version.
-          if (!preBootId || !bootId || bootId === preBootId) return
-          const norm = (value: string) => value.replace(/^v/, "")
-          const versionOk = newVersion ? norm(polled) === norm(newVersion) : Boolean(polled) && polled !== preUpdateVersion
-          if (!versionOk) return
+      const norm = (value: string) => value.replace(/^v/, "")
+      const stopPoll = pollRestart(() => probeRestart(preBootId), (result) => {
+        if (!result.back) return false
+        if (result.signedOut) {
+          // Back, but this browser has to sign in again.
           reconnected = true
-          clearInterval(poll)
-          setStable(null)
-          setPrerelease(null)
-          setRevert(null)
-          setRevertPrerelease(null)
-          setUpdateStatus("done")
-          setUpdateMessage(`Update complete — now running ${newVersion || polled || "latest"}`)
-          setTimeout(() => {
-            setShowModal(false)
-            setUpdateStatus("idle")
-            setUpdateMessage(null)
-            setInstalledVersion(null)
-            // Reload cached chunks and hooks against the installed backend.
-            window.location.reload()
-          }, 6000)
-        } catch {
-          /* Still restarting */
+          window.location.reload()
+          return true
         }
-      }, 3000)
+        const polled = result.version || ""
+        // Require both a proven reboot and the expected version.
+        const versionOk = newVersion ? norm(polled) === norm(newVersion) : Boolean(polled) && polled !== preUpdateVersion
+        if (!versionOk) return false
+        reconnected = true
+        setStable(null)
+        setPrerelease(null)
+        setRevert(null)
+        setRevertPrerelease(null)
+        setUpdateStatus("done")
+        setUpdateMessage(`Update complete — now running ${newVersion || polled || "latest"}`)
+        setTimeout(() => {
+          setShowModal(false)
+          setUpdateStatus("idle")
+          setUpdateMessage(null)
+          setInstalledVersion(null)
+          // Reload cached chunks and hooks against the installed backend.
+          window.location.reload()
+        }, 1500)
+        return true
+      })
       setTimeout(() => {
         if (!reconnected) {
-          clearInterval(poll)
+          stopPoll()
           setShowModal(false)
           setUpdateStatus("idle")
           setUpdateMessage(null)

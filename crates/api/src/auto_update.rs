@@ -104,6 +104,20 @@ async fn final_sentry_check(paired: bool, sentry_keep_awake: bool, query: impl s
     Ok(())
 }
 
+/// Whether the car allows an install right now: Sentry Mode off (unless the
+/// keep-awake uses it) and parked. Asked once before anything is downloaded
+/// or announced, so a car that is not ready costs nothing and says nothing,
+/// and again inside `final_install_gate`, which is the check that counts.
+async fn car_is_ready(
+    paired: bool, sentry_keep_awake: bool,
+    sentry: impl std::future::Future<Output = Result<String>>,
+    gear: impl std::future::Future<Output = Result<String>>,
+    plugged_in: impl FnOnce() -> bool,
+) -> Result<()> {
+    final_sentry_check(paired, sentry_keep_awake, sentry).await?;
+    final_drive_check(paired, gear, plugged_in).await
+}
+
 async fn final_install_gate(
     paired: bool, sentry_keep_awake: bool,
     stop_keep_awake: impl std::future::Future<Output = Result<()>>,
@@ -115,9 +129,8 @@ async fn final_install_gate(
     // A successful reboot never returns to archiveloop's awake_stop. Perform
     // its normal teardown now, while no installed files have been replaced.
     stop_keep_awake.await?;
-    final_sentry_check(paired, sentry_keep_awake, sentry).await?;
     // Gear follows the Sentry query; reachability follows both BLE requests.
-    final_drive_check(paired, gear, plugged_in).await?;
+    car_is_ready(paired, sentry_keep_awake, sentry, gear, plugged_in).await?;
     archive.await
 }
 
@@ -233,8 +246,24 @@ async fn coordinate(state: &AppState) -> Result<()> {
     }
     let current = comparison_version(&recorded_version, previous.as_ref()).to_owned();
     let mut attempt = Attempt::new(&c.boot_id, &c.cycle_id, &current, "");
+    let paired = Path::new("/root/.ble/paired").try_exists()?;
+    let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
+    let ble = |action: &'static str| async move {
+        sentryusb_shell::run_with_timeout(Duration::from_secs(65), "/root/bin/sentryusb-ble-action", &[action]).await
+    };
+    let mut car_not_ready = false;
     let result = async {
         let Some(target) = latest_stable(&current).await? else { return Ok(()); };
+        // A car with Sentry Mode on, or not confirmed parked, used to get
+        // the release downloaded, "Installing now" sent and then a failure,
+        // after every archive. It is now left alone until an archive finds
+        // it ready; the owner is told once that an update is available.
+        if let Err(reason) = car_is_ready(paired, sentry_keep_awake(&config),
+            ble("sentry-state"), ble("drive-state"), plugged_in_now).await {
+            tracing::info!("[auto-update] {target} waits for a later archive: {reason:#}");
+            car_not_ready = true;
+            return Ok(());
+        }
         attempt.target = target;
         update_attempt::save(&update_attempt::current_path(), &attempt)?;
         let staged = tokio::select! {
@@ -248,20 +277,12 @@ async fn coordinate(state: &AppState) -> Result<()> {
         // Query the car after downloads and provider delivery, never use a
         // cached Park sample as authorization. Recheck reachability afterward
         // too: the car may leave while a slow BLE query is completing.
-        let paired = Path::new("/root/.ble/paired").try_exists()?;
-        let (config, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())?;
         final_install_gate(paired, sentry_keep_awake(&config), async {
             let script = checked_awake_stop_script(Path::new(&format!("/tmp/archive-stage-failed-{}", c.cycle_id)));
             sentryusb_shell::run_with_timeout(Duration::from_secs(120), "bash", &["-c", &script])
                 .await.context("Could not finish archive keep-awake cleanup")?;
             Ok(())
-        }, async {
-            sentryusb_shell::run_with_timeout(Duration::from_secs(65),
-                "/root/bin/sentryusb-ble-action", &["sentry-state"]).await
-        }, async {
-            sentryusb_shell::run_with_timeout(Duration::from_secs(65),
-                "/root/bin/sentryusb-ble-action", &["drive-state"]).await
-        }, plugged_in_now, recheck(state, &c)).await?;
+        }, ble("sentry-state"), ble("drive-state"), plugged_in_now, recheck(state, &c)).await?;
         let _cycle_lock = tokio::task::spawn_blocking(|| sentryusb_drives::archive_mount_lock::acquire_path(
             Path::new("/tmp/archive-cycle.lock"), Duration::from_secs(5))).await??;
         ensure!(valid_cycle(&c), "Archive cancellation accepted before installation");
@@ -296,7 +317,7 @@ async fn coordinate(state: &AppState) -> Result<()> {
         deliver_pending().await;
         return Err(e);
     }
-    if attempt.target.is_empty() { available_notification(state).await?; }
+    if attempt.target.is_empty() || car_not_ready { available_notification(state).await?; }
     Ok(())
 }
 
@@ -548,6 +569,21 @@ mod tests {
         // A current driving gear in the same file wins.
         assert!(!gate_says_plugged_in(
             "charging_state=Complete\ncharging_state_age_s=30\nshift_state=Drive\nshift_state_age_s=5\nupdated=1000\n", 1010));
+    }
+
+    #[tokio::test]
+    async fn the_early_car_check_refuses_sentry_mode_and_an_unconfirmed_park() {
+        let ok = |value: &'static str| async move { Ok(value.to_owned()) };
+        car_is_ready(true, false, ok("Off"), ok("P"), || false).await.unwrap();
+        // Sentry Mode on: refused before the gear is asked for.
+        let refused = car_is_ready(true, false, ok("On"), async { panic!("gear is not asked once Sentry refuses") }, || false).await;
+        assert!(format!("{:#}", refused.unwrap_err()).contains("Sentry Mode"));
+        // The keep-awake that uses Sentry Mode does not ask for it.
+        car_is_ready(true, true, async { panic!("Sentry is not asked") }, ok("P"), || false).await.unwrap();
+        let refused = car_is_ready(true, false, ok("Off"), async { anyhow::bail!("BLE unavailable") }, || false).await;
+        assert!(format!("{:#}", refused.unwrap_err()).starts_with("Could not confirm vehicle is parked"));
+        // An unpaired install has no car to ask.
+        car_is_ready(false, false, async { panic!("not asked") }, async { panic!("not asked") }, || panic!("not asked")).await.unwrap();
     }
 
     #[tokio::test]

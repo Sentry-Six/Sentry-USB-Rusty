@@ -133,12 +133,18 @@ test('a chosen file uploads as the raw body with progress; a refusal shows the s
   }
 })
 
+/** Lets the restart watch's requests, which run one after another, finish. */
+async function settle() {
+  for (let i = 0; i < 10; i++) await act(async () => { await new Promise((resolve) => setImmediate(resolve)) })
+}
+
 test('Install starts the install and follows progress through the restart to the new version', async () => {
   let bootId = 'boot-before'
   let version = '2026.49.5'
   const page = await setup({
     'GET /api/system/update-file': () => Response.json({ staged: STAGED }),
     'GET /api/system/version': () => Response.json({ version, boot_id: bootId }),
+    'GET /api/setup/status': () => Response.json({ boot_id: bootId }),
     'POST /api/system/update-file/install': () => Response.json({ status: 'started' }),
   })
   const reload = mock.fn()
@@ -156,14 +162,58 @@ test('Install starts the install and follows progress through the restart to the
     await act(async () => mock.timers.tick(3000))
     assert.match(dialog(), /Waiting for Pi to come back online/)
     // Same boot: not done yet.
-    await act(async () => mock.timers.tick(3000))
+    await settle()
+    await act(async () => mock.timers.tick(1500))
+    await settle()
     assert.match(dialog(), /Waiting for Pi/)
     bootId = 'boot-after'
     version = '2026.49.5d'
-    await act(async () => mock.timers.tick(3000))
+    await act(async () => mock.timers.tick(1500))
+    await settle()
     assert.match(dialog(), /Update complete/)
     assert.match(dialog(), /2026\.49\.5d/)
-    await act(async () => mock.timers.tick(6000))
+    await act(async () => mock.timers.tick(1500))
+    assert.equal(reload.mock.callCount(), 1)
+  } finally {
+    mock.timers.reset()
+    await page.close()
+  }
+})
+
+test('a browser signed out by the restart is sent to the login page as soon as the Pi is back', async () => {
+  let bootId = 'boot-before'
+  let version = '2026.49.5'
+  const page = await setup({
+    'GET /api/system/update-file': () => Response.json({ staged: STAGED }),
+    'GET /api/system/version': () => bootId === 'boot-after'
+      ? Response.json({ error: 'Authentication required' }, { status: 401 })
+      : Response.json({ version, boot_id: bootId }),
+    'GET /api/setup/status': () => Response.json({ boot_id: bootId }),
+    'POST /api/system/update-file/install': () => Response.json({ status: 'started' }),
+  })
+  const reload = mock.fn()
+  Object.defineProperty(page.win.location, 'reload', { configurable: true, value: reload })
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  try {
+    await act(async () => page.button('Install')!.click())
+    assert.ok(page.calls.includes('POST /api/system/update-file/install'))
+    const dialog = () => page.win.document.querySelector('[role="dialog"]')?.textContent ?? ''
+    assert.match(dialog(), /Installing Update/)
+    await page.statusMessage({ status: 'downloading', percent: 40, message: 'Unpacking' })
+    assert.match(dialog(), /40%/)
+    await page.statusMessage({ status: 'restarting' })
+    assert.match(dialog(), /Restarting Pi/)
+    await act(async () => mock.timers.tick(3000))
+    assert.match(dialog(), /Waiting for Pi to come back online/)
+    // Same boot: not done yet.
+    await settle()
+    await act(async () => mock.timers.tick(1500))
+    await settle()
+    assert.match(dialog(), /Waiting for Pi/)
+    bootId = 'boot-after'
+    version = '2026.49.5d'
+    await act(async () => mock.timers.tick(1500))
+    await settle()
     assert.equal(reload.mock.callCount(), 1)
   } finally {
     mock.timers.reset()

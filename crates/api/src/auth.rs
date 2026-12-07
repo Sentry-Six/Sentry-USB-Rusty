@@ -187,24 +187,28 @@ impl AuthState {
         });
     }
 
+    /// What ties saved sessions to the login they were made with: sessions
+    /// saved under another username or password are not restored.
+    fn login_mark(&self) -> String {
+        let mut input = b"sentryusb-sessions\0".to_vec();
+        input.extend_from_slice(self.inner.username.as_bytes());
+        input.push(0);
+        input.extend_from_slice(self.inner.password.as_bytes());
+        hex::encode(ring::digest::digest(&ring::digest::SHA256, &input))
+    }
+
     fn load_from_disk(&self) {
         let path = &self.inner.sessions_file;
-        if !path.exists() {
+        let Ok(data) = std::fs::read_to_string(path) else { return };
+        let Ok(stored) = serde_json::from_str::<StoredSessions>(&data) else { return };
+        if stored.login != self.login_mark() {
             return;
         }
-        let data = match std::fs::read_to_string(path) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        let stored: HashMap<String, i64> = match serde_json::from_str(&data) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
 
         let mut loaded = 0;
         if let Ok(mut sessions) = self.inner.sessions.write() {
             let now = SystemTime::now();
-            for (token, unix) in stored {
+            for (token, unix) in stored.sessions {
                 let expiry = UNIX_EPOCH + Duration::from_secs(unix as u64);
                 if now < expiry {
                     sessions.insert(token, expiry);
@@ -222,7 +226,7 @@ impl AuthState {
         if path.as_os_str().is_empty() {
             return;
         }
-        let stored: HashMap<String, i64> = if let Ok(sessions) = self.inner.sessions.read() {
+        let sessions: HashMap<String, i64> = if let Ok(sessions) = self.inner.sessions.read() {
             sessions
                 .iter()
                 .filter_map(|(token, expiry)| {
@@ -236,28 +240,44 @@ impl AuthState {
             return;
         };
 
+        let stored = StoredSessions { login: self.login_mark(), sessions };
         if let Ok(data) = serde_json::to_vec(&stored) {
-            let _ = std::fs::write(path, data);
-            // Session tokens are bearer credentials; restrict the file to root.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+            // Session tokens are bearer credentials: the file is created for
+            // root only, then moved into place.
+            let staged = path.with_extension("json.new");
+            let written = {
+                use std::io::Write;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&staged).and_then(|mut file| file.write_all(&data))
+            };
+            if written.and_then(|()| std::fs::rename(&staged, path)).is_err() {
+                let _ = std::fs::remove_file(&staged);
             }
         }
     }
 }
 
+/// The sessions file: who was signed in, and the login they signed in with.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSessions {
+    login: String,
+    sessions: HashMap<String, i64>,
+}
+
 /// Initialize authentication from the config file.
 pub fn init_auth() -> AuthState {
     let config_path = sentryusb_config::find_config_path();
-    let sessions_file = Path::new(config_path)
-        .parent()
-        .unwrap_or(Path::new("/root"))
-        .join(".sentryusb-sessions.json");
+    // On the data partition: the file used to sit beside the config, on the
+    // system drive, which is read-only on a set-up Pi. Sign-ins were then
+    // never saved, and every restart, an update's included, signed the
+    // browser out.
+    let sessions_file = Path::new(sentryusb_config::mutable_dir()).join(".sentryusb-sessions.json");
 
     let (active, _, _) = match sentryusb_config::parse_file(config_path) {
         Ok((a, c)) => (a, c, ()),
@@ -648,6 +668,31 @@ mod media_gate_tests {
     }
 
     const CLIP: &str = "/TeslaCam/SavedClips/2024-01-01_12-00-00/2024-01-01_11-59-00-front.mp4";
+
+    #[test]
+    fn sign_ins_survive_a_restart_but_not_a_changed_login() {
+        let folder = std::env::temp_dir().join(format!("sentryusb-sessions-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(".sentryusb-sessions.json");
+        let start = |password: &str| {
+            let state = AuthState::with_login("scott", password, file.clone(), crate::integration::Access::open());
+            state.load_from_disk();
+            state
+        };
+
+        let token = start("first").create_session().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // The same login after a restart: still signed in.
+        assert!(start("first").validate_session(&token));
+        // A changed password: the saved sign-in is not restored.
+        assert!(!start("second").validate_session(&token));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[tokio::test]
     async fn media_and_memory_need_the_web_login_when_it_is_set() {

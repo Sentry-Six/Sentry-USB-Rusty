@@ -181,7 +181,7 @@ pub(crate) async fn start_install(
                     "status": "restarting",
                     "message": "Restarting Pi to apply update…"
                 }));
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
                 match sentryusb_shell::run("reboot", &[]).await {
                     Ok(_) => {
@@ -659,19 +659,10 @@ async fn install(
                 };
             match install_result {
                 Ok(_) if !layout.live => {}
-                Ok(_) => {
-                    // Activate the new sampler without waiting for reboot.
-                    let _ = sentryusb_shell::run(
-                        "systemctl",
-                        &["daemon-reload"],
-                    )
-                    .await;
-                    let _ = sentryusb_shell::run(
-                        "systemctl",
-                        &["restart", "sentryusb-telemetry"],
-                    )
-                    .await;
-                }
+                // The restart that ends every update starts the new sampler.
+                // Restarting it here as well cost up to four seconds, for a
+                // sampler that ran a few seconds before the Pi went down.
+                Ok(_) => {}
                 Err(e) => {
                     install_warnings.push(format!(
                         "telemetry binary install FAILED \
