@@ -85,6 +85,8 @@ pub struct KeyStore {
     path: PathBuf,
     /// The web login right now: `username\0password`, or none without one.
     login: Option<String>,
+    /// For a folder that is a mount point: whether the drive is mounted.
+    mounted: Option<fn(&Path) -> bool>,
     state: Mutex<State>,
 }
 
@@ -148,18 +150,27 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 impl KeyStore {
     /// Keys in memory only.
     pub fn in_memory(login: Option<(&str, &str)>) -> Self {
-        Self::at(PathBuf::new(), login)
+        Self::at(PathBuf::new(), login, None)
     }
 
     /// Keys kept in `folder`. `login` is the web login in force, if any.
     pub fn in_folder(folder: &Path, login: Option<(&str, &str)>) -> Self {
-        Self::at(folder.join(FILE_NAME), login)
+        Self::at(folder.join(FILE_NAME), login, None)
     }
 
-    fn at(path: PathBuf, login: Option<(&str, &str)>) -> Self {
+    /// Keys kept in `folder`, which is a drive's mount point: the folder is
+    /// there, empty, while the drive is not mounted, so a missing file only
+    /// means "no keys" once `mounted` says the drive is. Until then the keys
+    /// are not known, and a valid key is told to try again, not refused.
+    pub fn in_mounted_folder(folder: &Path, login: Option<(&str, &str)>, mounted: fn(&Path) -> bool) -> Self {
+        Self::at(folder.join(FILE_NAME), login, Some(mounted))
+    }
+
+    fn at(path: PathBuf, login: Option<(&str, &str)>, mounted: Option<fn(&Path) -> bool>) -> Self {
         let store = Self {
             path,
             login: login.map(|(username, password)| format!("{username}\0{password}")),
+            mounted,
             state: Mutex::new(State::default()),
         };
         // Reads the file now if it can, so a changed login signs Home
@@ -191,9 +202,12 @@ impl KeyStore {
                 state.loaded = true;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // No file yet is "no keys" only when its folder is there;
+                // No file yet is "no keys" only when its folder is there
+                // and, for a mount point, the drive is mounted on it;
                 // otherwise the drive it lives on isn't mounted yet.
-                state.loaded = self.path.parent().is_some_and(Path::is_dir);
+                state.loaded = self.path.parent().is_some_and(|folder| {
+                    folder.is_dir() && self.mounted.is_none_or(|mounted| mounted(folder))
+                });
             }
             Err(error) => {
                 warn!("[integration] the saved Home Assistant connections can't be read: {error}");
@@ -469,6 +483,37 @@ mod tests {
 
         std::fs::rename(&hidden, &folder).unwrap();
         assert_eq!(store.verify(&key, 300), Verdict::Valid);
+    }
+
+    #[test]
+    fn an_empty_mount_point_is_not_mistaken_for_no_keys() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static MOUNTED: AtomicBool = AtomicBool::new(false);
+        fn mounted(_: &Path) -> bool { MOUNTED.load(Ordering::SeqCst) }
+
+        // The drive's own folder, holding a key from an earlier run.
+        let drive = tempfile::tempdir().unwrap();
+        let key = KeyStore::in_folder(drive.path(), LOGIN).create("Home Assistant", 100).unwrap();
+        let keys_file = std::fs::read(drive.path().join(FILE_NAME)).unwrap();
+
+        // The daemon starts before the drive is mounted: the mount point is
+        // there and empty. The key is not refused, and no sign-in is taken.
+        let mount_point = tempfile::tempdir().unwrap();
+        let store = KeyStore::in_mounted_folder(mount_point.path(), LOGIN, mounted);
+        assert_eq!(store.verify(&key, 200), Verdict::Unavailable);
+        assert_eq!(store.create("Another", 200), None);
+        assert!(!mount_point.path().join(FILE_NAME).exists(), "nothing is written under the mount point");
+
+        // The drive arrives with its keys.
+        std::fs::write(mount_point.path().join(FILE_NAME), &keys_file).unwrap();
+        MOUNTED.store(true, Ordering::SeqCst);
+        assert_eq!(store.verify(&key, 300), Verdict::Valid);
+
+        // Mounted and really without a keys file: no keys, and a sign-in works.
+        let fresh = tempfile::tempdir().unwrap();
+        let store = KeyStore::in_mounted_folder(fresh.path(), LOGIN, mounted);
+        assert_eq!(store.verify(&key, 400), Verdict::Invalid);
+        assert!(store.create("Home Assistant", 400).is_some());
     }
 
     #[test]

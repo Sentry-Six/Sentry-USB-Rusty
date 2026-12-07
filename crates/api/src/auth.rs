@@ -281,13 +281,30 @@ pub fn init_auth() -> AuthState {
     let login = (!username.is_empty() && !password.is_empty()).then_some((username.as_str(), password.as_str()));
     let integration = crate::integration::Access::new(
         crate::integration::enabled_in(&active),
-        crate::integration::keys::KeyStore::in_folder(Path::new(sentryusb_config::mutable_dir()), login),
+        integration_keys(login),
     );
     let state = AuthState::with_login(&username, &password, sessions_file, integration);
 
     state.load_from_disk();
     state.start_cleanup_task();
     state
+}
+
+/// Home Assistant's keys live on the data partition. On a Pi that is the
+/// `/mutable` mount point, which exists, empty, until the partition is
+/// mounted: the store must not read that as "no keys", or a valid key is
+/// refused and Home Assistant asks its owner to sign in again. A folder
+/// chosen with SENTRYUSB_MUTABLE_DIR (development) is used as it is.
+fn integration_keys(login: Option<(&str, &str)>) -> crate::integration::keys::KeyStore {
+    use crate::integration::keys::KeyStore;
+    let folder = sentryusb_config::mutable_dir();
+    if folder == "/mutable" {
+        KeyStore::in_mounted_folder(Path::new(folder), login, |folder| {
+            sentryusb_drives::storage::is_separate_mount(&folder.to_string_lossy())
+        })
+    } else {
+        KeyStore::in_folder(Path::new(folder), login)
+    }
 }
 
 /// True when setup has written a completion marker.
