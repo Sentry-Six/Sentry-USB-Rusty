@@ -2121,7 +2121,10 @@ apply_swap_file_removed() {
 # archive, an update's included, took over two minutes.
 #
 # The unit now asks to be stopped at shutdown, before the shares are
-# unmounted, with a bounded stop. Same text as ARCHIVE_SERVICE in
+# unmounted, with a bounded stop. Once the loop has stopped it also takes the
+# drives back from the car (ExecStopPost): the USB gadget keeps the disk
+# images open, which kept /backingfiles from being unmounted, so the footage
+# partition was left for the next boot to recover. Same text as ARCHIVE_SERVICE in
 # crates/setup/src/system.rs. A unit someone has edited (another ExecStart)
 # is left alone.
 apply_archive_service_shutdown() {
@@ -2136,6 +2139,7 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
+ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
 TimeoutStopSec=25
 

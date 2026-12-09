@@ -479,6 +479,7 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
+ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
 TimeoutStopSec=25
 
@@ -1087,6 +1088,9 @@ mod archive_service_tests {
         assert!(has("Conflicts=shutdown.target") && has("Before=shutdown.target"));
         assert!(has("After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount"));
         assert!(has("TimeoutStopSec=25"));
+        // The drives come back from the car once the loop has stopped, so
+        // the footage partition can be unmounted. A failure is ignored.
+        assert!(has("ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh"));
         // The after-update patch and the legacy setup script write the same unit.
         let patch = include_str!("../../../setup/pi/apply-runtime-patches.sh");
         let legacy = include_str!("../../../setup/pi/configure.sh");

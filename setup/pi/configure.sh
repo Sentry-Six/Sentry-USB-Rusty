@@ -852,6 +852,7 @@ Before=shutdown.target
 [Service]
 Type=simple
 ExecStart=/bin/bash /root/bin/archiveloop
+ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh
 Restart=always
 TimeoutStopSec=25
 

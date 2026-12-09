@@ -63,6 +63,8 @@ grep -qx 'Conflicts=shutdown.target' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'Before=shutdown.target' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'After=mutable.mount backingfiles.mount mnt-archive.mount mnt-musicarchive.mount' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'TimeoutStopSec=25' "$SENTRYUSB_ARCHIVE_UNIT"
+# The drives come back from the car after the loop stops.
+grep -qx 'ExecStopPost=-/bin/bash /root/bin/disable_gadget.sh' "$SENTRYUSB_ARCHIVE_UNIT"
 # Still starts early and with the same program.
 grep -qx 'DefaultDependencies=no' "$SENTRYUSB_ARCHIVE_UNIT"
 grep -qx 'ExecStart=/bin/bash /root/bin/archiveloop' "$SENTRYUSB_ARCHIVE_UNIT"
