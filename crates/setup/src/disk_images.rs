@@ -140,10 +140,148 @@ fn image_fs_type(file: &Path) -> Option<FsType> {
     boot_sector_fs(&sector)
 }
 
+pub const FILESYSTEM_CHANGE_MARKER: &str = "/mutable/sentryusb-filesystem-change";
+
+const FILESYSTEM_CHANGE_LOCK: &str = "/run/sentryusb-filesystem-change.lock";
+
+pub struct FilesystemChangeLock {
+    _file: std::fs::File,
+}
+
+pub fn lock_filesystem_change() -> std::io::Result<FilesystemChangeLock> {
+    if std::env::var_os("SENTRYUSB_CONFIG_PATH").is_some_and(|v| !v.is_empty()) {
+        lock_filesystem_change_at(&std::env::temp_dir().join("sentryusb-filesystem-change.lock"))
+    } else {
+        lock_filesystem_change_at(Path::new(FILESYSTEM_CHANGE_LOCK))
+    }
+}
+
+fn lock_filesystem_change_at(path: &Path) -> std::io::Result<FilesystemChangeLock> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(FilesystemChangeLock { _file: file })
+}
+
+fn is_own_filesystem(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(dir), dir.parent().map(std::fs::metadata)) {
+        (Ok(dir), Some(Ok(parent))) => dir.dev() != parent.dev(),
+        _ => false,
+    }
+}
+
+pub fn exfat_setting(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+fn saved_exfat_setting() -> Option<bool> {
+    sentryusb_config::parse_file(sentryusb_config::find_config_path())
+        .ok()
+        .map(|(active, _)| exfat_setting(active.get("USE_EXFAT").map(String::as_str)))
+}
+
+pub struct FilesystemChangeRecord {
+    marker: PathBuf,
+    previous: Option<String>,
+}
+
+impl FilesystemChangeRecord {
+    pub fn undo(self) {
+        let _ = match self.previous {
+            Some(previous) => std::fs::write(&self.marker, previous),
+            None => std::fs::remove_file(&self.marker),
+        };
+    }
+}
+
+/// Call with `lock_filesystem_change` held, before the config is written.
+pub fn record_filesystem_change(
+    before: Option<&str>,
+    after: Option<&str>,
+    setup_finished: bool,
+) -> std::io::Result<Option<FilesystemChangeRecord>> {
+    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
+    if setup_finished
+        && exfat_change(before, after).is_some()
+        && !marker.parent().is_some_and(is_own_filesystem)
+    {
+        return Err(std::io::Error::other("/mutable is not mounted"));
+    }
+    record_filesystem_change_at(marker, before, after, setup_finished)
+}
+
+/// `None` unless the save sets USE_EXFAT to the other value.
+fn exfat_change(before: Option<&str>, after: Option<&str>) -> Option<bool> {
+    let after = exfat_setting(Some(after.filter(|value| !value.trim().is_empty())?));
+    (exfat_setting(before) != after).then_some(after)
+}
+
+fn record_filesystem_change_at(
+    marker: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    setup_finished: bool,
+) -> std::io::Result<Option<FilesystemChangeRecord>> {
+    if !setup_finished && !marker.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    let previous = std::fs::read_to_string(marker).ok();
+    let stale = previous
+        .as_deref()
+        .is_some_and(|recorded| !change_is_to(Some(recorded), exfat_setting(before)));
+    match exfat_change(before, after) {
+        Some(after) => std::fs::write(marker, if after { "true" } else { "false" })?,
+        None if stale => std::fs::remove_file(marker)?,
+        None => return Ok(None),
+    }
+    Ok(Some(FilesystemChangeRecord { marker: marker.to_path_buf(), previous }))
+}
+
+fn filesystem_change_pending_at(marker: &Path, use_exfat: bool) -> bool {
+    change_is_to(std::fs::read_to_string(marker).ok().as_deref(), use_exfat)
+}
+
+fn change_is_to(recorded: Option<&str>, use_exfat: bool) -> bool {
+    match recorded.map(str::trim) {
+        Some("true") => use_exfat,
+        Some("false") => !use_exfat,
+        _ => false,
+    }
+}
+
+fn finish_filesystem_change(marker: &Path, read: Option<&str>, acted: bool, saved: Option<bool>) {
+    let Some(read) = read else { return };
+    if std::fs::read_to_string(marker).ok().as_deref() != Some(read) {
+        return;
+    }
+    let waiting = !acted && saved.is_some_and(|saved| change_is_to(Some(read), saved));
+    if !waiting {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+async fn finish_filesystem_change_locked(read: Option<String>, acted: bool) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(_lock) = lock_filesystem_change() {
+            let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
+            finish_filesystem_change(marker, read.as_deref(), acted, saved_exfat_setting());
+        }
+    })
+    .await;
+}
+
+fn filesystem_change_after_save_at(marker: &Path, saved: Option<bool>, requested: &str) -> bool {
+    let use_exfat = exfat_setting(Some(requested));
+    match saved {
+        Some(saved) if saved != use_exfat => !requested.trim().is_empty(),
+        _ => filesystem_change_pending_at(marker, use_exfat),
+    }
+}
+
 /// Check if an existing image file matches the requested size (within 10MB)
-/// and holds the wanted filesystem. An image whose filesystem can't be read
+/// and holds the wanted filesystem (if any). An image whose filesystem can't be read
 /// counts as matching: it is never recreated on a guess.
-fn image_matches(file: &Path, requested_kb: u64, wanted: FsType) -> bool {
+fn image_matches(file: &Path, requested_kb: u64, wanted: Option<FsType>) -> bool {
     if requested_kb == 0 {
         return !file.exists();
     }
@@ -155,7 +293,7 @@ fn image_matches(file: &Path, requested_kb: u64, wanted: FsType) -> bool {
     if diff >= 10240 {
         return false;
     }
-    image_fs_type(file).is_none_or(|found| found == wanted)
+    wanted.is_none_or(|wanted| image_fs_type(file).is_none_or(|found| found == wanted))
 }
 
 /// A drive image setup has been asked for: name, label, size in KB, file.
@@ -178,7 +316,7 @@ fn requested_images(dir: &Path, requested: impl Fn(&str) -> String) -> Result<Ve
         .collect()
 }
 
-fn all_images_match(images: &[RequestedImage], wanted: FsType) -> bool {
+fn all_images_match(images: &[RequestedImage], wanted: Option<FsType>) -> bool {
     images.iter().all(|(_, _, size_kb, file)| image_matches(file, *size_kb, wanted))
 }
 
@@ -191,18 +329,24 @@ async fn exfat_kernel_support() -> bool {
 }
 
 /// Whether setup will leave the disk images alone: every requested image
-/// already exists at its requested size with the requested filesystem, and
+/// already exists at its requested size (and filesystem, if `USE_EXFAT` changes), and
 /// no legacy wraps disk is waiting to be removed. `create_disk_images` skips
 /// all its work on the same test, so a caller can tell beforehand that the
 /// images need no free space. `requested` returns the value of a setting
 /// (`*_SIZE`, `USE_EXFAT`), empty when unset.
 pub async fn images_already_match(requested: impl Fn(&str) -> String) -> bool {
-    // Same reading of the setting as `SetupEnv::get_bool("USE_EXFAT", false)`.
-    let use_exfat = requested("USE_EXFAT") == "true" && exfat_kernel_support().await;
-    images_already_match_in(Path::new(BACKINGFILES), requested, FsType::from_use_exfat(use_exfat))
+    let requested_exfat = requested("USE_EXFAT");
+    let use_exfat_cfg = exfat_setting(Some(requested_exfat.as_str()));
+    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
+    let wanted = if filesystem_change_after_save_at(marker, saved_exfat_setting(), &requested_exfat) {
+        Some(FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await))
+    } else {
+        None
+    };
+    images_already_match_in(Path::new(BACKINGFILES), requested, wanted)
 }
 
-fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String, wanted: FsType) -> bool {
+fn images_already_match_in(dir: &Path, requested: impl Fn(&str) -> String, wanted: Option<FsType>) -> bool {
     if dir.join("wraps_disk.bin").exists() {
         return false;
     }
@@ -363,11 +507,19 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
         purge_legacy_wraps_disk();
     }
 
-    // An image is kept only when it also holds the requested filesystem.
     // Without kernel exFAT the images are made FAT32, so a FAT32 image is
     // what this setting gives here and is not recreated on every run.
+    let marker = Path::new(FILESYSTEM_CHANGE_MARKER);
+    let recorded = std::fs::read_to_string(marker).ok();
+    let reformat = change_is_to(recorded.as_deref(), use_exfat_cfg);
     let wanted_cfg = FsType::from_use_exfat(use_exfat_cfg && exfat_kernel_support().await);
-    if all_images_match(&sizes, wanted_cfg) && !legacy_wraps {
+    if all_images_match(&sizes, reformat.then_some(wanted_cfg)) && !legacy_wraps {
+        for (name, _, _, filename) in &sizes {
+            if let Some(found) = image_fs_type(filename).filter(|found| *found != wanted_cfg) {
+                emitter.progress(&filesystem_note(name, found, wanted_cfg, false));
+            }
+        }
+        finish_filesystem_change_locked(recorded, reformat).await;
         return Ok(false);
     }
 
@@ -381,11 +533,13 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
     // could not be installed either, FAT32 images are already what this run
     // would make.
     let wanted = FsType::from_use_exfat(use_exfat);
-    if wanted != wanted_cfg && all_images_match(&sizes, wanted) && !legacy_wraps {
+    if reformat && wanted != wanted_cfg && all_images_match(&sizes, Some(wanted)) && !legacy_wraps {
         emitter.progress("Drive images kept as FAT32.");
+        finish_filesystem_change_locked(recorded, true).await;
         return Ok(false);
     }
 
+    let fs_rule = reformat.then_some(wanted);
     for (name, _, size_kb, filename) in &sizes {
         if *size_kb == 0 || !filename.exists() {
             continue;
@@ -395,9 +549,8 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
                 "WARNING: could not read the filesystem type of the {} drive image — keeping it as it is",
                 name,
             )),
-            Some(found) if found != wanted => emitter.progress(&format!(
-                "Filesystem type of the {} drive changes from {} to {}.",
-                name, found.name(), wanted.name(),
+            Some(found) if found != wanted => emitter.progress(&filesystem_note(
+                name, found, wanted, !image_matches(filename, *size_kb, fs_rule),
             )),
             Some(_) => {}
         }
@@ -427,17 +580,28 @@ pub async fn create_disk_images(env: &SetupEnv, emitter: &SetupEmitter) -> Resul
 
     // Create/update each drive
     for (name, label, size_kb, filename) in &sizes {
-        if image_matches(filename, *size_kb, wanted) {
+        if image_matches(filename, *size_kb, fs_rule) {
             continue;
         }
         emitter.progress(&format!("Recreating {} drive ({}K)...", name, size_kb));
         create_drive(name, label, *size_kb, use_exfat, emitter).await?;
     }
 
+    finish_filesystem_change_locked(recorded, reformat).await;
     emitter.progress("Disk image creation complete.");
     Ok(true)
 }
 
+fn filesystem_note(name: &str, found: FsType, wanted: FsType, recreated: bool) -> String {
+    if recreated {
+        format!("Filesystem type of the {} drive changes from {} to {}.", name, found.name(), wanted.name())
+    } else {
+        format!(
+            "The {} drive stays {}: USE_EXFAT asks for {} but was not changed, so its footage is kept.",
+            name, found.name(), wanted.name(),
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -494,7 +658,7 @@ mod tests {
     fn existing_images_at_the_requested_sizes_need_no_work() {
         let dir = scratch("sizes");
         image(&dir, "cam_disk.bin", 64);
-        let fat = FsType::Fat32;
+        let fat = Some(FsType::Fat32);
 
         // A full drive is fine when the image is already there at that size.
         assert!(images_already_match_in(&dir, cam("64M"), fat));
@@ -551,22 +715,22 @@ mod tests {
 
         // The same type keeps the image; the other type recreates it.
         formatted(&dir, "cam_disk.bin", 64, Some(FsType::Exfat));
-        assert!(image_matches(&file, kb, FsType::Exfat));
-        assert!(!image_matches(&file, kb, FsType::Fat32));
+        assert!(image_matches(&file, kb, Some(FsType::Exfat)));
+        assert!(!image_matches(&file, kb, Some(FsType::Fat32)));
         formatted(&dir, "cam_disk.bin", 64, Some(FsType::Fat32));
-        assert!(image_matches(&file, kb, FsType::Fat32));
-        assert!(!image_matches(&file, kb, FsType::Exfat));
+        assert!(image_matches(&file, kb, Some(FsType::Fat32)));
+        assert!(!image_matches(&file, kb, Some(FsType::Exfat)));
         // A size change still recreates it whatever it holds.
-        assert!(!image_matches(&file, 2 * kb, FsType::Fat32));
+        assert!(!image_matches(&file, 2 * kb, Some(FsType::Fat32)));
 
         // A type that can't be read never costs the image.
         formatted(&dir, "cam_disk.bin", 64, None);
-        assert!(image_matches(&file, kb, FsType::Exfat));
-        assert!(image_matches(&file, kb, FsType::Fat32));
+        assert!(image_matches(&file, kb, Some(FsType::Exfat)));
+        assert!(image_matches(&file, kb, Some(FsType::Fat32)));
 
         // A removed drive is still a removed drive.
-        assert!(!image_matches(&file, 0, FsType::Fat32));
-        assert!(image_matches(&dir.join("music_disk.bin"), 0, FsType::Exfat));
+        assert!(!image_matches(&file, 0, Some(FsType::Fat32)));
+        assert!(image_matches(&dir.join("music_disk.bin"), 0, Some(FsType::Exfat)));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -585,13 +749,14 @@ mod tests {
         for wanted in [FsType::Exfat, FsType::Fat32] {
             // The answer the preflight gets is the one setup acts on.
             let images = requested_images(&dir, sizes).unwrap();
-            assert_eq!(images_already_match_in(&dir, sizes, wanted), all_images_match(&images, wanted));
-            assert_eq!(images_already_match_in(&dir, sizes, wanted), wanted == FsType::Exfat);
+            assert_eq!(images_already_match_in(&dir, sizes, Some(wanted)), all_images_match(&images, Some(wanted)));
+            assert_eq!(images_already_match_in(&dir, sizes, Some(wanted)), wanted == FsType::Exfat);
         }
         // One image of the other type is enough.
         formatted(&dir, "music_disk.bin", 16, Some(FsType::Fat32));
-        assert!(!images_already_match_in(&dir, sizes, FsType::Exfat));
-        assert!(!images_already_match_in(&dir, sizes, FsType::Fat32));
+        assert!(!images_already_match_in(&dir, sizes, Some(FsType::Exfat)));
+        assert!(!images_already_match_in(&dir, sizes, Some(FsType::Fat32)));
+        assert!(images_already_match_in(&dir, sizes, None));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -606,11 +771,169 @@ mod tests {
         let (use_exfat_cfg, exfat_available) = (true, false);
         let wanted = FsType::from_use_exfat(use_exfat_cfg && exfat_available);
         assert_eq!(wanted, FsType::Fat32);
-        assert!(images_already_match_in(&dir, cam("64M"), wanted));
-        assert!(images_already_match_in(&dir, cam("64M"), wanted));
+        assert!(images_already_match_in(&dir, cam("64M"), Some(wanted)));
+        assert!(images_already_match_in(&dir, cam("64M"), Some(wanted)));
         // Once exFAT works the setting takes effect.
-        assert!(!images_already_match_in(&dir, cam("64M"), FsType::from_use_exfat(true)));
+        assert!(!images_already_match_in(&dir, cam("64M"), Some(FsType::from_use_exfat(true))));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drive_is_reformatted_only_after_a_save_changed_the_setting() {
+        let dir = scratch("marker");
+        let marker = dir.join("filesystem-change");
+
+        assert!(!filesystem_change_pending_at(&marker, true));
+        assert!(!filesystem_change_pending_at(&marker, false));
+
+        for (before, after) in [
+            (Some("true"), Some("true")),
+            (None, Some("false")),
+            (Some("false"), None),
+            (None, None),
+            (Some("true"), None),
+            (Some("true"), Some("")),
+            (Some("true"), Some("  ")),
+        ] {
+            assert!(record_filesystem_change_at(&marker, before, after, true).unwrap().is_none());
+        }
+        assert!(!marker.exists());
+
+        assert!(record_filesystem_change_at(&marker, None, Some("true"), true).unwrap().is_some());
+        assert!(filesystem_change_pending_at(&marker, true));
+        assert!(!filesystem_change_pending_at(&marker, false));
+        assert!(record_filesystem_change_at(&marker, Some("true"), Some("true"), true).unwrap().is_none());
+        assert!(filesystem_change_pending_at(&marker, true));
+        assert!(record_filesystem_change_at(&marker, Some("true"), None, true).unwrap().is_none());
+        assert!(filesystem_change_pending_at(&marker, true));
+        let back = record_filesystem_change_at(&marker, Some("true"), Some("false"), true).unwrap().unwrap();
+        assert!(filesystem_change_pending_at(&marker, false));
+        assert!(!filesystem_change_pending_at(&marker, true));
+        back.undo();
+        assert!(filesystem_change_pending_at(&marker, true));
+        std::fs::remove_file(&marker).unwrap();
+        record_filesystem_change_at(&marker, None, Some("true"), true).unwrap().unwrap().undo();
+        assert!(!marker.exists());
+
+        std::fs::write(&marker, "false").unwrap();
+        let cleared = record_filesystem_change_at(&marker, Some("true"), None, true).unwrap().unwrap();
+        assert!(!marker.exists());
+        cleared.undo();
+        assert!(filesystem_change_pending_at(&marker, false));
+        assert!(record_filesystem_change_at(&marker, Some("false"), None, true).unwrap().is_none());
+        assert!(record_filesystem_change_at(&marker, None, Some(""), true).unwrap().is_none());
+        assert!(filesystem_change_pending_at(&marker, false));
+        assert!(record_filesystem_change_at(&marker, Some("true"), Some("true"), true).unwrap().is_some());
+        assert!(!marker.exists());
+
+        std::fs::write(&marker, "yes").unwrap();
+        assert!(!filesystem_change_pending_at(&marker, true));
+        assert!(!filesystem_change_pending_at(&marker, false));
+
+        let missing = dir.join("no-such-dir").join("filesystem-change");
+        assert!(record_filesystem_change_at(&missing, None, Some("true"), false).unwrap().is_none());
+        assert!(record_filesystem_change_at(&missing, None, Some("true"), true).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_change_lock_is_held_until_dropped() {
+        let dir = scratch("lock");
+        let path = dir.join("change.lock");
+        let held = lock_filesystem_change_at(&path).unwrap();
+        let other = std::fs::File::open(&path).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mount_point_is_told_from_a_plain_directory() {
+        let dir = scratch("mount");
+        assert!(!is_own_filesystem(&dir));
+        assert!(!is_own_filesystem(&dir.join("missing")));
+        assert!(!is_own_filesystem(Path::new("/")));
+        assert!(is_own_filesystem(Path::new("/proc")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_clears_only_the_change_it_is_done_with() {
+        let dir = scratch("finish");
+        let marker = dir.join("filesystem-change");
+
+        std::fs::write(&marker, "true").unwrap();
+        finish_filesystem_change(&marker, Some("true"), true, Some(true));
+        assert!(!marker.exists());
+        std::fs::write(&marker, "yes").unwrap();
+        finish_filesystem_change(&marker, Some("yes"), false, Some(true));
+        assert!(!marker.exists());
+        std::fs::write(&marker, "true").unwrap();
+        finish_filesystem_change(&marker, Some("true"), false, Some(false));
+        assert!(!marker.exists());
+        std::fs::write(&marker, "true").unwrap();
+        finish_filesystem_change(&marker, Some("true"), false, Some(true));
+        assert!(filesystem_change_pending_at(&marker, true));
+        std::fs::write(&marker, "false").unwrap();
+        finish_filesystem_change(&marker, Some("true"), true, Some(false));
+        assert!(filesystem_change_pending_at(&marker, false));
+        finish_filesystem_change(&marker, None, false, Some(true));
+        assert!(marker.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drive_that_disagrees_with_an_unchanged_setting_is_kept() {
+        let dir = scratch("unchanged");
+        let kb = 64 * 1024;
+        let file = dir.join("cam_disk.bin");
+
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Exfat));
+        assert!(image_matches(&file, kb, None));
+        assert!(images_already_match_in(&dir, cam("64M"), None));
+        formatted(&dir, "cam_disk.bin", 64, Some(FsType::Fat32));
+        assert!(image_matches(&file, kb, None));
+        assert!(images_already_match_in(&dir, cam("64M"), None));
+        assert!(!image_matches(&file, 2 * kb, None));
+        assert!(!images_already_match_in(&dir, cam("128M"), None));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_preflight_sees_the_change_a_save_would_record() {
+        let dir = scratch("after-save");
+        let marker = dir.join("filesystem-change");
+
+        assert!(!filesystem_change_after_save_at(&marker, Some(false), "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), "true"));
+        assert!(filesystem_change_after_save_at(&marker, Some(false), "true"));
+        assert!(filesystem_change_after_save_at(&marker, Some(true), "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), ""));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), " "));
+        std::fs::write(&marker, "true").unwrap();
+        assert!(filesystem_change_after_save_at(&marker, Some(true), "true"));
+        assert!(filesystem_change_after_save_at(&marker, None, "true"));
+        assert!(!filesystem_change_after_save_at(&marker, None, "false"));
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), ""));
+        std::fs::write(&marker, "false").unwrap();
+        assert!(!filesystem_change_after_save_at(&marker, Some(true), ""));
+        assert!(filesystem_change_after_save_at(&marker, Some(false), ""));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_setup_log_says_whether_a_drive_is_remade_or_kept() {
+        assert_eq!(
+            filesystem_note("cam", FsType::Exfat, FsType::Fat32, true),
+            "Filesystem type of the cam drive changes from exFAT to FAT32.",
+        );
+        let kept = filesystem_note("cam", FsType::Exfat, FsType::Fat32, false);
+        assert!(kept.starts_with("The cam drive stays exFAT"), "{kept}");
     }
 }
