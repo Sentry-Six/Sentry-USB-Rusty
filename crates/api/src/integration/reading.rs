@@ -79,6 +79,26 @@ pub struct Snapshot {
     pub update_available: Option<bool>,
     /// The newest release the last update check found.
     pub latest_version: Option<String>,
+    /// The Pi's own readings, as the Dashboard's System, Network and Storage
+    /// cards show them.
+    pub cpu_temp_c: Option<f64>,
+    pub fan_rpm: Option<i64>,
+    pub supply_voltage: Option<f64>,
+    pub uptime_secs: Option<i64>,
+    pub storage_reserve_bytes: Option<u64>,
+    /// `healthy`, `warn` or `fail`.
+    pub storage_health: Option<String>,
+    pub cleanup_state: Option<String>,
+    /// The USB link to the car as the kernel names it, e.g. `configured`.
+    pub usb_state: Option<String>,
+    pub drives_active: Option<bool>,
+    /// Seconds since the car last wrote to the dashcam drive.
+    pub last_camera_write_secs: Option<i64>,
+    pub wifi_signal_dbm: Option<i64>,
+    pub wifi_rx_bps: Option<u64>,
+    pub wifi_tx_bps: Option<u64>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_ip: Option<String>,
 }
 
 /// The display units chosen in Settings. The status values are always
@@ -195,12 +215,47 @@ pub async fn collect(state: AppState) -> Reading {
     if car {
         let sample = crate::ble::latest_car_sample(&state).await.unwrap_or(Value::Null);
         let (_, Json(charge)) = crate::charging::current_charging(State(state.clone())).await;
-        let (_, Json(bluetooth)) = crate::ble::ble_connected(State(state)).await;
+        let (_, Json(bluetooth)) = crate::ble::ble_connected(State(state.clone())).await;
         fill_car(&mut snapshot, &sample, &charge, &bluetooth);
     }
+    let (_, Json(status)) = crate::status::get_status(State(state)).await;
+    fill_pi(&mut snapshot, &status);
     let version = pi.version.clone();
     pi.fill(&mut snapshot);
     Reading { car, version, units, controls, snapshot }
+}
+
+/// Copies the Pi's own readings out of `/api/status`, the response behind
+/// the Dashboard's System, Network and Storage cards. A reading the board
+/// does not have (no fan, no supply sensor, Wi-Fi down) has no value.
+fn fill_pi(snapshot: &mut Snapshot, status: &Value) {
+    // The status mixes numbers and numbers written as text.
+    let number = |value: &Value| value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|v| v.is_finite());
+    let text = |value: &Value| value.as_str().map(str::trim).filter(|v| !v.is_empty() && *v != "unknown").map(str::to_owned);
+    // Thousandths of a degree, as the kernel reports it.
+    snapshot.cpu_temp_c = number(&status["cpu_temp"]).filter(|v| *v > 0.0).map(|v| v / 1000.0);
+    snapshot.fan_rpm = number(&status["fan_speed"]).filter(|v| *v >= 0.0).map(|v| v as i64);
+    snapshot.supply_voltage = number(&status["supply_voltage"]).filter(|v| *v > 0.0);
+    snapshot.uptime_secs = number(&status["uptime"]).filter(|v| *v >= 0.0).map(|v| v as i64);
+    let health = &status["storage_health"];
+    if health["total_bytes"].as_u64().is_some_and(|total| total > 0) {
+        snapshot.storage_reserve_bytes = health["reserve_bytes"].as_u64();
+        snapshot.storage_health = text(&health["state"]);
+        snapshot.cleanup_state = text(&health["cleanup_state"]);
+    }
+    snapshot.usb_state = text(&status["udc_state"]);
+    snapshot.drives_active = status["drives_active"].as_str().map(|v| v == "yes");
+    snapshot.last_camera_write_secs = status["cam_last_write_secs"].as_i64().filter(|v| *v >= 0);
+    // Wi-Fi values only while it is connected.
+    if let Some(ssid) = text(&status["wifi_ssid"]) {
+        snapshot.wifi_ssid = Some(ssid);
+        snapshot.wifi_ip = text(&status["wifi_ip"]);
+        snapshot.wifi_signal_dbm = status["wifi_signal_dbm"].as_i64();
+        if status["wifi_rate_state"] == "live" {
+            snapshot.wifi_rx_bps = status["wifi_rx_bps"].as_u64();
+            snapshot.wifi_tx_bps = status["wifi_tx_bps"].as_u64();
+        }
+    }
 }
 
 /// Copies the car values out of the responses the dashboard reads:
@@ -352,6 +407,22 @@ pub fn status_json(id: &str, reading: &Reading, now: DateTime<Utc>) -> Value {
             "storage_free_gb": rounded(storage.map(|(free, _)| free as f64 / BYTES_PER_GB), 1),
             "storage_used_percent":
                 rounded(storage.map(|(free, total)| (total - free) as f64 * 100.0 / total as f64), 1),
+            "storage_total_gb": rounded(storage.map(|(_, total)| total as f64 / BYTES_PER_GB), 1),
+            "storage_reserve_gb": rounded(snapshot.storage_reserve_bytes.map(|v| v as f64 / BYTES_PER_GB), 1),
+            "storage_health": text(snapshot.storage_health.as_deref()),
+            "cleanup_state": text(snapshot.cleanup_state.as_deref()),
+            "cpu_temp_c": rounded(snapshot.cpu_temp_c, 1),
+            "fan_rpm": snapshot.fan_rpm,
+            "supply_voltage_v": rounded(snapshot.supply_voltage, 3),
+            "uptime_s": snapshot.uptime_secs,
+            "usb_state": text(snapshot.usb_state.as_deref()),
+            "drives_active": snapshot.drives_active,
+            "last_camera_write_s": snapshot.last_camera_write_secs,
+            "wifi_signal_dbm": snapshot.wifi_signal_dbm,
+            "wifi_rx_mbps": rounded(snapshot.wifi_rx_bps.map(|v| v as f64 / 1e6), 2),
+            "wifi_tx_mbps": rounded(snapshot.wifi_tx_bps.map(|v| v as f64 / 1e6), 2),
+            "wifi_ssid": text(snapshot.wifi_ssid.as_deref()),
+            "wifi_ip": text(snapshot.wifi_ip.as_deref()),
             "snapshot_count": snapshot.snapshot_count,
             "update_available": snapshot.update_available,
             "latest_version": text(snapshot.latest_version.as_deref()),
@@ -399,6 +470,21 @@ mod tests {
                 snapshot_count: Some(37),
                 update_available: Some(false),
                 latest_version: Some("v2026.49.4".into()),
+                cpu_temp_c: Some(49.04),
+                fan_rpm: Some(2831),
+                supply_voltage: Some(4.9351),
+                uptime_secs: Some(280_500),
+                storage_reserve_bytes: Some(60_000_000_000),
+                storage_health: Some("healthy".into()),
+                cleanup_state: Some("healthy".into()),
+                usb_state: Some("configured".into()),
+                drives_active: Some(true),
+                last_camera_write_secs: Some(17),
+                wifi_signal_dbm: Some(-38),
+                wifi_rx_bps: Some(20_000),
+                wifi_tx_bps: Some(1_234_567),
+                wifi_ssid: Some("Home".into()),
+                wifi_ip: Some("192.0.2.10".into()),
             },
         }
     }
@@ -445,6 +531,41 @@ mod tests {
     }
 
     #[test]
+    fn the_pis_own_readings_come_from_the_dashboard_status() {
+        let mut snapshot = Snapshot::default();
+        fill_pi(&mut snapshot, &json!({
+            "cpu_temp": "58400", "fan_speed": "4367", "supply_voltage": 4.9902, "uptime": "6900.17",
+            "udc_state": "configured", "drives_active": "yes", "cam_last_write_secs": 3,
+            "storage_health": { "state": "healthy", "cleanup_state": "healthy", "reserve_bytes": 40_810_684_291u64, "total_bytes": 992_417_779_712u64 },
+            "wifi_ssid": "Home", "wifi_ip": "192.0.2.10", "wifi_signal_dbm": -62,
+            "wifi_rate_state": "live", "wifi_rx_bps": 834_211, "wifi_tx_bps": 199_513_661,
+        }));
+        assert_eq!(snapshot.cpu_temp_c, Some(58.4));
+        assert_eq!((snapshot.fan_rpm, snapshot.uptime_secs), (Some(4367), Some(6900)));
+        assert_eq!(snapshot.supply_voltage, Some(4.9902));
+        assert_eq!(snapshot.usb_state.as_deref(), Some("configured"));
+        assert_eq!((snapshot.drives_active, snapshot.last_camera_write_secs), (Some(true), Some(3)));
+        assert_eq!(snapshot.storage_health.as_deref(), Some("healthy"));
+        assert_eq!(snapshot.storage_reserve_bytes, Some(40_810_684_291));
+        assert_eq!((snapshot.wifi_signal_dbm, snapshot.wifi_rx_bps, snapshot.wifi_tx_bps), (Some(-62), Some(834_211), Some(199_513_661)));
+
+        // A board without a fan or supply sensor, Wi-Fi down, drive unmounted:
+        // no value, never zero.
+        let mut bare = Snapshot::default();
+        fill_pi(&mut bare, &json!({
+            "cpu_temp": "", "fan_speed": "", "uptime": "12.5", "udc_state": "", "drives_active": "no", "cam_last_write_secs": -1,
+            "storage_health": { "state": "unknown", "cleanup_state": "unknown", "reserve_bytes": 0, "total_bytes": 0 },
+            "wifi_ssid": "", "wifi_ip": "", "wifi_rate_state": "disconnected", "wifi_rx_bps": 0, "wifi_tx_bps": 0,
+        }));
+        assert_eq!(bare, Snapshot { uptime_secs: Some(12), drives_active: Some(false), ..Snapshot::default() });
+
+        // Connected, but the rate sampler has nothing fresh: no stale rates.
+        let mut stale = Snapshot::default();
+        fill_pi(&mut stale, &json!({ "wifi_ssid": "Home", "wifi_rate_state": "stale", "wifi_rx_bps": 5, "wifi_tx_bps": 5 }));
+        assert_eq!((stale.wifi_ssid.as_deref(), stale.wifi_rx_bps, stale.wifi_tx_bps), (Some("Home"), None, None));
+    }
+
+    #[test]
     fn the_status_has_the_contract_shape_with_or_without_values() {
         let expected = [
             "car.battery_level", "car.bluetooth_connected", "car.charge_limit", "car.charge_port_open",
@@ -455,8 +576,12 @@ mod tests {
             "car.tire_pressure_fr_bar", "car.tire_pressure_rl_bar", "car.tire_pressure_rr_bar",
             "controls.charging", "controls.climate", "controls.sentry",
             "id",
-            "pi.archive_state", "pi.last_archive_at", "pi.latest_version", "pi.snapshot_count",
-            "pi.storage_free_gb", "pi.storage_used_percent", "pi.update_available",
+            "pi.archive_state", "pi.cleanup_state", "pi.cpu_temp_c", "pi.drives_active", "pi.fan_rpm",
+            "pi.last_archive_at", "pi.last_camera_write_s", "pi.latest_version", "pi.snapshot_count",
+            "pi.storage_free_gb", "pi.storage_health", "pi.storage_reserve_gb", "pi.storage_total_gb",
+            "pi.storage_used_percent", "pi.supply_voltage_v", "pi.update_available", "pi.uptime_s",
+            "pi.usb_state", "pi.wifi_ip", "pi.wifi_rx_mbps", "pi.wifi_signal_dbm", "pi.wifi_ssid",
+            "pi.wifi_tx_mbps",
             "units.distance", "units.pressure", "units.temperature",
             "updated_at", "version",
         ];
@@ -503,6 +628,22 @@ mod tests {
                     "last_archive_at": "2026-12-04T16:00:00Z",
                     "storage_free_gb": 120.0,
                     "storage_used_percent": 75.0,
+                    "storage_total_gb": 480.0,
+                    "storage_reserve_gb": 60.0,
+                    "storage_health": "healthy",
+                    "cleanup_state": "healthy",
+                    "cpu_temp_c": 49.0,
+                    "fan_rpm": 2831,
+                    "supply_voltage_v": 4.935,
+                    "uptime_s": 280_500,
+                    "usb_state": "configured",
+                    "drives_active": true,
+                    "last_camera_write_s": 17,
+                    "wifi_signal_dbm": -38,
+                    "wifi_rx_mbps": 0.02,
+                    "wifi_tx_mbps": 1.23,
+                    "wifi_ssid": "Home",
+                    "wifi_ip": "192.0.2.10",
                     "snapshot_count": 37,
                     "update_available": false,
                     "latest_version": "v2026.49.4",
