@@ -93,13 +93,13 @@ Plus a **high-quality MicroSD card sized for the storage layout you choose** and
 </p>
 
 <p align="center">
-  <img src="docs/images/setup-wizard.png" alt="Setup Wizard" width="900"><br>
-  <em>11-step setup wizard. No SSH, no config files.</em>
+  <img src="docs/images/settings.png" alt="Settings" width="900"><br>
+  <em>Everything reconfigurable from the browser. No SSH, no config files.</em>
 </p>
 
 <p align="center">
-  <img src="docs/images/settings.png" alt="Settings" width="900"><br>
-  <em>Everything reconfigurable from the browser.</em>
+  <img src="docs/images/settings-integrations.png" alt="Settings, Integrations" width="900"><br>
+  <em>Home Assistant, with only the controls you allow.</em>
 </p>
 
 ---
