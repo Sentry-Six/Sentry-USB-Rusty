@@ -85,9 +85,11 @@ append_cmdline_txt_param fsck.mode=auto
 append_cmdline_txt_param noswap
 append_cmdline_txt_param ro
 
-# set root and mutable max mount count to 1, so they're checked every boot
+# root is checked every boot; the data partition gets a full check every tenth
+# start (its journal is replayed on the others), since that check holds up
+# the web server and the archive loop
 tune2fs -c 1 "$ROOT_PARTITION_DEVICE" || log_progress "tune2fs failed for rootfs"
-tune2fs -c 1 /dev/disk/by-label/mutable || log_progress "tune2fs failed for mutable"
+tune2fs -c 10 /dev/disk/by-label/mutable || log_progress "tune2fs failed for mutable"
 
 # we're not using swap, so delete the swap file for some extra space
 rm -f /var/swap

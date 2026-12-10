@@ -104,14 +104,18 @@ pub async fn make_readonly(env: &SetupEnv, emitter: &SetupEmitter) -> Result<boo
         append_cmdline_param(cmdline_path, "ro")?;
     }
 
-    // ---- tune2fs: check every boot ----
+    // ---- tune2fs: how often each partition gets a full check at boot ----
+    // The data partition gates the web server and the archive loop, and a
+    // full check of it took about five seconds of every start. Its journal
+    // is replayed on every start regardless; the full check runs every
+    // tenth.
     if let Some(root_dev) = &env.root_partition {
         if let Err(e) = sentryusb_shell::run("tune2fs", &["-c", "1", root_dev]).await {
             info!("tune2fs failed for rootfs ({}): {}", root_dev, e);
         }
     }
     if let Err(e) = sentryusb_shell::run(
-        "tune2fs", &["-c", "1", "/dev/disk/by-label/mutable"],
+        "tune2fs", &["-c", MUTABLE_FULL_CHECK_EVERY, "/dev/disk/by-label/mutable"],
     ).await {
         info!("tune2fs failed for mutable: {}", e);
     }
@@ -528,6 +532,10 @@ fn remove_unused_swap_file_in(swap_file: &Path, proc_swaps: &Path, sys_block: &P
 /// extra program formats, and a bootloader firmware check that also installs
 /// whatever is waiting. The same list as apply_boot_services_off in
 /// setup/pi/apply-runtime-patches.sh.
+/// Starts between full checks of the data partition; the after-update patch
+/// uses the same number.
+pub const MUTABLE_FULL_CHECK_EVERY: &str = "10";
+
 const UNUSED_BOOT_SERVICES: &[&str] = &["systemd-binfmt.service", "rpi-eeprom-update.service"];
 
 /// Turns off the stock boot services a Sentry USB has no use for. Returns

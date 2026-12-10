@@ -2033,6 +2033,34 @@ Mechanism=zram'
     return 0
 }
 
+# ── The data partition is fully checked every tenth start ────────────────────
+#
+# Setup used to ask for a full check of the data partition at every start
+# (maximum mount count 1). The web server and the archive loop both wait for
+# that partition, so the check cost about five seconds before the car got
+# its drives. ext4 replays its journal at every mount anyway, which is what
+# repairs a partition after a power cut; the full check now runs every tenth
+# start. Only the old value of 1 is changed, so a count someone chose stays.
+apply_mutable_check_interval() {
+    local dev=${SENTRYUSB_MUTABLE_DEV:-/dev/disk/by-label/mutable}
+    local want=10 now
+    if [ ! -e "$dev" ]; then
+        log "mutable-check: no data partition here"
+        return 0
+    fi
+    now=$(tune2fs -l "$dev" 2>/dev/null | awk -F: '/^Maximum mount count/ { gsub(/ /, "", $2); print $2 }')
+    if [ "$now" != 1 ]; then
+        log "mutable-check: full check interval is ${now:-unknown}, left alone"
+        return 0
+    fi
+    if tune2fs -c "$want" "$dev" > /dev/null 2>&1; then
+        log "mutable-check: the data partition now gets a full check every $want starts"
+    else
+        err "mutable-check: tune2fs could not change the interval"
+    fi
+    return 0
+}
+
 # ── The old swap file is removed ────────────────────────────────────────
 #
 # rpi-swap's earlier default left a swap file on the system drive (about as
@@ -2245,6 +2273,7 @@ run_patch apply_malloc_arena_cap
 run_patch apply_wifi_powersave_off
 run_patch apply_swap_off
 run_patch apply_swap_file_removed
+run_patch apply_mutable_check_interval
 run_patch apply_archive_service_shutdown
 run_patch apply_boot_services_off
 
