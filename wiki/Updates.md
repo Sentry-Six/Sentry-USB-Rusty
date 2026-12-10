@@ -40,6 +40,18 @@ A developer build is a test version that Scott or Jhoan gives to someone to try,
 - **Settings → Updates** marks it as a developer build and offers **Return to official release**, which installs the latest official release. With **Include pre-releases** on, it also offers **Return to pre-release**, which installs the latest pre-release when that is newer than the official release.
 - It ranks just below the official release with the same number. When `2026.46.5` or a later release comes out, a Pi running `2026.46.5d` gets it as a normal update, automatic updates included, and the developer build is replaced.
 
+## Raspberry Pi OS packages
+
+**Settings → Updates → Operating system** updates the operating system underneath Sentry USB, the same packages `apt upgrade` would.
+
+- **Check** lists what is waiting. It changes nothing and leaves the system locked.
+- **Install** installs them, then asks for a restart. It waits for a running archive to finish first, and keeps the car awake while it works.
+- **Include kernel & firmware** adds the kernel, device firmware and boot firmware. These are off by default: a bad one can stop the Pi from starting. Sentry USB's own Wi-Fi firmware is kept either way.
+
+After an install, kernels that are no longer needed are removed. The one that was running and the newest one are kept.
+
+If the Pi loses power during an install, press **Install** again after it is back; it finishes what was interrupted.
+
 ## Install from a file
 
 A developer build comes as an update file (a `.zip`). Install it under **Settings → Updates → Install from a file**: drop the file there, or click **Choose file** and pick it.

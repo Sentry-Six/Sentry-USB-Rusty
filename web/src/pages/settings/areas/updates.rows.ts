@@ -10,6 +10,10 @@ export const rows: SearchRow[] = [
   { id: "update_channel", label: "Include pre-releases", group: "Automatic", keywords: "channel prerelease beta" },
   { id: "install_file", label: "Install from a file", group: "Install from a file", keywords: "zip upload update file developer build" },
   {
+    id: "system_packages", label: "Raspberry Pi OS packages", group: "Operating system",
+    keywords: "apt upgrade security updates debian kernel firmware system packages",
+  },
+  {
     id: "REPO", label: "Update source", group: "Advanced",
     hint: "Forks must keep the original repo name (Sentry-USB-Rusty) and use semver-compatible release tags (e.g. v1.2.3).",
     keywords: "repo github fork",

@@ -6,6 +6,7 @@ import {
 } from "@/components/settings/rows/SettingsRows"
 import { CommitInput, LinkButton } from "@/components/settings/areas/system/parts"
 import { InstallFromFile } from "@/components/settings/areas/updates/InstallFromFile"
+import { SystemPackages } from "@/components/settings/areas/updates/SystemPackages"
 import { UpdateProgressModal } from "@/components/settings/areas/updates/UpdateProgressModal"
 import { useUpdates, type ReleaseInfo, type Updates } from "@/components/settings/areas/updates/useUpdates"
 import { InfoButton } from "@/components/ui/InfoButton"
@@ -155,6 +156,8 @@ export default function UpdatesArea() {
       <SettingsGroup title="Install from a file">
         <InstallFromFile />
       </SettingsGroup>
+
+      <SystemPackages />
 
       <AdvancedGroup>
         <SettingRow settingKey="REPO" label="Update source"
