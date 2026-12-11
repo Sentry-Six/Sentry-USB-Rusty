@@ -44,7 +44,7 @@ A developer build is a test version that Scott or Jhoan gives to someone to try,
 
 **Settings → Updates → Operating system** updates the operating system underneath Sentry USB, the same packages `apt upgrade` would.
 
-- **Check** lists what is waiting. It changes nothing and leaves the system locked.
+- **Check** lists what is waiting. It changes nothing and leaves the system locked. **Versions** under it shows each package with the version it has and the one it would get.
 - **Install** installs them, then asks for a restart. It waits for a running archive to finish first, and keeps the car awake while it works.
 - **Include kernel & firmware** adds the kernel, device firmware and boot firmware. These are off by default: a bad one can stop the Pi from starting. Sentry USB's own Wi-Fi firmware is kept either way.
 

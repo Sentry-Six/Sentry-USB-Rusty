@@ -1,10 +1,31 @@
 import { useState } from "react"
 import { ProgressActivityIcon } from "@/components/icons"
 import { RowButton, RowError, RowSwitch, SettingRow, SettingsGroup } from "@/components/settings/rows/SettingsRows"
-import { useSystemPackages } from "@/components/settings/areas/updates/useSystemPackages"
+import { useSystemPackages, type PendingPackage } from "@/components/settings/areas/updates/useSystemPackages"
+import { cn } from "@/lib/utils"
 
 function count(n: number, word: string) {
   return `${n} ${word}${n === 1 ? "" : "s"}`
+}
+
+/** Each pending package with the version it has and the one it would get. */
+function PendingList({ pending, includeBoot }: { pending: PendingPackage[]; includeBoot: boolean }) {
+  // The packages an install would touch come first.
+  const ordered = [...pending].sort((a, b) => Number(a.boot) - Number(b.boot) || a.name.localeCompare(b.name))
+  return (
+    <details className="text-xs text-slate-500">
+      <summary className="cursor-pointer select-none hover:text-slate-300">Versions</summary>
+      <ul className="mt-2 max-h-64 overflow-y-auto rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+        {ordered.map((p) => (
+          <li key={p.name} className={cn("flex flex-wrap items-baseline gap-x-2 py-0.5", p.boot && !includeBoot && "opacity-45")}>
+            <span className="t-mono text-slate-300">{p.name}</span>
+            <span className="t-mono min-w-0 break-all">{p.from} → {p.to}</span>
+            {p.boot && <span className="text-[10px] uppercase tracking-[0.06em] text-amber-300/80">kernel & firmware</span>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
 }
 
 /** Operating-system package updates. Renders nothing on a system without apt. */
@@ -39,6 +60,9 @@ export function SystemPackages() {
             </div>
           )}
           {failure && <RowError>{failure}</RowError>}
+          {checked && !installing && !restartNeeded && status.pending.length > 0 && (
+            <PendingList pending={status.pending} includeBoot={includeBoot} />
+          )}
         </>}>
         {restartNeeded ? (
           <RowButton kind="solid" disabled={packages.restarting} onClick={() => { void packages.restart() }}>
