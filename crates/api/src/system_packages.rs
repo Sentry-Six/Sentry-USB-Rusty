@@ -102,11 +102,14 @@ fn step(hub: &sentryusb_ws::Hub, base: &PackagesState, state: &str, progress: u8
 }
 
 /// Kernel, device firmware and boot firmware: the packages that can keep the
-/// Pi from starting or from joining Wi-Fi.
+/// Pi from starting or from joining Wi-Fi. On Armbian and DietPi boards that
+/// includes the device tree (`linux-dtb-*`), the bootloader
+/// (`linux-u-boot-*`), Armbian's firmware and the board support package.
 pub fn is_boot_package(name: &str) -> bool {
-    const PREFIXES: [&str; 9] = [
+    const PREFIXES: [&str; 13] = [
         "linux-image", "linux-headers", "linux-base", "linux-kbuild", "firmware-",
         "raspi-firmware", "raspberrypi-bootloader", "raspberrypi-kernel", "rpi-eeprom",
+        "linux-dtb-", "linux-u-boot-", "armbian-firmware", "armbian-bsp-",
     ];
     PREFIXES.iter().any(|p| name.starts_with(p)) || matches!(name, "bluez-firmware" | "wireless-regdb")
 }
@@ -519,6 +522,21 @@ Conf openssl (3.5.4-1~deb13u1 Debian-Security:13/stable-security [arm64])
             assert!(is_boot_package(name), "{name}");
         }
         for name in ["openssl", "rsync", "libc6", "sudo", "wpasupplicant", "linux-libc-dev", "raspi-utils-eeprom", "rpieepromab"] {
+            assert!(!is_boot_package(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn armbian_and_dietpi_boot_packages_are_in_the_opt_in_group() {
+        // Names from a Radxa Zero 3 on Armbian and a Rock Pi 4C+ on DietPi.
+        for name in [
+            "linux-image-vendor-rk35xx", "linux-dtb-vendor-rk35xx", "linux-u-boot-radxa-zero3-vendor",
+            "linux-u-boot-rockpi-4cplus-current", "armbian-firmware", "armbian-firmware-full",
+            "armbian-bsp-cli-radxa-zero3-vendor",
+        ] {
+            assert!(is_boot_package(name), "{name}");
+        }
+        for name in ["armbian-config", "armbian-zsh", "armbian-plymouth-theme", "u-boot-tools", "dietpi-software"] {
             assert!(!is_boot_package(name), "{name}");
         }
     }
