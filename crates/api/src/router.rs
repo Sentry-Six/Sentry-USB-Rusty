@@ -34,6 +34,64 @@ impl axum::extract::FromRef<AppState> for sentryusb_ws::Hub {
     }
 }
 
+/// The server's response compression.
+// The predicate keeps already-compressed media bodies
+// (MP4, MP3, JPEG, ZIP) and binary streams out of the gzip path:
+//   - video/*  — Tesla MP4s under /TeslaCam/*; gzipping wastes CPU and
+//                produces no size win on already-compressed H.264.
+//   - audio/*  — /fs/* music/lock_chimes (MP3/AAC/OGG are pre-compressed).
+//   - image/*  — already-compressed JPEG/PNG/WebP.
+//   - application/octet-stream — /api/files/download streams arbitrary
+//                binary; without Content-Length the default predicate
+//                would gzip-stream the whole download. Skip.
+//   - application/zip — /api/files/download-zip; entries inside the zip
+//                are already DEFLATE'd, re-gzipping gains nothing.
+//   - application/grpc, text/event-stream — never compress these.
+// Size floor raised from the tower-http default of 32 bytes to 1024 to
+// match nginx/Cloudflare defaults — sub-1 KB JSON responses don't benefit
+// from gzip and incur per-request compression CPU. JSON above 1 KB and
+// the SPA JS/CSS bundle still compress normally (1.2 MB → ~280 KB).
+// Explicitly enable brotli + gzip + deflate. tower-http's
+// `compression-full` feature compiles all three in; the
+// CompressionLayer default already enables them, but spelling it
+// out makes the supported codecs obvious to anyone auditing the
+// file. Brotli is preferred when the client supports it (15–25%
+// smaller than gzip for JSON/HTML at comparable CPU).
+//
+// Embedded SPA assets that build.sh pre-compressed into
+// .br/.gz siblings are served by embed.rs with a
+// Content-Encoding header already set — tower-http detects that
+// and skips re-compressing, so no per-request CPU is wasted on
+// the bundle.
+// Brotli quality 6 (not the default 11) on dynamic responses. Quality
+// 11 is the compression algorithm's slowest setting — fine for the
+// build-time pre-compressed assets (paid once, served forever) but
+// wasteful per-request on a Pi Zero 2W where it can add 100-200 ms
+// to a single big-JSON response. Quality 6 gets within ~5% of
+// quality-11 size at ~15× the encode speed. Gzip and deflate use
+// level 6 too, which is their normal default — no behavior change
+// for those codecs.
+pub fn compression_layer() -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+    use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+    use tower_http::compression::CompressionLayer;
+    use tower_http::CompressionLevel;
+    CompressionLayer::new()
+        .br(true)
+        .gzip(true)
+        .deflate(true)
+        .quality(CompressionLevel::Precise(6))
+        .compress_when(
+            SizeAbove::new(1024)
+                .and(NotForContentType::new("video/"))
+                .and(NotForContentType::new("audio/"))
+                .and(NotForContentType::new("image/"))
+                .and(NotForContentType::new("application/octet-stream"))
+                .and(NotForContentType::new("application/zip"))
+                .and(NotForContentType::new("application/grpc"))
+                .and(NotForContentType::new("text/event-stream")),
+        )
+}
+
 /// Build the complete Axum router with all API routes.
 pub fn build_router(state: AppState) -> Router {
     crate::status::start_network_sampler(state.net_sampler.clone());
@@ -252,7 +310,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/drives/reprocess", post(crate::drives_handler::reprocess_all))
         .route("/api/drives/check-summon", post(crate::drives_handler::check_summon))
         .route("/api/drives/status", get(crate::drives_handler::processing_status))
-        .route("/api/drives/data/download", get(crate::drives_handler::download_data))
+        .route("/api/drives/data/download", get(crate::drives_handler::download_data).head(crate::drives_handler::download_data_head))
+        .route("/api/drives/data/export-status", get(crate::drives_handler::export_status))
         .route("/api/drives/data/upload", post(crate::drives_handler::upload_data))
         .route("/api/drives/data/import-history", get(crate::drives_handler::import_history))
         .route("/api/drives/data", axum::routing::delete(crate::drives_handler::delete_all_drives))
