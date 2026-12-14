@@ -50,6 +50,338 @@ pub struct DriveState {
     pub processor: Arc<sentryusb_drives::processor::Processor>,
     /// Blocks processing and reprocessing during JSON import.
     pub importing: Arc<AtomicBool>,
+    /// The drive-data download build; one at a time (see `download_data`).
+    pub export: Arc<ExportStatus>,
+}
+
+/// The drive-data download build: one at a time, served by `export_status` and
+/// reported on the `drive_export` hub channel. Every change bumps `rev` and is
+/// broadcast while the state lock is held, so status reads and events carry one
+/// order that clients can compare across the WebSocket and HTTP.
+pub struct ExportStatus {
+    state: Mutex<ExportState>,
+    /// Tells clients a restarted server's revisions start over.
+    boot: u64,
+    /// How long a download may make no progress before it is dropped.
+    stall_limit: std::time::Duration,
+    /// Woken when a build ends, for shutdown to wait on.
+    build_ended: tokio::sync::Notify,
+    #[cfg(test)]
+    pause_at_first_progress: Mutex<Option<std::sync::mpsc::SyncSender<std::sync::mpsc::Sender<()>>>>,
+}
+
+#[derive(Default)]
+struct ExportState {
+    /// From a successful claim until the build has ended, so a request whose
+    /// client went away holds the slot until its build has stopped.
+    running: bool,
+    /// Set once shutdown starts: no new builds.
+    stopping: bool,
+    /// Finished exports still being sent. Each keeps its file's space on disk
+    /// (the name is already gone) until its download ends, fails or stalls.
+    streaming: usize,
+    /// Download sending tasks still running (they may be in a file read).
+    senders: usize,
+    routes: u64,
+    total: u64,
+    /// The route list is written; telemetry and the rest follow.
+    routes_done: bool,
+    /// The running build's cancel flag.
+    cancel: Option<Arc<AtomicBool>>,
+    /// The `attempt` id the running build's request carried.
+    attempt: Option<String>,
+    rev: u64,
+    /// How the last build ended, for a page that missed its final event.
+    last: Option<LastBuild>,
+    /// Results of recent clicks, newest last: how each build with an attempt id
+    /// ended, or `refused` for an id turned away while busy. Kept across builds
+    /// so the page that clicked finds its own result after later ones.
+    outcomes: std::collections::VecDeque<LastBuild>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct LastBuild {
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<String>,
+}
+
+/// Click results kept for status readers.
+const OUTCOMES_KEPT: usize = 16;
+
+/// A download that takes nothing for this long is dropped, freeing its file
+/// and the export slot: a client that stopped reading cannot block exports.
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// One download sending task; shutdown waits until it has ended.
+struct SenderRunning(Arc<ExportStatus>);
+
+impl Drop for SenderRunning {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.state();
+            state.senders = state.senders.saturating_sub(1);
+        }
+        self.0.build_ended.notify_waiters();
+    }
+}
+
+/// One finished export being sent. New builds wait until it is dropped.
+struct StreamPermit(Arc<ExportStatus>);
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.streaming = state.streaming.saturating_sub(1);
+    }
+}
+
+fn push_bounded<T>(list: &mut std::collections::VecDeque<T>, item: T) {
+    if list.len() == OUTCOMES_KEPT {
+        list.pop_front();
+    }
+    list.push_back(item);
+}
+
+impl Default for ExportStatus {
+    fn default() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        ExportStatus {
+            state: Mutex::default(),
+            // Kept below 2^53 so browsers read it exactly.
+            boot: (nanos ^ u64::from(std::process::id())) & ((1 << 52) - 1),
+            stall_limit: STALL_LIMIT,
+            build_ended: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            pause_at_first_progress: Mutex::default(),
+        }
+    }
+}
+
+/// Why a build could not be claimed.
+enum ClaimRefused {
+    Busy,
+    Stopping,
+    /// An update is being installed; builds write to the backing drive.
+    Updating,
+}
+
+/// What a client sees of the build: the `export-status` body and, with a
+/// `phase`, a `drive_export` event.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct ExportView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<&'static str>,
+    boot: u64,
+    rev: u64,
+    running: bool,
+    routes: u64,
+    total: u64,
+    #[serde(rename = "routesDone")]
+    routes_done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// export-status only: how the last build ended.
+    #[serde(rename = "lastPhase", skip_serializing_if = "Option::is_none")]
+    last_phase: Option<&'static str>,
+    #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    #[serde(rename = "lastAttempt", skip_serializing_if = "Option::is_none")]
+    last_attempt: Option<String>,
+    /// export-status only: results of recent clicks (see `ExportState::outcomes`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outcomes: Vec<LastBuild>,
+}
+
+impl ExportStatus {
+    fn state(&self) -> std::sync::MutexGuard<'_, ExportState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn view(&self, state: &ExportState, phase: Option<&'static str>) -> ExportView {
+        ExportView {
+            phase,
+            boot: self.boot,
+            rev: state.rev,
+            running: state.running,
+            routes: state.routes,
+            total: state.total,
+            routes_done: state.routes_done,
+            attempt: state.attempt.clone(),
+            bytes: None,
+            error: None,
+            last_phase: None,
+            last_error: None,
+            last_attempt: None,
+            outcomes: Vec::new(),
+        }
+    }
+
+    fn publish(&self, hub: &sentryusb_ws::Hub, state: &mut ExportState, phase: &'static str, edit: impl FnOnce(&mut ExportView)) {
+        state.rev += 1;
+        let mut view = self.view(state, Some(phase));
+        edit(&mut view);
+        hub.broadcast("drive_export", &view);
+    }
+
+    /// Claims the build slot, announces the build and returns its cancel flag.
+    /// A refusal is announced with the refused `attempt`, so the page that sent
+    /// it can tell its own click was turned away.
+    fn claim(&self, hub: &sentryusb_ws::Hub, attempt: Option<String>) -> Result<Arc<AtomicBool>, ClaimRefused> {
+        let mut state = self.state();
+        let refused = if state.stopping {
+            Some(ClaimRefused::Stopping)
+        } else if state.running || state.streaming > 0 || state.senders > 0 {
+            Some(ClaimRefused::Busy)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            // Only a busy slot is worth telling the clicking page about; during
+            // shutdown the page simply loses the Pi.
+            if let (ClaimRefused::Busy, Some(attempt)) = (&refused, attempt) {
+                push_bounded(&mut state.outcomes, LastBuild { phase: "refused", error: None, attempt: Some(attempt.clone()) });
+                // Stamped like every change, so a status read after it is newer.
+                self.publish(hub, &mut state, "refused", |view| view.attempt = Some(attempt));
+            }
+            return Err(refused);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.running = true;
+        state.routes = 0;
+        state.total = 0;
+        state.routes_done = false;
+        state.cancel = Some(cancel.clone());
+        state.attempt = attempt;
+        self.publish(hub, &mut state, "starting", |_| {});
+        Ok(cancel)
+    }
+
+    fn progress(&self, hub: &sentryusb_ws::Hub, routes: u64, total: u64, routes_done: bool) {
+        let mut state = self.state();
+        state.routes = routes;
+        state.total = total;
+        state.routes_done = routes_done;
+        self.publish(hub, &mut state, "progress", |_| {});
+    }
+
+    /// Frees the slot and announces how the build ended, in one step: a client
+    /// that sees the event and then reads the status finds no build running.
+    /// Returns the phase announced: a build that completed after its request
+    /// went away or shutdown started is announced (and treated) as cancelled.
+    fn finish(&self, hub: &sentryusb_ws::Hub, end: BuildOutcome) -> &'static str {
+        let mut state = self.state();
+        // The last word on a build: one whose request went away or whose
+        // server is stopping did not complete, even if its file did.
+        let cancelled = state.stopping || state.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+        let end = match end {
+            BuildOutcome::Complete(_) if cancelled => BuildOutcome::Cancelled,
+            end => end,
+        };
+        state.running = false;
+        state.cancel = None;
+        let phase = match &end {
+            BuildOutcome::Complete(_) => "complete",
+            BuildOutcome::Cancelled => "cancelled",
+            BuildOutcome::Failed(_) => "error",
+        };
+        let last = LastBuild {
+            phase,
+            error: match &end {
+                BuildOutcome::Failed(e) => Some(e.clone()),
+                _ => None,
+            },
+            attempt: state.attempt.take(),
+        };
+        if last.attempt.is_some() {
+            push_bounded(&mut state.outcomes, last.clone());
+        }
+        let attempt = last.attempt.clone();
+        state.last = Some(last);
+        self.publish(hub, &mut state, phase, |view| {
+            // The final event names the click it answers.
+            view.attempt = attempt;
+            match end {
+                BuildOutcome::Complete(bytes) => view.bytes = Some(bytes),
+                BuildOutcome::Cancelled => {}
+                BuildOutcome::Failed(e) => view.error = Some(e),
+            }
+        });
+        drop(state);
+        self.build_ended.notify_waiters();
+        phase
+    }
+
+    /// Returns once no build and no download sender is running. Shutdown
+    /// waits on it so work whose request already went away still stops
+    /// before the process exits.
+    pub async fn idle(&self) {
+        loop {
+            let ended = self.build_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            {
+                let state = self.state();
+                if !state.running && state.senders == 0 {
+                    return;
+                }
+            }
+            ended.await;
+        }
+    }
+
+    /// Counts a finished export as being sent until the permit is dropped.
+    fn begin_sender(self: &Arc<Self>) -> SenderRunning {
+        self.state().senders += 1;
+        SenderRunning(self.clone())
+    }
+
+    fn begin_stream(self: &Arc<Self>) -> StreamPermit {
+        self.state().streaming += 1;
+        StreamPermit(self.clone())
+    }
+
+    /// Server shutdown: refuse new builds and stop the running one at its next cancel check.
+    pub fn begin_shutdown(&self) {
+        let mut state = self.state();
+        state.stopping = true;
+        if let Some(cancel) = &state.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot(&self) -> ExportView {
+        let state = self.state();
+        let mut view = self.view(&state, None);
+        if let Some(last) = &state.last {
+            view.last_phase = Some(last.phase);
+            view.last_error = last.error.clone();
+            view.last_attempt = last.attempt.clone();
+        }
+        view.outcomes = state.outcomes.iter().cloned().collect();
+        view
+    }
+
+    /// What a download request would get now, without claiming anything.
+    fn availability(&self) -> Result<(), ClaimRefused> {
+        let state = self.state();
+        if state.stopping {
+            Err(ClaimRefused::Stopping)
+        } else if state.running || state.streaming > 0 || state.senders > 0 {
+            Err(ClaimRefused::Busy)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Returns true for a fresh archive status whose phase is `archiving`.
@@ -811,15 +1143,27 @@ fn export_temp_path() -> String {
         .into_owned()
 }
 
-fn remove_export_files(path: &str) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(format!("{}.tmp", path));
+/// Removes an export and its partial file. A file already gone is fine; any
+/// other failure is logged and returned (its space stays in use).
+fn remove_export_files(path: &str) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for file in [path.to_string(), format!("{}.tmp", path)] {
+        if let Err(e) = std::fs::remove_file(&file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("could not remove drive-data export {}: {}", file, e);
+                if result.is_ok() {
+                    result = Err(e);
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Removes exports a crashed daemon left behind, plus the legacy /tmp file.
 /// Call at startup only, before any download can be in flight.
 pub fn remove_leftover_exports() {
-    remove_export_files(LEGACY_EXPORT_PATH);
+    let _ = remove_export_files(LEGACY_EXPORT_PATH);
     remove_leftover_exports_in(&export_dir());
 }
 
@@ -832,65 +1176,552 @@ fn remove_leftover_exports_in(dir: &std::path::Path) {
     }
 }
 
-/// Streams an exported JSON tempfile without buffering the full document.
-pub async fn download_data(
-    State(state): State<AppState>,
-) -> axum::response::Response {
-    export_download(state.drives.store.clone(), export_temp_path()).await
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    /// Optional id the web page picks per click, echoed in the build's events
+    /// (or in a `refused` event) so the page knows whether its click started
+    /// the build.
+    attempt: Option<String>,
 }
 
-async fn export_download(store: Arc<DriveStore>, tmp: String) -> axum::response::Response {
-    use axum::body::Body;
-    use axum::http::header;
-    use axum::response::IntoResponse;
+/// Builds the drive-data JSON on disk, then streams it. One export at a time,
+/// from its build until its download ends: another request gets 409, 503 once
+/// shutdown starts or while an update installs. The build reports on the
+/// `drive_export` hub channel (`starting`, `progress`, then one of `complete`,
+/// `cancelled` or `error`; `refused` for a turned-away `attempt`) and through
+/// `export_status`. If the request goes away before the build ends (client
+/// gone, server stopping), the build stops at its next cancel check: every
+/// row, every write, between phases (a single file operation already running
+/// finishes first).
+/// Clients that accept gzip get it at the fastest level: the router's layer
+/// (level 6) took about 110 s for a 380 MB export on a Radxa Zero 3.
+pub async fn download_data(
+    State(state): State<AppState>,
+    Query(q): Query<DownloadQuery>,
+    version: axum::http::Version,
+    headers: axum::http::HeaderMap,
+    chosen: Option<axum::Extension<ExportEncoding>>,
+) -> axum::response::Response {
+    let fallback = ExportEncoding { gzip: false, identity_refused: false };
+    let Some(enc) = chosen.map(|c| c.0).or_else(|| ExportEncoding::of(&headers, version)) else {
+        return export_error(StatusCode::NOT_ACCEPTABLE, NOT_ACCEPTABLE_MESSAGE, fallback).await;
+    };
+    // A build writes to the backing drive: it waits for an update being
+    // installed, and the update waits for it (held until the build ends).
+    let Some(work) = sentryusb_drives::archive_control::ArchiveWorkGuard::try_begin() else {
+        return ClaimRefused::Updating.response(enc).await;
+    };
+    let status = state.drives.export.clone();
+    let cancel = match status.claim(&state.hub, clean_attempt(q.attempt)) {
+        Ok(cancel) => cancel,
+        Err(refused) => return refused.response(enc).await,
+    };
+    export_download(state.drives.store.clone(), state.hub.clone(), status, cancel, export_temp_path(), enc, Some(work)).await
+}
 
-    // Export is a blocking rusqlite walk; keep it off the tokio reactor.
-    let export_path = tmp.clone();
-    let export_result = tokio::task::spawn_blocking(move || {
-        store.export_json_to_file(&export_path)
+/// An attempt id is echoed to every page, so only short plain ids are kept.
+fn clean_attempt(attempt: Option<String>) -> Option<String> {
+    attempt.filter(|a| {
+        !a.is_empty() && a.len() <= 64 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+impl ClaimRefused {
+    fn status(&self) -> StatusCode {
+        match self {
+            ClaimRefused::Busy => StatusCode::CONFLICT,
+            ClaimRefused::Stopping | ClaimRefused::Updating => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            ClaimRefused::Busy => "Another drive data export is still being built or downloaded. Try again when it finishes.",
+            ClaimRefused::Stopping => "Sentry USB is stopping.",
+            ClaimRefused::Updating => "A Sentry USB update is being installed. Try again later.",
+        }
+    }
+
+    /// The refusal reply. A busy refusal says so in `phase`, so the page can
+    /// tell it from a failed build.
+    async fn response(&self, enc: ExportEncoding) -> axum::response::Response {
+        let mut body = serde_json::json!({"error": self.message()});
+        if matches!(self, ClaimRefused::Busy) {
+            body["phase"] = "refused".into();
+        }
+        export_error_body(self.status(), body, enc).await
+    }
+}
+
+/// How one download request is answered: gzip at the fastest level, or plain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportEncoding {
+    gzip: bool,
+    /// The client refused plain (`identity;q=0`): even small error bodies go gzipped.
+    identity_refused: bool,
+}
+
+impl ExportEncoding {
+    /// None when neither plain nor gzip is acceptable.
+    fn of(headers: &axum::http::HeaderMap, version: axum::http::Version) -> Option<Self> {
+        let codings = accept_encoding(headers);
+        // Plain is fine unless refused by name, or by `*` without a name.
+        let identity = allowed(&codings, &["identity"]).unwrap_or(true);
+        let gzip = allowed(&codings, &["gzip", "x-gzip"]).unwrap_or(false);
+        if version <= axum::http::Version::HTTP_10 {
+            // HTTP/1.0 ends a body of unknown length by closing the
+            // connection, so a cut download would look complete: it gets the
+            // plain file with its Content-Length, or nothing.
+            return identity.then_some(Self { gzip: false, identity_refused: false });
+        }
+        (identity || gzip).then_some(Self { gzip, identity_refused: !identity })
+    }
+}
+
+/// An error reply from the download routes: JSON, never stored by a cache,
+/// gzipped when the client refused plain.
+async fn export_error_body(code: StatusCode, body: serde_json::Value, enc: ExportEncoding) -> axum::response::Response {
+    use axum::http::header;
+    let mut bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let mut response = axum::response::Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::VARY, "accept-encoding");
+    if enc.identity_refused {
+        use tokio::io::AsyncReadExt;
+        let mut gz = Vec::new();
+        let encoded = async_compression::tokio::bufread::GzipEncoder::new(&bytes[..]).read_to_end(&mut gz).await;
+        if encoded.is_ok() {
+            bytes = gz;
+            response = response.header(header::CONTENT_ENCODING, "gzip");
+        }
+    }
+    response.body(axum::body::Body::from(bytes)).expect("static headers")
+}
+
+async fn export_error(code: StatusCode, message: &str, enc: ExportEncoding) -> axum::response::Response {
+    export_error_body(code, serde_json::json!({"error": message}), enc).await
+}
+
+const NOT_ACCEPTABLE_MESSAGE: &str = "No acceptable content encoding: the export is sent plain or gzipped.";
+
+/// HEAD on the download: the status and headers a GET would get now, without
+/// building anything.
+pub async fn download_data_head(
+    State(state): State<AppState>,
+    // Parsed like the GET's, so both reject the same malformed queries.
+    Query(_query): Query<DownloadQuery>,
+    version: axum::http::Version,
+    headers: axum::http::HeaderMap,
+    chosen: Option<axum::Extension<ExportEncoding>>,
+) -> axum::response::Response {
+    let enc = chosen.map(|c| c.0).or_else(|| ExportEncoding::of(&headers, version));
+    let updating = sentryusb_drives::archive_control::update_active();
+    download_head_for(&state.drives.export, enc, updating).await
+}
+
+async fn download_head_for(status: &ExportStatus, enc: Option<ExportEncoding>, updating: bool) -> axum::response::Response {
+    use axum::http::header;
+    let fallback = ExportEncoding { gzip: false, identity_refused: false };
+    let Some(enc) = enc else {
+        return export_error(StatusCode::NOT_ACCEPTABLE, NOT_ACCEPTABLE_MESSAGE, fallback).await;
+    };
+    let availability = if updating { Err(ClaimRefused::Updating) } else { status.availability() };
+    if let Err(refused) = availability {
+        return refused.response(enc).await;
+    }
+    let mut response = axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::VARY, "accept-encoding")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"drive-data.json\"");
+    if enc.gzip {
+        response = response.header(header::CONTENT_ENCODING, "gzip");
+    }
+    // Of unknown length (the GET's plain length is only known once built), so
+    // no Content-Length: 0 is added.
+    let body = axum::body::Body::from_stream(futures_util::stream::empty::<Result<axum::body::Bytes, std::io::Error>>());
+    response.body(body).expect("static headers")
+}
+
+/// Whether Accept-Encoding allows gzip (or its alias x-gzip), directly or
+/// through `*`. A `q=0` entry refuses, an explicit gzip entry outranks `*`, and
+/// an entry whose q-value is not valid HTTP is ignored.
+#[cfg(test)]
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    ExportEncoding::of(headers, axum::http::Version::HTTP_11).is_some_and(|e| e.gzip)
+}
+
+/// Runs outside the server's compression layer, for GET and HEAD of the
+/// download. The download picks its own encoding (gzip at the fastest level,
+/// or plain), so the layer is handed exactly that choice: it never re-encodes
+/// the export, and its own negotiation cannot turn a built export into a 406
+/// after the fact. A request neither form satisfies gets 406 here, before
+/// anything is built.
+#[allow(clippy::result_large_err)] // axum's map_request contract
+pub async fn export_encoding(
+    mut req: axum::extract::Request,
+) -> Result<axum::extract::Request, axum::response::Response> {
+    use axum::http::Method;
+    if req.uri().path() != "/api/drives/data/download" || !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Ok(req);
+    }
+    let Some(enc) = ExportEncoding::of(req.headers(), req.version()) else {
+        let fallback = ExportEncoding { gzip: false, identity_refused: false };
+        return Err(export_error(StatusCode::NOT_ACCEPTABLE, NOT_ACCEPTABLE_MESSAGE, fallback).await);
+    };
+    let chosen = if enc.gzip { "gzip" } else { "identity" };
+    req.headers_mut().insert(axum::http::header::ACCEPT_ENCODING, axum::http::HeaderValue::from_static(chosen));
+    req.extensions_mut().insert(enc);
+    Ok(req)
+}
+
+/// Accept-Encoding entries as (coding, allowed). An entry whose q-value is not
+/// valid HTTP is left out.
+fn accept_encoding(headers: &axum::http::HeaderMap) -> Vec<(String, bool)> {
+    headers
+        .get_all(axum::http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            let coding = parts.next().unwrap_or_default().to_ascii_lowercase();
+            if coding.is_empty() {
+                return None;
+            }
+            let allows = match parts.find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))) {
+                None => true,
+                Some(q) => qvalue_allows(q.trim())?,
+            };
+            Some((coding, allows))
+        })
+        .collect()
+}
+
+/// A coding's weight: its own entry (the last one if repeated), else `*`;
+/// None when neither is listed.
+fn allowed(codings: &[(String, bool)], names: &[&str]) -> Option<bool> {
+    let entry = |want: &dyn Fn(&str) -> bool| codings.iter().rev().find(|(c, _)| want(c)).map(|(_, a)| *a);
+    entry(&|c| names.contains(&c)).or_else(|| entry(&|c| c == "*"))
+}
+
+/// RFC 9110 qvalue: `0` or `1`, optionally with up to three decimals (only
+/// zeros after a `1`). Some(false) for a zero weight, None when not valid.
+fn qvalue_allows(q: &str) -> Option<bool> {
+    let (int, frac) = q.split_once('.').unwrap_or((q, ""));
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match int {
+        "0" => Some(frac.bytes().any(|b| b != b'0')),
+        "1" if frac.bytes().all(|b| b == b'0') => Some(true),
+        _ => None,
+    }
+}
+
+/// How a build ended.
+enum BuildOutcome {
+    Complete(u64),
+    Cancelled,
+    Failed(String),
+}
+
+/// Owns a claimed build from the claim to the end of its task: removes the
+/// export's files and then frees the slot and announces the end in one step.
+/// Its Drop covers a task that never ran and (in unwinding builds) a panic; the
+/// release profile aborts on panic, and then startup cleanup removes the files.
+struct BuildEnd {
+    status: Arc<ExportStatus>,
+    hub: sentryusb_ws::Hub,
+    path: String,
+    finished: bool,
+    /// Keeps an update from installing while the build writes; released when
+    /// the build ends.
+    _work: Option<sentryusb_drives::archive_control::ArchiveWorkGuard>,
+}
+
+impl BuildEnd {
+    /// Returns the phase announced (see `ExportStatus::finish`) and, for a
+    /// failed build, its error.
+    fn finish(&mut self, outcome: BuildOutcome) -> (&'static str, Option<String>) {
+        self.finished = true;
+        // An opened handle keeps the export's data after its name is removed;
+        // a name that cannot be removed would keep its space after the
+        // download, so that build fails instead.
+        // Whatever the ending, a leftover that cannot be removed is reported.
+        let outcome = match (outcome, remove_export_files(&self.path)) {
+            (outcome, Ok(())) => outcome,
+            (BuildOutcome::Complete(_), Err(e)) => BuildOutcome::Failed(format!("could not remove the staged export file: {e}")),
+            (BuildOutcome::Cancelled, Err(e)) => BuildOutcome::Failed(format!("export cancelled, but its staged file could not be removed: {e}")),
+            (BuildOutcome::Failed(m), Err(e)) => BuildOutcome::Failed(format!("{m}; its staged file could not be removed: {e}")),
+        };
+        // This build's own error, not read back from the shared status, which a
+        // next build may already have replaced.
+        let error = match &outcome {
+            BuildOutcome::Failed(m) => Some(m.clone()),
+            _ => None,
+        };
+        (self.status.finish(&self.hub, outcome), error)
+    }
+}
+
+impl Drop for BuildEnd {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.finish(BuildOutcome::Failed("the export stopped unexpectedly".into()));
+        }
+    }
+}
+
+/// Runs a build claimed with `status.claim()`, which returned `cancel`.
+async fn export_download(
+    store: Arc<DriveStore>,
+    hub: sentryusb_ws::Hub,
+    status: Arc<ExportStatus>,
+    cancel: Arc<AtomicBool>,
+    path: String,
+    enc: ExportEncoding,
+    work: Option<sentryusb_drives::archive_control::ArchiveWorkGuard>,
+) -> axum::response::Response {
+    use axum::http::header;
+    use sentryusb_drives::json_compat::{ExportCancelled, ExportHooks};
+
+    let sender_status = status.clone();
+    let mut end = BuildEnd { status, hub, path, finished: false, _work: work };
+
+    // Set when this request is dropped before the build ends.
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+
+    let build = tokio::task::spawn_blocking(move || {
+        let built = {
+            let progress = |routes: u64, total: u64, routes_done: bool| {
+                end.status.progress(&end.hub, routes, total, routes_done);
+                #[cfg(test)]
+                if let Some(arrived) = end.status.pause_at_first_progress.lock().unwrap().take() {
+                    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+                    if arrived.send(resume).is_ok() {
+                        let _ = resumed.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+            };
+            store.export_json_to_file_with_hooks(
+                &end.path,
+                ExportHooks { progress: Some(&progress), cancel: Some(&*cancel) },
+            )
+        };
+        let opened = built.and_then(|()| {
+            let f = std::fs::File::open(&end.path)?;
+            let len = f.metadata()?.len();
+            Ok((f, len))
+        });
+        let outcome = match opened {
+            Ok(_) if cancel.load(Ordering::SeqCst) => Err(BuildOutcome::Cancelled),
+            Ok((f, len)) => Ok((f, len)),
+            Err(e) if cancel.load(Ordering::SeqCst) || e.downcast_ref::<ExportCancelled>().is_some() => {
+                Err(BuildOutcome::Cancelled)
+            }
+            Err(e) => Err(BuildOutcome::Failed(format!("{e:#}"))),
+        };
+        match outcome {
+            Ok((f, len)) => {
+                // Counted before the slot frees, so a new claim sees this download.
+                let permit = end.status.begin_stream();
+                match end.finish(BuildOutcome::Complete(len)) {
+                    ("complete", _) => Ok((f, len, permit)),
+                    ("cancelled", _) => Err("export cancelled".to_string()),
+                    (_, error) => Err(error.unwrap_or_else(|| "export failed".to_string())),
+                }
+            }
+            Err(outcome) => match end.finish(outcome) {
+                ("cancelled", _) => Err("export cancelled".to_string()),
+                (_, error) => Err(error.unwrap_or_else(|| "export failed".to_string())),
+            },
+        }
     })
     .await;
 
-    let failure = match export_result {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.to_string()),
-        Err(e) => Some(format!("export task panic: {}", e)),
+    let message = match build {
+        Ok(Ok((file, len, permit))) => {
+            let mut response = axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::VARY, "accept-encoding")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"drive-data.json\"",
+                );
+            if enc.gzip {
+                // With Content-Encoding set, the router's compression layer leaves the body alone.
+                response = response.header(header::CONTENT_ENCODING, "gzip");
+            } else {
+                // A cut plain download can never pass for a complete one.
+                response = response.header(header::CONTENT_LENGTH, len);
+            }
+            let body = send_export(&sender_status, file, enc.gzip, permit);
+            match response.body(body) {
+                Ok(response) => return response,
+                Err(_) => "response build failed".to_string(),
+            }
+        }
+        Ok(Err(e)) => e,
+        Err(e) => format!("export task panic: {}", e),
     };
-    if let Some(msg) = failure {
-        remove_export_files(&tmp);
-        let (status, json) = crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg);
-        return (status, json).into_response();
+    export_error(StatusCode::INTERNAL_SERVER_ERROR, &message, enc).await
+}
+
+/// What a download's body and its sending task share.
+struct StreamShared {
+    /// Released when the body ends (sent in full, or dropped by a client that
+    /// went away) or when the sender gives up on a stalled client.
+    permit: Mutex<Option<StreamPermit>>,
+    stalled: AtomicBool,
+    released: tokio::sync::Notify,
+}
+
+impl StreamShared {
+    fn release(&self) {
+        self.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.released.notify_waiters();
     }
 
-    let file = tokio::fs::File::open(&tmp).await;
-    // The open handle keeps the data readable, so the name can go now: nothing is
-    // left behind if the client disconnects mid-download.
-    remove_export_files(&tmp);
-    let file = match file {
-        Ok(f) => f,
-        Err(e) => {
-            let (status, json) = crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-            return (status, json).into_response();
-        }
-    };
+    fn is_released(&self) -> bool {
+        self.permit.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
 
-    let stream = tokio_util::io::ReaderStream::new(file);
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(
-            header::CONTENT_DISPOSITION,
-            "attachment; filename=\"drive-data.json\"",
-        )
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| {
-            // Static headers should be valid; retain a defensive fallback.
-            let (status, json) = crate::json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response build failed",
-            );
-            (status, json).into_response()
-        })
+    fn stall(&self, limit: std::time::Duration) {
+        self.stalled.store(true, Ordering::SeqCst);
+        self.release();
+        tracing::warn!("drive-data download took nothing for {}s; dropped", limit.as_secs());
+    }
+}
+
+/// The response body: the chunks the sender queued, then the end. Once the
+/// sender gave up on a stalled client it yields an error at once, so a client
+/// that resumes sees a failed download, never a short file.
+struct ExportBody {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>,
+    shared: Arc<StreamShared>,
+    done: bool,
+}
+
+impl futures_util::Stream for ExportBody {
+    type Item = std::io::Result<axum::body::Bytes>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let stalled = || Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "download stalled")));
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.shared.stalled.load(Ordering::SeqCst) {
+            self.done = true;
+            self.shared.release();
+            return Poll::Ready(stalled());
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(chunk)),
+            Poll::Ready(None) => {
+                self.done = true;
+                self.shared.release();
+                Poll::Ready(if self.shared.stalled.load(Ordering::SeqCst) { stalled() } else { None })
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for ExportBody {
+    fn drop(&mut self) {
+        self.shared.release();
+    }
+}
+
+/// The download body. A sending task owns the export's open file and feeds
+/// the body through a small queue. New builds wait (the permit) until the
+/// body has ended. When the client takes nothing for `stall_limit`, including
+/// the last queued chunks, the sender gives up: the file is closed (its space
+/// on disk is freed), the permit released, and the body ends in an error.
+fn send_export(status: &Arc<ExportStatus>, file: std::fs::File, gzip: bool, permit: StreamPermit) -> axum::body::Body {
+    use async_compression::{Level, tokio::bufread::GzipEncoder};
+    use futures_util::StreamExt;
+    use tokio_util::io::ReaderStream;
+    const CHUNK: usize = 1 << 16;
+    const QUEUE: usize = 4;
+    type Chunks = std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<axum::body::Bytes>> + Send>>;
+
+    let stall_limit = status.stall_limit;
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(QUEUE);
+    let shared = Arc::new(StreamShared { permit: Mutex::new(Some(permit)), stalled: AtomicBool::new(false), released: tokio::sync::Notify::new() });
+    let sender = shared.clone();
+    // Counted until the task ends, so shutdown waits for its file reads too.
+    let running = status.begin_sender();
+    tokio::spawn(async move {
+        let _running = running;
+        let file = tokio::io::BufReader::with_capacity(CHUNK, tokio::fs::File::from_std(file));
+        let mut chunks: Chunks = if gzip {
+            Box::pin(ReaderStream::with_capacity(GzipEncoder::with_quality(file, Level::Fastest), CHUNK))
+        } else {
+            Box::pin(ReaderStream::with_capacity(file, CHUNK))
+        };
+        // A file read is never abandoned midway: it may still be running on a
+        // blocking thread, holding the unlinked file, and this task (counted
+        // in `senders`, which new builds wait for) ends only after it.
+        while let Some(chunk) = chunks.next().await {
+            let failed = chunk.is_err();
+            match tokio::time::timeout(stall_limit, tx.reserve()).await {
+                Ok(Ok(slot)) => slot.send(chunk),
+                Ok(Err(_)) => return,
+                Err(_) => return sender.stall(stall_limit),
+            }
+            if failed {
+                break;
+            }
+        }
+        // The file is read; close it now. The client still has to take the
+        // queued tail, each chunk within the stall limit of the last.
+        drop(chunks);
+        loop {
+            let free = tx.capacity();
+            if free >= QUEUE {
+                break;
+            }
+            match tokio::time::timeout(stall_limit, tx.reserve_many(free + 1)).await {
+                // One more slot freed: the client took a chunk.
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => break,
+                Err(_) => return sender.stall(stall_limit),
+            }
+        }
+        // All queued; the body ends once it is polled again. A client stalled
+        // on the last chunk would keep it from being polled: the same limit.
+        drop(tx);
+        let released = sender.released.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        if !sender.is_released() && tokio::time::timeout(stall_limit, released).await.is_err() {
+            sender.stall(stall_limit);
+        }
+    });
+    axum::body::Body::from_stream(ExportBody { rx, shared, done: false })
+}
+
+/// Whether a drive-data download is being built, how far it is, and the
+/// revision to order this reply against `drive_export` events.
+pub async fn export_status(State(state): State<AppState>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let body = Json(serde_json::to_value(state.drives.export.snapshot()).unwrap_or_default());
+    // Always the live state: a cached reply would hold a finished bar up.
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 /// Regenerates the archive-sync JSON using a read-only handle on the blocking pool.
@@ -1606,37 +2437,763 @@ mod export_temp_tests {
         assert!(other.exists(), "unrelated files must survive");
     }
 
+    fn claimed(hub: &sentryusb_ws::Hub) -> (Arc<ExportStatus>, Arc<AtomicBool>) {
+        let status = Arc::new(ExportStatus::default());
+        let cancel = status.claim(hub, None).ok().unwrap();
+        (status, cancel)
+    }
+
+    const PLAIN: ExportEncoding = ExportEncoding { gzip: false, identity_refused: false };
+
+    fn store_with_routes(dir: &std::path::Path, n: usize) -> Arc<DriveStore> {
+        let store = Arc::new(DriveStore::open_isolated(dir.join("drive-data.db").to_str().unwrap()).unwrap());
+        for i in 0..n {
+            store.add_route(&format!("RecentClips/2026-10-30_{:06}-front.mp4", i), "2026-10-30", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[]).unwrap();
+        }
+        store
+    }
+
+    fn export_path(dir: &std::path::Path, n: u32) -> String {
+        dir.join(format!("{}1-1-{n}.json", EXPORT_PREFIX)).to_string_lossy().into_owned()
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(EXPORT_PREFIX))
+            .map(|e| e.path()).collect()
+    }
+
+    /// drive_export messages until the phase `last` (or 10 s).
+    async fn events(rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>, last: &str) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            let msg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if msg["type"] != "drive_export" {
+                continue;
+            }
+            let done = msg["data"]["phase"] == last;
+            out.push(msg["data"].clone());
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    fn phases(events: &[serde_json::Value]) -> Vec<&str> {
+        events.iter().map(|e| e["phase"].as_str().unwrap_or_default()).collect()
+    }
+
+    fn revs_increase(events: &[serde_json::Value]) -> bool {
+        events.windows(2).all(|w| w[0]["rev"].as_u64() < w[1]["rev"].as_u64())
+    }
+
     #[tokio::test]
     async fn download_streams_the_export_and_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("drive-data.db");
-        let store = Arc::new(DriveStore::open(db.to_str().unwrap()).unwrap());
-        store.add_route("RecentClips/2026-10-30_12-00-00-front.mp4", "2026-10-30", &[], &[], &[], &[], &[], 0, 0, &[], &[]).unwrap();
-        let tmp = dir.path().join(format!("{}1-1-1.json", EXPORT_PREFIX)).to_string_lossy().into_owned();
+        let store = store_with_routes(dir.path(), 1);
+        let tmp = export_path(dir.path(), 1);
+        let hub = sentryusb_ws::Hub::new();
+        let mut rx = hub.subscribe();
+        let (status, cancel) = claimed(&hub);
 
-        let response = export_download(store, tmp.clone()).await;
+        let response = export_download(store, hub, status.clone(), cancel, tmp.clone(), PLAIN, None).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(axum::http::header::CONTENT_ENCODING).is_none());
         assert!(!std::path::Path::new(&tmp).exists(), "the name is gone before the body is read");
         let body = axum::body::to_bytes(response.into_body(), 64 << 20).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert!(json.to_string().contains("2026-10-30_12-00-00-front.mp4"));
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(EXPORT_PREFIX)).collect();
-        assert!(leftovers.is_empty());
+        assert!(json.to_string().contains("2026-10-30_000000-front.mp4"));
+        assert!(leftovers(dir.path()).is_empty());
+
+        let seen = events(&mut rx, "complete").await;
+        assert_eq!(phases(&seen), ["starting", "progress", "complete"]);
+        assert!(revs_increase(&seen));
+        assert_eq!(seen[1]["routesDone"], true);
+        let now = status.snapshot();
+        assert!(!now.running);
+        assert_eq!(serde_json::json!(now.rev), seen[2]["rev"], "status is as new as the last event");
+    }
+
+    #[tokio::test]
+    async fn downloads_still_sending_hold_back_new_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_routes(dir.path(), 1);
+        let hub = sentryusb_ws::Hub::new();
+        let status = Arc::new(ExportStatus::default());
+        let mut held = Vec::new();
+        for i in 0..1 {
+            let cancel = status.claim(&hub, None).ok().unwrap();
+            let response = export_download(store.clone(), hub.clone(), status.clone(), cancel, export_path(dir.path(), i as u32), PLAIN, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            held.push(response);
+        }
+        assert!(!status.snapshot().running);
+        assert!(matches!(status.claim(&hub, Some("next".into())), Err(ClaimRefused::Busy)), "a download still sending");
+        assert!(matches!(status.availability(), Err(ClaimRefused::Busy)));
+        assert_eq!(status.snapshot().outcomes.last().map(|o| (o.phase, o.attempt.as_deref())), Some(("refused", Some("next"))));
+
+        // A body read to the end frees the place.
+        let body = axum::body::to_bytes(held.pop().unwrap().into_body(), 64 << 20).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).expect("valid JSON");
+        // Once its sending task has ended too.
+        wait_free(&status).await;
+
+        // So does one dropped unread (the client went away).
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let response = export_download(store.clone(), hub.clone(), status.clone(), cancel, export_path(dir.path(), 9), PLAIN, None).await;
+        assert!(matches!(status.availability(), Err(ClaimRefused::Busy)));
+        drop(response);
+        // The sending task sees the client gone at its next chunk.
+        for _ in 0..100 {
+            if status.availability().is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(status.state().streaming, 0);
+        assert!(status.availability().is_ok());
+    }
+
+    #[test]
+    fn the_build_slot_has_one_owner_and_closes_for_shutdown() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = Arc::new(ExportStatus::default());
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let winners: usize = (0..8)
+            .map(|_| {
+                let (status, hub, start) = (status.clone(), hub.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    status.claim(&hub, None).is_ok()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap() as usize)
+            .sum();
+        assert_eq!(winners, 1, "exactly one of eight simultaneous claims wins");
+
+        status.progress(&hub, 5, 9, false);
+        status.finish(&hub, BuildOutcome::Complete(1));
+        let cancel = status.claim(&hub, None).ok().expect("free again after the build ends");
+        let view = status.snapshot();
+        assert!((view.running, view.routes, view.total, view.routes_done) == (true, 0, 0, false), "a new build starts from zero");
+
+        status.begin_shutdown();
+        assert!(cancel.load(Ordering::SeqCst), "shutdown stops the running build");
+        status.finish(&hub, BuildOutcome::Cancelled);
+        assert!(matches!(status.claim(&hub, None), Err(ClaimRefused::Stopping)), "no new build once shutdown started");
+    }
+
+    #[tokio::test]
+    async fn a_refused_attempt_is_announced_and_the_running_build_is_untouched() {
+        let hub = sentryusb_ws::Hub::new();
+        let mut rx = hub.subscribe();
+        let status = Arc::new(ExportStatus::default());
+        status.claim(&hub, Some("first".into())).ok().unwrap();
+        assert!(matches!(status.claim(&hub, Some("second".into())), Err(ClaimRefused::Busy)));
+        let seen = events(&mut rx, "refused").await;
+        assert_eq!(phases(&seen), ["starting", "refused"]);
+        assert_eq!(seen[0]["attempt"], "first");
+        assert_eq!(seen[1]["attempt"], "second");
+        assert!(revs_increase(&seen), "a refusal is stamped like any change");
+        let view = status.snapshot();
+        assert_eq!(view.attempt.as_deref(), Some("first"), "the running build keeps its own id");
+        assert_eq!(serde_json::json!(view.rev), seen[1]["rev"]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["outcomes"], serde_json::json!([{"phase": "refused", "attempt": "second"}]), "a page that missed the event can still see it");
+
+        for i in 0..OUTCOMES_KEPT + 2 {
+            let _ = status.claim(&hub, Some(format!("r{i}")));
+        }
+        assert_eq!(status.snapshot().outcomes.len(), OUTCOMES_KEPT, "only the newest are kept");
+
+        status.begin_shutdown();
+        status.finish(&hub, BuildOutcome::Cancelled);
+        let before = status.snapshot();
+        assert!(matches!(status.claim(&hub, Some("late".into())), Err(ClaimRefused::Stopping)));
+        let after = status.snapshot();
+        assert_eq!((after.outcomes, after.rev), (before.outcomes, before.rev), "no refusal notice during shutdown");
+    }
+
+    #[test]
+    fn only_short_plain_attempt_ids_are_kept() {
+        assert_eq!(clean_attempt(Some("a1-B_2".into())).as_deref(), Some("a1-B_2"));
+        assert_eq!(clean_attempt(Some(String::new())), None);
+        assert_eq!(clean_attempt(Some("x".repeat(65))), None);
+        assert_eq!(clean_attempt(Some("<script>".into())), None);
+        assert_eq!(clean_attempt(None), None);
+    }
+
+    /// Starts a build of `n` routes that waits at its first progress tick until
+    /// the returned sender is used or dropped (bounded on both sides).
+    async fn paused_build(dir: &std::path::Path, n: usize) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        Arc<ExportStatus>,
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::broadcast::Receiver<Vec<u8>>,
+    ) {
+        let store = store_with_routes(dir, n);
+        let hub = sentryusb_ws::Hub::new();
+        let rx = hub.subscribe();
+        let (status, cancel) = claimed(&hub);
+        let (arrived, arrival) = std::sync::mpsc::sync_channel(1);
+        *status.pause_at_first_progress.lock().unwrap() = Some(arrived);
+        let request = tokio::spawn(export_download(store, hub, status.clone(), cancel, export_path(dir, 3), PLAIN, None));
+        let resume = tokio::task::spawn_blocking(move || arrival.recv_timeout(std::time::Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the build reached its first progress tick");
+        (request, status, resume, rx)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_download_stops_its_build_and_frees_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let interval = sentryusb_drives::json_compat::PROGRESS_INTERVAL;
+        let n = 3 * interval as usize;
+        let (request, status, resume, mut rx) = paused_build(dir.path(), n).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        drop(resume); // let the build go on
+
+        let seen = events(&mut rx, "cancelled").await;
+        assert_eq!(phases(&seen), ["starting", "progress", "cancelled"]);
+        let now = status.snapshot();
+        assert!(!now.running, "free by the time the event is seen");
+        assert_eq!((now.routes, now.total), (interval, n as u64), "no progress after the cancel");
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_a_running_build_and_refuses_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 3 * sentryusb_drives::json_compat::PROGRESS_INTERVAL as usize;
+        let (request, status, resume, mut rx) = paused_build(dir.path(), n).await;
+        status.begin_shutdown();
+        resume.send(()).unwrap();
+
+        let response = request.await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(phases(&events(&mut rx, "cancelled").await), ["starting", "progress", "cancelled"]);
+        assert!(!status.snapshot().running);
+        assert!(matches!(status.claim(&sentryusb_ws::Hub::new(), None), Err(ClaimRefused::Stopping)));
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_build_that_ends_without_a_final_event_reports_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = export_path(dir.path(), 6);
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::write(format!("{path}.tmp"), b"x").unwrap();
+        let hub = sentryusb_ws::Hub::new();
+        let (status, _cancel) = claimed(&hub);
+        let mut rx = hub.subscribe();
+
+        // What a task that never ran (or an unwinding panic) leaves behind.
+        drop(BuildEnd { status: status.clone(), hub, path, finished: false, _work: None });
+        assert_eq!(phases(&events(&mut rx, "error").await), ["error"]);
+        assert!(!status.snapshot().running);
+        assert!(leftovers(dir.path()).is_empty());
     }
 
     #[tokio::test]
     async fn failed_export_returns_500() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("drive-data.db");
-        let store = Arc::new(DriveStore::open(db.to_str().unwrap()).unwrap());
+        let store = store_with_routes(dir.path(), 0);
         // A regular file where the export directory should be makes the export fail.
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
         let tmp = blocker.join(format!("{}1-1-2.json", EXPORT_PREFIX)).to_string_lossy().into_owned();
 
-        let response = export_download(store, tmp).await;
+        let hub = sentryusb_ws::Hub::new();
+        let mut rx = hub.subscribe();
+        let (status, cancel) = claimed(&hub);
+        let response = export_download(store, hub, status.clone(), cancel, tmp, PLAIN, None).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!status.snapshot().running);
+        assert_eq!(phases(&events(&mut rx, "error").await), ["starting", "error"]);
+    }
+
+    #[tokio::test]
+    async fn head_answers_like_get_without_building() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = ExportStatus::default();
+        let gzip = Some(ExportEncoding { gzip: true, identity_refused: false });
+        let plain = Some(PLAIN);
+
+        let idle = download_head_for(&status, plain, false).await;
+        assert_eq!(idle.status(), StatusCode::OK);
+        assert!(idle.headers().get(axum::http::header::CONTENT_ENCODING).is_none());
+        assert!(idle.headers().contains_key(axum::http::header::CONTENT_DISPOSITION));
+        assert_eq!(idle.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert!(axum::body::to_bytes(idle.into_body(), 1024).await.unwrap().is_empty());
+        assert_eq!(download_head_for(&status, gzip, false).await.headers()[axum::http::header::CONTENT_ENCODING], "gzip");
+        assert!(!status.snapshot().running, "HEAD claims nothing");
+        assert_eq!(download_head_for(&status, plain, true).await.status(), StatusCode::SERVICE_UNAVAILABLE, "an update is being installed");
+        assert_eq!(download_head_for(&status, None, false).await.status(), StatusCode::NOT_ACCEPTABLE);
+
+        status.claim(&hub, None).ok().unwrap();
+        assert_eq!(download_head_for(&status, gzip, false).await.status(), StatusCode::CONFLICT);
+        status.begin_shutdown();
+        assert_eq!(download_head_for(&status, plain, false).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn status_keeps_how_the_last_build_ended() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = ExportStatus::default();
+        status.claim(&hub, Some("mine".into())).ok().unwrap();
+        status.finish(&hub, BuildOutcome::Failed("disk full".into()));
+        let view = status.snapshot();
+        assert_eq!((view.last_phase, view.last_error.as_deref(), view.last_attempt.as_deref()), (Some("error"), Some("disk full"), Some("mine")));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["lastPhase"], "error");
+        assert_eq!(json["lastError"], "disk full");
+
+        assert_eq!(json["outcomes"], serde_json::json!([{"phase": "error", "error": "disk full", "attempt": "mine"}]));
+
+        // Later builds do not hide that result, or a refusal, from a page that missed them.
+        status.claim(&hub, None).ok().unwrap();
+        let _ = status.claim(&hub, Some("turned-away".into()));
+        status.finish(&hub, BuildOutcome::Complete(1));
+        status.claim(&hub, Some("next".into())).ok().unwrap();
+        let view = status.snapshot();
+        assert_eq!(
+            view.outcomes.iter().map(|o| (o.phase, o.attempt.as_deref())).collect::<Vec<_>>(),
+            [("error", Some("mine")), ("refused", Some("turned-away"))],
+            "builds without an id are not listed",
+        );
+        assert_eq!((view.routes, view.total, view.routes_done), (0, 0, false), "a new build starts its own count");
+        status.finish(&hub, BuildOutcome::Cancelled);
+        for i in 0..OUTCOMES_KEPT + 2 {
+            status.claim(&hub, Some(format!("b{i}"))).ok().unwrap();
+            status.finish(&hub, BuildOutcome::Complete(1));
+        }
+        let outcomes = status.snapshot().outcomes;
+        assert_eq!(outcomes.len(), OUTCOMES_KEPT, "only the newest are kept");
+        assert_eq!(outcomes.last().and_then(|o| o.attempt.as_deref()), Some(format!("b{}", OUTCOMES_KEPT + 1).as_str()));
+    }
+
+    #[tokio::test]
+    async fn the_final_event_names_its_attempt() {
+        let hub = sentryusb_ws::Hub::new();
+        let mut rx = hub.subscribe();
+        let status = ExportStatus::default();
+        status.claim(&hub, Some("mine".into())).ok().unwrap();
+        status.finish(&hub, BuildOutcome::Failed("disk full".into()));
+        let seen = events(&mut rx, "error").await;
+        assert_eq!(seen.last().unwrap()["attempt"], "mine");
+    }
+
+    /// The export route behind the same kind of compression layer the server uses.
+    fn compressed_app(store: Arc<DriveStore>, dir: std::path::PathBuf) -> axum::Router {
+        use axum::routing::get;
+        let seq = Arc::new(std::sync::atomic::AtomicU32::new(10));
+        let status = Arc::new(ExportStatus::default());
+        let head_status = status.clone();
+        axum::Router::new()
+            .route(
+                "/api/drives/data/download",
+                get(move |headers: axum::http::HeaderMap| {
+                    let (store, dir, seq, status) = (store.clone(), dir.clone(), seq.clone(), status.clone());
+                    async move {
+                        let hub = sentryusb_ws::Hub::new();
+                        let cancel = match status.claim(&hub, None) {
+                            Ok(cancel) => cancel,
+                            Err(refused) => return axum::response::IntoResponse::into_response(refused.status()),
+                        };
+                        let path = export_path(&dir, seq.fetch_add(1, Ordering::SeqCst));
+                        let enc = ExportEncoding::of(&headers, axum::http::Version::HTTP_11).unwrap_or(PLAIN);
+                        export_download(store, hub, status, cancel, path, enc, None).await
+                    }
+                })
+                .head(move |headers: axum::http::HeaderMap| {
+                    let status = head_status.clone();
+                    async move { download_head_for(&status, ExportEncoding::of(&headers, axum::http::Version::HTTP_11), false).await }
+                }),
+            )
+            // As the server stacks them: its own compression layer, and the
+            // export's own choice made outside it.
+            .layer(crate::router::compression_layer())
+            .layer(axum::middleware::map_request(export_encoding))
+    }
+
+    fn clone_request(req: &axum::http::Request<axum::body::Body>) -> axum::http::Request<axum::body::Body> {
+        let mut out = axum::http::Request::builder().method(req.method()).uri(req.uri()).version(req.version());
+        for (k, v) in req.headers() {
+            out = out.header(k, v);
+        }
+        out.body(axum::body::Body::empty()).unwrap()
+    }
+
+    async fn fetch(app: &axum::Router, accept: Option<&str>) -> (axum::http::HeaderMap, Vec<u8>) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::get("/api/drives/data/download");
+        if let Some(a) = accept {
+            req = req.header(axum::http::header::ACCEPT_ENCODING, a);
+        }
+        let req = req.body(axum::body::Body::empty()).unwrap();
+        // The previous download's sending task may still be ending.
+        let mut response = app.clone().oneshot(clone_request(&req)).await.unwrap();
+        for _ in 0..200 {
+            if response.status() != StatusCode::CONFLICT {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            response = app.clone().oneshot(clone_request(&req)).await.unwrap();
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        (headers, axum::body::to_bytes(response.into_body(), 64 << 20).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn behind_the_compression_layer_each_client_gets_one_encoding_of_the_same_json() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = compressed_app(store_with_routes(dir.path(), 5), dir.path().to_path_buf());
+        let encodings = |h: &axum::http::HeaderMap| h.get_all(axum::http::header::CONTENT_ENCODING).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        let varies = |h: &axum::http::HeaderMap| h.get_all(axum::http::header::VARY).iter().count();
+
+        let (h, plain) = fetch(&app, None).await;
+        assert!(encodings(&h).is_empty());
+        serde_json::from_slice::<serde_json::Value>(&plain).expect("plain JSON");
+
+        let (h, gz) = fetch(&app, Some("gzip, deflate, br, zstd")).await;
+        assert_eq!(encodings(&h), ["gzip"], "ours, not the layer's");
+        assert_eq!(varies(&h), 1);
+        assert_eq!(gz[8], 4, "gzip XFL 4: the fastest level");
+        let mut decoded = Vec::new();
+        async_compression::tokio::bufread::GzipDecoder::new(&gz[..]).read_to_end(&mut decoded).await.unwrap();
+        assert_eq!(decoded, plain);
+
+        let (h, br_only) = fetch(&app, Some("br, zstd")).await;
+        assert!(encodings(&h).is_empty(), "a client without gzip gets it plain, never re-encoded by the layer");
+        assert_eq!(br_only, plain);
+
+        // The layer and the export agree even on odd headers.
+        let (h, _) = fetch(&app, Some("gzip;q=0, gzip;q=1, *;q=0")).await;
+        assert_eq!(encodings(&h), ["gzip"]);
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn gzip_follows_accept_encoding() {
+        let accepts = |v: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::ACCEPT_ENCODING, v.parse().unwrap());
+            accepts_gzip(&h)
+        };
+        assert!(accepts("gzip, deflate, br, zstd"));
+        assert!(accepts("GZIP"));
+        assert!(accepts("x-gzip"));
+        assert!(accepts("br;q=1.0, gzip;q=0.5"));
+        assert!(accepts("gzip;q=0.001"));
+        assert!(accepts("gzip;q=1.000"));
+        assert!(accepts("*"));
+        assert!(!accepts("br"));
+        assert!(!accepts("identity"));
+        assert!(!accepts("gzip;q=0, br"));
+        assert!(!accepts("gzip; q=0.0"));
+        assert!(!accepts("gzip;q=0, *"));
+        for bad in ["oops", "2", "1.5", "0.0001", "NaN", "inf", "-1", "1.001", ""] {
+            assert!(!accepts(&format!("gzip;q={bad}")), "q={bad} is not a valid weight");
+        }
+        assert!(accepts("gzip;q=oops, *"));
+        assert!(!accepts_gzip(&axum::http::HeaderMap::new()));
+    }
+
+    #[test]
+    fn only_requests_no_answer_can_satisfy_are_turned_away() {
+        let ok = |v: Option<&str>| {
+            let mut h = axum::http::HeaderMap::new();
+            if let Some(v) = v {
+                h.insert(axum::http::header::ACCEPT_ENCODING, v.parse().unwrap());
+            }
+            ExportEncoding::of(&h, axum::http::Version::HTTP_11).is_some()
+        };
+        assert!(ok(None));
+        assert!(ok(Some("gzip")));
+        assert!(ok(Some("identity;q=0, gzip")));
+        assert!(ok(Some("*;q=0, identity")));
+        assert!(ok(Some("zstd")), "plain is still acceptable");
+        assert!(ok(Some("br")), "plain is still acceptable");
+        assert!(!ok(Some("identity;q=0")));
+        assert!(!ok(Some("identity;q=0, *;q=0")));
+        assert!(!ok(Some("*;q=0")));
+        assert!(!ok(Some("br, zstd, identity;q=0")), "only plain or gzip is sent");
+
+        let of = |v: &str, version| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(axum::http::header::ACCEPT_ENCODING, v.parse().unwrap());
+            ExportEncoding::of(&h, version)
+        };
+        use axum::http::Version;
+        assert_eq!(of("gzip, identity;q=0", Version::HTTP_11), Some(ExportEncoding { gzip: true, identity_refused: true }));
+        assert_eq!(of("gzip", Version::HTTP_10), Some(PLAIN), "HTTP/1.0 gets the plain file with its length");
+        assert_eq!(of("gzip, identity;q=0", Version::HTTP_10), None);
+    }
+
+    #[tokio::test]
+    async fn a_busy_refusal_says_so_and_honors_a_refused_plain() {
+        use tokio::io::AsyncReadExt;
+        let plain = ClaimRefused::Busy.response(PLAIN).await;
+        assert_eq!(plain.status(), StatusCode::CONFLICT);
+        assert_eq!(plain.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(plain.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["phase"], "refused");
+        let stopping: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(ClaimRefused::Stopping.response(PLAIN).await.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(stopping.get("phase").is_none(), "only a busy refusal is a refusal of the click");
+
+        let gz = ClaimRefused::Busy.response(ExportEncoding { gzip: true, identity_refused: true }).await;
+        assert_eq!(gz.headers()[axum::http::header::CONTENT_ENCODING], "gzip");
+        let bytes = axum::body::to_bytes(gz.into_body(), 4096).await.unwrap();
+        let mut json = Vec::new();
+        async_compression::tokio::bufread::GzipDecoder::new(&bytes[..]).read_to_end(&mut json).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&json).unwrap()["phase"], "refused");
+    }
+
+    async fn wait_free(status: &ExportStatus) {
+        for _ in 0..200 {
+            if status.availability().is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the export slot never freed");
+    }
+
+    #[tokio::test]
+    async fn the_slot_stays_taken_until_the_body_has_ended() {
+        for gzip in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store_with_routes(dir.path(), 1);
+            let hub = sentryusb_ws::Hub::new();
+            let status = Arc::new(ExportStatus::default());
+            let enc = ExportEncoding { gzip, identity_refused: false };
+            let cancel = status.claim(&hub, None).ok().unwrap();
+            let response = export_download(store.clone(), hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), enc, None).await;
+            assert_eq!(response.headers().get(axum::http::header::CONTENT_LENGTH).is_some(), !gzip, "plain carries its length");
+            // The sender has read the whole small file into the queue.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(matches!(status.availability(), Err(ClaimRefused::Busy)), "unread body: still one export at a time");
+            let body = axum::body::to_bytes(response.into_body(), 64 << 20).await.unwrap();
+            assert!(!body.is_empty());
+            wait_free(&status).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_tail_is_dropped_after_the_stall_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_routes(dir.path(), 1);
+        let hub = sentryusb_ws::Hub::new();
+        let status = quick_stall();
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let response = export_download(store, hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), PLAIN, None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(status.availability().is_ok(), "the whole file sat in the queue, untaken");
+        use http_body_util::BodyExt;
+        let mut body = response.into_body();
+        let first = body.frame().await.expect("the body ends with an error");
+        assert!(first.is_err(), "a client that comes back gets the error first, not the stale queue");
+    }
+
+    #[tokio::test]
+    async fn a_client_stalled_on_the_last_chunk_is_dropped_too() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_routes(dir.path(), 1);
+        let hub = sentryusb_ws::Hub::new();
+        let status = quick_stall();
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let response = export_download(store, hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), PLAIN, None).await;
+        let mut body = response.into_body();
+        // The whole small export, then the client stops: the body is never
+        // polled again for its end.
+        let first = body.frame().await.unwrap().unwrap();
+        assert!(!first.into_data().unwrap().is_empty());
+        assert!(matches!(status.availability(), Err(ClaimRefused::Busy)));
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(status.availability().is_ok(), "the stall limit applies to the last chunk too");
+        drop(body);
+    }
+
+    #[test]
+    fn a_staged_file_that_cannot_be_removed_fails_the_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let path = export_path(&locked, 1);
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(&path).is_ok() {
+            return; // running as root: permissions do not stop removal
+        }
+        let hub = sentryusb_ws::Hub::new();
+        let (status, _cancel) = claimed(&hub);
+        let mut end = BuildEnd { status: status.clone(), hub: hub.clone(), path: path.clone(), finished: false, _work: None };
+        let (phase, error) = end.finish(BuildOutcome::Complete(2));
+        assert_eq!(phase, "error");
+        assert!(error.unwrap_or_default().contains("could not remove"), "the build's own error");
+        assert!(status.snapshot().last_error.unwrap_or_default().contains("could not remove"));
+        // A cancelled or failed build's leftover is reported too.
+        for outcome in [BuildOutcome::Cancelled, BuildOutcome::Failed("disk full".into())] {
+            let _ = status.claim(&hub, None).ok().unwrap();
+            let mut end = BuildEnd { status: status.clone(), hub: hub.clone(), path: path.clone(), finished: false, _work: None };
+            assert_eq!(end.finish(outcome).0, "error");
+            assert!(status.snapshot().last_error.unwrap_or_default().contains("could not be removed"));
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_download_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_routes(dir.path(), 4000);
+        let hub = sentryusb_ws::Hub::new();
+        let status = Arc::new(ExportStatus::default());
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let response = export_download(store, hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), PLAIN, None).await;
+        let idle = tokio::spawn({
+            let status = status.clone();
+            async move { status.idle().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!idle.is_finished(), "the sender is still running");
+        drop(response);
+        tokio::time::timeout(std::time::Duration::from_secs(2), idle).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn head_and_get_answer_alike_through_the_server_stack() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = compressed_app(store_with_routes(dir.path(), 3), dir.path().to_path_buf());
+        let send = |method: &'static str, accept: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(method)
+                    .uri("/api/drives/data/download")
+                    .header(axum::http::header::ACCEPT_ENCODING, accept);
+                app.oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap()
+            }
+        };
+        for accept in ["br", "gzip, br", "br, zstd", "gzip;q=0, gzip;q=1, *;q=0", "identity;q=0, *;q=0", "zstd, identity;q=0"] {
+            let head = send("HEAD", accept).await;
+            let get = send("GET", accept).await;
+            assert_eq!(head.status(), get.status(), "{accept}");
+            assert_eq!(
+                head.headers().get(axum::http::header::CONTENT_ENCODING),
+                get.headers().get(axum::http::header::CONTENT_ENCODING),
+                "{accept}"
+            );
+            if head.status() == StatusCode::OK {
+                assert!(head.headers().get(axum::http::header::CONTENT_LENGTH).is_none_or(|v| v != "0"), "no Content-Length: 0");
+            }
+            let _ = axum::body::to_bytes(get.into_body(), 64 << 20).await;
+        }
+        assert_eq!(send("GET", "identity;q=0, *;q=0").await.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(send("POST", "zstd, identity;q=0").await.status(), StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD are the export's");
+        assert!(leftovers(dir.path()).is_empty(), "a 406 builds nothing");
+
+        let old = axum::http::Request::get("/api/drives/data/download")
+            .version(axum::http::Version::HTTP_10)
+            .header(axum::http::header::ACCEPT_ENCODING, "gzip")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(old).await.unwrap();
+        assert!(r.headers().get(axum::http::header::CONTENT_ENCODING).is_none(), "HTTP/1.0 gets it plain");
+        let len: usize = r.headers()[axum::http::header::CONTENT_LENGTH].to_str().unwrap().parse().unwrap();
+        assert_eq!(axum::body::to_bytes(r.into_body(), 64 << 20).await.unwrap().len(), len);
+    }
+
+    fn quick_stall() -> Arc<ExportStatus> {
+        Arc::new(ExportStatus { stall_limit: std::time::Duration::from_millis(300), ..ExportStatus::default() })
+    }
+
+    #[tokio::test]
+    async fn a_download_that_takes_nothing_is_dropped_and_frees_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than the body's buffer holds, so an unread body stalls.
+        let store = store_with_routes(dir.path(), 4000);
+        let hub = sentryusb_ws::Hub::new();
+        let status = quick_stall();
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let stalled = export_download(store, hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), PLAIN, None).await;
+        assert!(matches!(status.availability(), Err(ClaimRefused::Busy)), "one export at a time, download included");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(status.availability().is_ok(), "a client that stopped reading does not block exports");
+        assert_eq!(status.state().streaming, 0);
+        let read = axum::body::to_bytes(stalled.into_body(), 64 << 20).await;
+        assert!(read.is_err(), "the client sees a failed download, not a short file");
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_that_keeps_reading_keeps_its_place() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_routes(dir.path(), 4000);
+        let hub = sentryusb_ws::Hub::new();
+        let status = quick_stall();
+        let cancel = status.claim(&hub, None).ok().unwrap();
+        let response = export_download(store, hub.clone(), status.clone(), cancel, export_path(dir.path(), 1), PLAIN, None).await;
+        let started = std::time::Instant::now();
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            bytes.extend_from_slice(&frame.expect("no stall error").into_data().unwrap());
+            if started.elapsed() < std::time::Duration::from_millis(900) {
+                assert!(matches!(status.availability(), Err(ClaimRefused::Busy)), "still sending");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(started.elapsed() > std::time::Duration::from_millis(300), "the download outlasted the stall limit");
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("complete JSON");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(status.availability().is_ok());
+    }
+
+    #[test]
+    fn a_build_whose_request_went_away_does_not_complete() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = ExportStatus::default();
+        let cancel = status.claim(&hub, Some("gone".into())).ok().unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(status.finish(&hub, BuildOutcome::Complete(1)), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn idle_waits_for_the_running_build() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = Arc::new(ExportStatus::default());
+        status.idle().await;
+        status.claim(&hub, None).ok().unwrap();
+        let waiter = tokio::spawn({
+            let status = status.clone();
+            async move { status.idle().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        status.finish(&hub, BuildOutcome::Cancelled);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_build_that_completes_after_shutdown_started_is_cancelled() {
+        let hub = sentryusb_ws::Hub::new();
+        let status = ExportStatus::default();
+        status.claim(&hub, Some("late".into())).ok().unwrap();
+        status.begin_shutdown();
+        assert_eq!(status.finish(&hub, BuildOutcome::Complete(1)), "cancelled");
+        assert_eq!(status.snapshot().outcomes.last().map(|o| o.phase), Some("cancelled"));
     }
 
     #[test]
@@ -1645,7 +3202,8 @@ mod export_temp_tests {
         let path = dir.path().join(format!("{}9-9-9.json", EXPORT_PREFIX)).to_string_lossy().into_owned();
         std::fs::write(&path, b"x").unwrap();
         std::fs::write(format!("{}.tmp", path), b"x").unwrap();
-        remove_export_files(&path);
+        remove_export_files(&path).unwrap();
+        remove_export_files(&path).expect("already gone is fine");
         assert!(!std::path::Path::new(&path).exists());
         assert!(!std::path::Path::new(&format!("{}.tmp", path)).exists());
     }

@@ -2570,11 +2570,13 @@ name = "sentryusb-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-compression",
  "axum",
  "chrono",
  "crc32fast",
  "futures-util",
  "hex",
+ "http-body-util",
  "libc",
  "portable-pty",
  "rand 0.10.4",
@@ -2601,6 +2603,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tower",
+ "tower-http 0.7.1",
  "tracing",
  "zip",
 ]

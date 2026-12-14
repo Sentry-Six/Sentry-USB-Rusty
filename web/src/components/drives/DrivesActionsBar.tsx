@@ -1,5 +1,5 @@
 import { DROPDOWN_SURFACE, DROPDOWN_TRIGGER, DROPDOWN_OPTION } from "@/components/ui/dropdownStyles"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import {
   CachedIcon,
   DeleteIcon,
@@ -13,6 +13,18 @@ import {
 import { cn } from "@/lib/utils"
 import { api } from "@/lib/api"
 import { wsClient } from "@/lib/ws"
+import {
+  CLICK_GRACE_MS,
+  clickPending,
+  exportLabel,
+  exportPercent,
+  newAttemptId,
+  shownBar,
+  shownMessages,
+  type ExportMessage,
+} from "@/lib/driveExport"
+import { EXPORT_FRAME, EXPORT_PATH, exportFrame } from "@/lib/exportFrame"
+import { dispatchExport, getExportState, setExportRefresh, subscribeExport } from "@/lib/exportStore"
 import {
   deleteAllDrives,
   triggerProcessNew,
@@ -30,6 +42,14 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
   const [processing, setProcessing] = useState(false)
   const [backendProcessing, setBackendProcessing] = useState(false)
   const [importing, setImporting] = useState(false)
+  // The export bar (see reduceExport), kept for the life of the page.
+  const exportView = useSyncExternalStore(subscribeExport, getExportState)
+  const statusRequest = useRef<AbortController | null>(null)
+  const readAgain = useRef(false)
+  const statusFailures = useRef(0)
+  const mounted = useRef(true)
+  // The id the link carries for the next click.
+  const [nextAttempt, setNextAttempt] = useState(newAttemptId)
   const [deleting, setDeleting] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -82,6 +102,97 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
       unsubSummon()
     }
   }, [])
+
+  // Reached from finished reads, which outlive the render that made them.
+  const readStatusRef = useRef<() => void>(() => {})
+
+  // export-status, read on open, every 5 s on a visible page, when the
+  // WebSocket comes back and when an event asks for it, covers a page opened
+  // mid-build, missed events and a build another client started. One read at
+  // a time: a read asked for meanwhile runs when it ends. Each gives up after
+  // 4 s; after 3 failures in a row the bar is dropped.
+  const readExportStatus = useCallback(() => {
+    if (statusRequest.current) {
+      readAgain.current = true
+      return
+    }
+    const request = new AbortController()
+    statusRequest.current = request
+    let timedOut = false
+    const timeout = window.setTimeout(() => {
+      timedOut = true
+      request.abort()
+    }, 4000)
+    api
+      .getDriveExportStatus(request.signal)
+      .then((status) => {
+        if (!mounted.current) return
+        statusFailures.current = 0
+        dispatchExport({ type: "status", status })
+      })
+      .catch(() => {
+        // Aborted by a remount or unmount, not a failure of the Pi.
+        if (!mounted.current || (request.signal.aborted && !timedOut)) return
+        statusFailures.current += 1
+        if (statusFailures.current >= 3) {
+          statusFailures.current = 0
+          dispatchExport({ type: "statusLost" })
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(timeout)
+        statusRequest.current = null
+        if (readAgain.current && mounted.current) {
+          readAgain.current = false
+          readStatusRef.current()
+        }
+      })
+  }, [])
+  useEffect(() => {
+    readStatusRef.current = readExportStatus
+  }, [readExportStatus])
+
+  useEffect(() => {
+    mounted.current = true
+    exportFrame()
+    setExportRefresh(readExportStatus)
+    readExportStatus()
+    const unsub = wsClient.subscribe("drive_export", (raw) => {
+      statusFailures.current = 0
+      dispatchExport({ type: "message", message: raw as ExportMessage })
+    })
+    const offStatus = wsClient.onStatusChange((connected) => {
+      if (connected) readExportStatus()
+    })
+    const poll = window.setInterval(() => {
+      if (!document.hidden) readExportStatus()
+    }, 5000)
+    return () => {
+      mounted.current = false
+      setExportRefresh(null)
+      window.clearInterval(poll)
+      statusRequest.current?.abort()
+      offStatus()
+      unsub()
+    }
+  }, [readExportStatus])
+
+  // A click the Pi has not answered: when its grace period ends, say so.
+  // Monotonic time, and never earlier than the deadline, so an early or
+  // clock-shifted timer cannot leave the click waiting for good.
+  const pendingClick = clickPending(exportView) ? exportView.click : undefined
+  useEffect(() => {
+    if (!pendingClick) return
+    const deadline = pendingClick.at + CLICK_GRACE_MS
+    const timer = window.setTimeout(
+      () => dispatchExport({ type: "tick", attempt: pendingClick.attempt, now: Math.max(performance.now(), deadline) }),
+      Math.max(0, deadline - performance.now()),
+    )
+    return () => window.clearTimeout(timer)
+  }, [pendingClick])
+
+  const exportBar = shownBar(exportView)
+  const exportMessages = shownMessages(exportView)
 
   useEffect(() => {
     if (!processMenuOpen) return
@@ -184,12 +295,50 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
           )}
         </div>
 
-        <a
-          href="/api/drives/data/download"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06]"
-        >
-          <DownloadIcon className="h-3.5 w-3.5" /> Export
-        </a>
+        {exportBar ? (
+          // One build at a time on the Pi (a second request gets 409).
+          <span
+            aria-disabled="true"
+            className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-500 opacity-50"
+          >
+            <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin" /> Exporting…
+          </span>
+        ) : (
+          <a
+            href={`${EXPORT_PATH}?attempt=${nextAttempt}`}
+            // Opened in a hidden frame: the file arrives as an attachment, and
+            // a refusal or error body is never saved as drive-data.json.
+            target={EXPORT_FRAME}
+            onClick={(e) => {
+              // A click in flight or a build running: the button is about to
+              // grey out; a second activation must not start another request.
+              if (shownBar(getExportState())) {
+                e.preventDefault()
+                return
+              }
+              const href = e.currentTarget.href
+              const frame = exportFrame()
+              statusFailures.current = 0
+              const record = () => {
+                dispatchExport({ type: "click", attempt: nextAttempt, now: performance.now() })
+                setNextAttempt(newAttemptId())
+              }
+              if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && frame.contentWindow) {
+                // The page loads it in the frame itself; replace() keeps
+                // repeated downloads out of the page's history.
+                e.preventDefault()
+                frame.contentWindow.location.replace(href)
+                record()
+              } else {
+                // A new tab or window: the browser follows the link first.
+                window.setTimeout(record, 0)
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06]"
+          >
+            <DownloadIcon className="h-3.5 w-3.5" /> Export
+          </a>
+        )}
 
         <button
           type="button"
@@ -225,8 +374,36 @@ export function DrivesActionsBar({ onChanged }: DrivesActionsBarProps) {
         </button>
       </div>
 
+      {exportBar && (
+        // Full width: as a flex item of the page header it would otherwise
+        // join the button row whenever its text is short.
+        <div className="flex basis-full items-center gap-2 text-xs text-slate-300">
+          <ProgressActivityIcon className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+          <span className="tabular-nums">{exportLabel(exportBar)}</span>
+          <div
+            role="progressbar"
+            aria-label="Drive data export"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={exportBar.total > 0 || exportBar.routesDone ? exportPercent(exportBar) : undefined}
+            className="relative h-1 w-40 overflow-hidden rounded-full bg-white/10"
+          >
+            <div
+              className="h-full rounded-full bg-emerald-400 transition-[width] duration-300"
+              style={{ width: exportBar.total > 0 || exportBar.routesDone ? `${exportPercent(exportBar)}%` : "6%" }}
+            />
+          </div>
+          {exportBar.total > 0 && (
+            <span className="tabular-nums text-slate-400">{exportPercent(exportBar)}%</span>
+          )}
+        </div>
+      )}
+
+      {exportMessages.notice && <p role="status" className="basis-full text-xs text-amber-300">{exportMessages.notice}</p>}
+      {exportMessages.error && <p role="alert" className="basis-full text-xs text-rose-300">{exportMessages.error}</p>}
+
       {error && (
-        <p className="mt-2 text-xs text-rose-300">
+        <p className="basis-full text-xs text-rose-300">
           {error}
         </p>
       )}

@@ -8,11 +8,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
-use tower_http::CompressionLevel;
-use tower_http::compression::{
-    CompressionLayer,
-    predicate::{NotForContentType, Predicate, SizeAbove},
-};
 use tracing::info;
 
 mod embed;
@@ -303,7 +298,8 @@ async fn main() {
                 reason: std::sync::Arc::new(format!("{e:#}")),
             };
             let app = sentryusb_api::degraded::build_degraded_router(degraded);
-            serve_with_common_layers(app, auth, args.port, args.dev, t0, led).await;
+            let shutdown = Shutdown { begin: || {}, detached_idle: std::future::ready(()) };
+            serve_with_common_layers(app, auth, args.port, args.dev, t0, led, shutdown).await;
             return;
         }
     };
@@ -352,6 +348,7 @@ async fn main() {
         store: store.clone(),
         processor: processor.clone(),
         importing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        export: Arc::new(Default::default()),
     };
 
     // Keep-awake manager: busy if archiveloop is archiving OR the drive
@@ -432,7 +429,16 @@ async fn main() {
     let app = sentryusb_api::build_router(app_state.clone());
     phase!("router_built");
 
-    serve_with_common_layers(app, auth, args.port, args.dev, t0, led).await;
+    // A drive-data export would otherwise run until the drain timeout's exit
+    // and leave its partial file on /backingfiles until the next start.
+    let drive_export = app_state.drives.export.clone();
+    let export_idle = {
+        let drive_export = drive_export.clone();
+        async move { drive_export.idle().await }
+    };
+    let on_shutdown = move || drive_export.begin_shutdown();
+    let shutdown = Shutdown { begin: on_shutdown, detached_idle: export_idle };
+    serve_with_common_layers(app, auth, args.port, args.dev, t0, led, shutdown).await;
 }
 
 /// Shared serving tail for normal and degraded startup: media mounts,
@@ -445,7 +451,9 @@ async fn serve_with_common_layers(
     dev: bool,
     t0: std::time::Instant,
     led: Option<sentryusb_status_led::Controller>,
+    shutdown: Shutdown<impl FnOnce() + Send + 'static, impl std::future::Future<Output = ()>>,
 ) {
+    let Shutdown { begin: on_shutdown, detached_idle } = shutdown;
     // Serve TeslaCam video files via the bind mount of /mutable/TeslaCam
     // at /var/www/html/TeslaCam. Modern browsers (Chrome 80+, Firefox 70+,
     // Safari iOS 13+, ExoPlayer) parse Tesla's `ctts` atom natively, so
@@ -488,58 +496,14 @@ async fn serve_with_common_layers(
     // Compression wraps everything *after* all routes are added. axum's
     // `Router::layer` only wraps routes registered before the call, so we
     // apply compression AFTER the api router + ServeDir nests + SPA fallback
-    // are in place. The predicate keeps already-compressed media bodies
-    // (MP4, MP3, JPEG, ZIP) and binary streams out of the gzip path:
-    //   - video/*  — Tesla MP4s under /TeslaCam/*; gzipping wastes CPU and
-    //                produces no size win on already-compressed H.264.
-    //   - audio/*  — /fs/* music/lock_chimes (MP3/AAC/OGG are pre-compressed).
-    //   - image/*  — already-compressed JPEG/PNG/WebP.
-    //   - application/octet-stream — /api/files/download streams arbitrary
-    //                binary; without Content-Length the default predicate
-    //                would gzip-stream the whole download. Skip.
-    //   - application/zip — /api/files/download-zip; entries inside the zip
-    //                are already DEFLATE'd, re-gzipping gains nothing.
-    //   - application/grpc, text/event-stream — never compress these.
-    // Size floor raised from the tower-http default of 32 bytes to 1024 to
-    // match nginx/Cloudflare defaults — sub-1 KB JSON responses don't benefit
-    // from gzip and incur per-request compression CPU. JSON above 1 KB and
-    // the SPA JS/CSS bundle still compress normally (1.2 MB → ~280 KB).
-    // Explicitly enable brotli + gzip + deflate. tower-http's
-    // `compression-full` feature compiles all three in; the
-    // CompressionLayer default already enables them, but spelling it
-    // out makes the supported codecs obvious to anyone auditing the
-    // file. Brotli is preferred when the client supports it (15–25%
-    // smaller than gzip for JSON/HTML at comparable CPU).
-    //
-    // Embedded SPA assets that build.sh pre-compressed into
-    // .br/.gz siblings are served by embed.rs with a
-    // Content-Encoding header already set — tower-http detects that
-    // and skips re-compressing, so no per-request CPU is wasted on
-    // the bundle.
-    // Brotli quality 6 (not the default 11) on dynamic responses. Quality
-    // 11 is the compression algorithm's slowest setting — fine for the
-    // build-time pre-compressed assets (paid once, served forever) but
-    // wasteful per-request on a Pi Zero 2W where it can add 100-200 ms
-    // to a single big-JSON response. Quality 6 gets within ~5% of
-    // quality-11 size at ~15× the encode speed. Gzip and deflate use
-    // level 6 too, which is their normal default — no behavior change
-    // for those codecs.
-    let compression = CompressionLayer::new()
-        .br(true)
-        .gzip(true)
-        .deflate(true)
-        .quality(CompressionLevel::Precise(6))
-        .compress_when(
-        SizeAbove::new(1024)
-            .and(NotForContentType::new("video/"))
-            .and(NotForContentType::new("audio/"))
-            .and(NotForContentType::new("image/"))
-            .and(NotForContentType::new("application/octet-stream"))
-            .and(NotForContentType::new("application/zip"))
-            .and(NotForContentType::new("application/grpc"))
-            .and(NotForContentType::new("text/event-stream")),
-    );
+    // are in place. What it compresses: see compression_layer.
+    let compression = sentryusb_api::router::compression_layer();
     app = app.layer(compression);
+    // The drive-data download makes its own encoding choice; this hands the
+    // compression layer that choice (see export_encoding).
+    app = app.layer(axum::middleware::map_request(
+        sentryusb_api::drives_handler::export_encoding,
+    ));
 
     // Auth middleware
     app = app.layer(axum::middleware::from_fn_with_state(
@@ -579,6 +543,7 @@ async fn serve_with_common_layers(
         let led = led.clone();
         async move {
             shutdown_signal().await;
+            on_shutdown();
             if let Some(led) = &led { led.stop(); }
             draining.notify_one();
         }
@@ -587,13 +552,39 @@ async fn serve_with_common_layers(
     // loop's post-archive update handoff), which otherwise held reboots until
     // systemd's 90s SIGKILL. Exit directly: runtime teardown would still wait
     // on blocking tasks.
+    let deadline = async { draining.notified().await; tokio::time::sleep(SHUTDOWN_DRAIN).await };
+    tokio::pin!(deadline);
     tokio::select! {
-        result = server => result.expect("server error"),
-        _ = async { draining.notified().await; tokio::time::sleep(SHUTDOWN_DRAIN).await } => {
+        result = server => {
+            result.expect("server error");
+            // No requests left, but a build whose client already went away
+            // may still be stopping on a blocking thread.
+            tokio::select! {
+                _ = detached_idle => {}
+                _ = &mut deadline => {
+                    tracing::warn!("Export still stopping {}s after shutdown signal; exiting", SHUTDOWN_DRAIN.as_secs());
+                    std::process::exit(0);
+                }
+            }
+            // Exit here rather than through runtime teardown, which would wait
+            // without a limit on a blocking file read a dropped download left
+            // in flight.
+            std::process::exit(0);
+        }
+        _ = &mut deadline => {
             tracing::warn!("Requests still open {}s after shutdown signal; exiting", SHUTDOWN_DRAIN.as_secs());
             std::process::exit(0);
         }
     }
+}
+
+/// What serving does once the shutdown signal arrives.
+struct Shutdown<B, I> {
+    /// Runs at the signal, before requests drain.
+    begin: B,
+    /// Work that outlives its request (a drive export whose client went away)
+    /// and must still end, within the drain deadline, before the process exits.
+    detached_idle: I,
 }
 
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);

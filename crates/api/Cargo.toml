@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
 axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.7", features = ["compression-full"] }
 ring = "0.17"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider"] }
@@ -23,6 +24,7 @@ regex = "1"
 libc = "0.2"
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 # Direct SQLite access for telemetry sample handlers.
 rusqlite = { version = "0.43", features = ["bundled", "chrono", "blob"] }
 # Reads an update zip uploaded through Settings (update_file.rs). Inflates
@@ -47,6 +49,7 @@ sentryusb-tesla-ble = { path = "../tesla_ble", package = "sentryusb-tesla-ble" }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 [lints]
 workspace = true
