@@ -191,6 +191,11 @@ const ARCHIVE_SYNC_SAMPLE_COUNT_KEY: &str = "archive_sync_sample_count";
 /// per-archive-cycle export was a disk storm with no recovery-granularity
 /// gain (rsync ships whole-file anyway; same-day copies overwrite).
 const ARCHIVE_SYNC_EXPORT_DATE_KEY: &str = "archive_sync_export_date";
+
+/// Meta key: set once an archive restore has been imported, and when the
+/// user deletes drives. While it is set an empty store is never refilled
+/// from the archive.
+const ARCHIVE_RESTORE_SETTLED_KEY: &str = "archive_restore_settled";
 // Bump on every drive-list-shape change so existing on-disk caches
 // rebuild on first boot after upgrade.
 //
@@ -2505,7 +2510,8 @@ impl DriveStore {
 
     /// Wipe routes, processed_files, and drive_tags — clean slate.
     pub fn clear_all_drives(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for stmt in &[
             "DELETE FROM drive_clock_legacy_keys",
             "DELETE FROM drive_clock_migrations",
@@ -2513,8 +2519,10 @@ impl DriveStore {
             "DELETE FROM processed_files",
             "DELETE FROM drive_tags",
         ] {
-            conn.execute(stmt, [])?;
+            tx.execute(stmt, [])?;
         }
+        schema::meta_set(&tx, ARCHIVE_RESTORE_SETTLED_KEY, &chrono::Utc::now().to_rfc3339())?;
+        tx.commit()?;
         drop(conn);
         self.drive_cache_dirty.store(true, Ordering::Release);
         self.route_overview_gen.fetch_add(1, Ordering::Release);
@@ -2562,6 +2570,9 @@ impl DriveStore {
             for k in drive_keys {
                 del_tags.execute(params![k])?;
             }
+        }
+        if deleted > 0 {
+            schema::meta_set(&tx, ARCHIVE_RESTORE_SETTLED_KEY, &chrono::Utc::now().to_rfc3339())?;
         }
         tx.commit()?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -2742,8 +2753,8 @@ impl DriveStore {
         mount_guard: Option<&str>,
     ) -> Result<()> {
         // Reflash recovery first: an empty store with an archive copy means
-        // the Pi (or its backing drive) was wiped — pull the backup down for
-        // the next-boot importer instead of pushing an empty export over it.
+        // the Pi (or its backing drive) was wiped. Pull the backup down and
+        // import it instead of pushing an empty export over it.
         if self.restore_from_archive_at(archive, mirror)? {
             return Ok(());
         }
@@ -2814,7 +2825,7 @@ impl DriveStore {
     }
 
     /// Copy `/mnt/archive/drive-data.json` to `/backingfiles/drive-data.json`
-    /// so the next `Load()` picks it up via the one-shot importer.
+    /// and import it into the store.
     /// Useful after reflashing a Pi that still has an archive backup.
     /// Returns `true` if a restore happened.
     pub fn restore_from_archive(&self) -> Result<bool> {
@@ -2823,6 +2834,10 @@ impl DriveStore {
 
     /// Path-parameterized core of [`restore_from_archive`] (testable off-Pi).
     fn restore_from_archive_at(&self, archive: &str, mirror: &str) -> Result<bool> {
+        // The restore's own local copy. The export writes `{mirror}.tmp`,
+        // so the two never share a file. One left by a crash is removed.
+        let tmp = format!("{}.restore", mirror);
+        let _ = std::fs::remove_file(&tmp);
         if !Path::new(archive).exists() {
             return Ok(false);
         }
@@ -2837,23 +2852,49 @@ impl DriveStore {
         if self.route_count() > 0 {
             return Ok(false);
         }
+        // One restore per database, and none after the user deleted drives:
+        // an empty store is then what the user asked for.
+        let settled = {
+            let conn = self.conn.lock().unwrap();
+            schema::meta_get(&conn, ARCHIVE_RESTORE_SETTLED_KEY)?.is_some()
+        };
+        if settled {
+            return Ok(false);
+        }
         if let Some(dir) = Path::new(mirror).parent() {
             if !dir.as_os_str().is_empty() && dir != Path::new("/") {
                 std::fs::create_dir_all(dir)?;
             }
         }
-        // Stream the copy (tmp + rename for atomicity) — the archive JSON
-        // can be hundreds of MB; never buffer it in RAM.
-        let tmp = format!("{}.tmp", mirror);
-        let copied = std::fs::copy(archive, &tmp)?;
-        if let Err(e) = std::fs::rename(&tmp, mirror) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        // Stream a local copy to import from: the archive JSON can be
+        // hundreds of MB; never buffer it in RAM. It is never given the
+        // mirror's name, so a crash during the import leaves nothing that
+        // would stop the next cycle from restoring again.
+        let copied = match std::fs::copy(archive, &tmp) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        };
         info!(
-            "[drives] Restored drive-data.json from archive ({} bytes); next Load() will import it",
+            "[drives] Copied drive-data.json from archive ({} bytes); importing it",
             copied
         );
+        let imported = {
+            let mut conn = self.conn.lock().unwrap();
+            import_restored_archive(&mut conn, &tmp)
+        };
+        // The archive stays the backup, so the local copy is not kept.
+        let _ = std::fs::remove_file(&tmp);
+        self.drive_cache_dirty.store(true, Ordering::Release);
+        self.route_overview_gen.fetch_add(1, Ordering::Release);
+        let counts = self.refresh_counts();
+        if let Err(e) = imported {
+            warn!("[drives] Import of the restored drive-data.json failed: {:#}", e);
+            return Err(e);
+        }
+        counts?;
         Ok(true)
     }
 
@@ -4898,6 +4939,35 @@ fn select_route_summaries_where(
 // Import dance + path helpers
 // -----------------------------------------------------------------------------
 
+/// Import the archive copy staged at `path` into an empty store.
+fn import_restored_archive(conn: &mut Connection, path: &str) -> Result<()> {
+    // Imported telemetry lands below the charge sweep's cursor. The cursor
+    // is reset first: a reset that failed after the import had committed
+    // would never be tried again.
+    schema::meta_del(conn, schema::CHARGE_SWEEP_CURSOR_KEY)
+        .context("archive restore: reset charge sweep cursor")?;
+    let (stats, diag) = crate::json_compat::import_json(conn, path, |routes_imported| {
+        info!("[drives] Restore progress: {} routes", routes_imported);
+    })
+    .with_context(|| format!("import_json {}", path))?;
+    info!(
+        "[drives] Restore complete: {} routes, {} processed files, {} tags",
+        stats.routes, stats.processed_files, stats.drive_tags
+    );
+    if let Err(e) = persist_import_history(conn, &stats, &diag) {
+        warn!("[drives] failed to persist import history: {}", e);
+    }
+    if let Err(e) = schema::meta_set(
+        conn,
+        ARCHIVE_RESTORE_SETTLED_KEY,
+        &chrono::Utc::now().to_rfc3339(),
+    ) {
+        warn!("[drives] failed to record the archive restore: {}", e);
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    Ok(())
+}
+
 fn run_one_shot_import(conn: &mut Connection, candidates: &[&str]) -> Result<()> {
     if let Some(v) = meta_get(conn, "imported_from_json_at")? {
         if !v.is_empty() {
@@ -5100,7 +5170,13 @@ fn sync_to_path(
         }
     }
     let tmp = format!("{}.tmp", dst);
-    let copied = std::fs::copy(src, &tmp)?;
+    let copied = match std::fs::copy(src, &tmp) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    };
 
     // Short-copy detection: if src shrank between stat and copy, do NOT
     // poison the size-guard cache with the truncated length.
@@ -7040,23 +7116,206 @@ mod tests {
         assert!(!Path::new(&mirror).exists(), "empty store must not export a mirror");
     }
 
+    /// Write a real export holding `n` routes to `path`.
+    fn write_test_export(path: &str, n: usize) {
+        let src = DriveStore::open_memory().unwrap();
+        for i in 0..n {
+            add_test_route(&src, &format!("a/2025-01-15_10-{:02}-00-front.mp4", i));
+        }
+        src.export_json_to_file(path).unwrap();
+    }
+
+    /// Files the restore left next to `mirror`: the mirror, its tmp or a backup.
+    fn staged_copies(mirror: &str) -> usize {
+        let name = Path::new(mirror).file_name().unwrap().to_str().unwrap().to_string();
+        std::fs::read_dir(Path::new(mirror).parent().unwrap())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&name))
+            .count()
+    }
+
+    fn exported_route_count(path: &str) -> usize {
+        let data: crate::types::StoreData =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        data.routes.len()
+    }
+
     #[test]
-    fn archive_sync_restores_into_empty_store_without_clobbering() {
+    fn archive_sync_restores_and_imports_into_empty_store() {
         let dir = TmpDir::new("restore");
         let (mirror, archive, cache) =
             (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        write_test_export(&archive, 5);
+        let backup = std::fs::read(&archive).unwrap();
+
+        // A fresh install with no JSON sets the import marker at open.
+        let db = dir.path("drives.db");
+        let store = DriveStore::open(&db).unwrap();
+        assert_eq!(store.route_count(), 0);
+        let marker = store
+            .with_locked_conn(|conn| meta_get(conn, "imported_from_json_at"))
+            .unwrap();
+        assert!(marker.is_some_and(|v| !v.is_empty()));
+
+        // Empty store + archive copy + no mirror: the backup is imported
+        // in the same cycle and never pushed over.
+        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+        assert_eq!(store.route_count(), 5);
+        assert_eq!(std::fs::read(&archive).unwrap(), backup);
+        // The archive is the backup: no staged copy stays on the data disk.
+        assert_eq!(staged_copies(&mirror), 0);
+
+        drop(store);
+        let store = DriveStore::open(&db).unwrap();
+        assert_eq!(store.route_count(), 5);
+
+        // Next cycle pushes the restored history back.
+        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+        assert_eq!(exported_route_count(&archive), 5);
+    }
+
+    #[test]
+    fn archive_sync_failed_restore_import_rolls_back_and_retries() {
+        let dir = TmpDir::new("restore-bad");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        // A real export cut short: routes parse and insert before the error.
+        write_test_export(&archive, 40);
+        let whole = std::fs::read(&archive).unwrap();
+        let cut = &whole[..whole.len() * 3 / 4];
+        std::fs::write(&archive, cut).unwrap();
         let store = DriveStore::open_memory().unwrap();
-        std::fs::write(&archive, "precious-backup").unwrap();
 
-        // Empty store + archive copy + no mirror → reflash recovery:
-        // pull the backup down, never push over it.
-        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
-        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "precious-backup");
-        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "precious-backup");
+        // Two cycles: the failed import is retried and never pushed over.
+        for _ in 0..2 {
+            assert!(store.sync_to_archive_at(&mirror, &archive, &cache).is_err());
+            assert_eq!(store.route_count(), 0);
+            let processed: i64 = store.with_locked_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM processed_files", [], |r| r.get(0)).unwrap()
+            });
+            assert_eq!(processed, 0);
+            assert_eq!(std::fs::read(&archive).unwrap(), cut);
+            assert_eq!(staged_copies(&mirror), 0);
+            assert!(!Path::new(&cache).exists());
+        }
+    }
 
-        // Next cycle (mirror now present, store still empty): still no push.
+    #[test]
+    fn archive_with_no_routes_is_restored_once() {
+        let dir = TmpDir::new("restore-empty");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        write_test_export(&archive, 0);
+        let backup = std::fs::read(&archive).unwrap();
+        let store = DriveStore::open_memory().unwrap();
+
+        for _ in 0..3 {
+            store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+            assert_eq!(store.route_count(), 0);
+            assert_eq!(std::fs::read(&archive).unwrap(), backup);
+            assert_eq!(staged_copies(&mirror), 0);
+        }
+        let imports = store
+            .with_locked_conn(read_import_history_inner)
+            .unwrap();
+        assert_eq!(imports.len(), 1);
+    }
+
+    #[test]
+    fn delete_all_is_not_undone_by_an_archive_restore() {
+        let dir = TmpDir::new("restore-after-clear");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        write_test_export(&archive, 5);
+        let backup = std::fs::read(&archive).unwrap();
+        let store = DriveStore::open_memory().unwrap();
+        add_test_route(&store, "a/2025-01-16_10-00-00-front.mp4");
+        store.clear_all_drives().unwrap();
+
         store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
-        assert_eq!(std::fs::read_to_string(&archive).unwrap(), "precious-backup");
+        assert_eq!(store.route_count(), 0);
+        assert_eq!(std::fs::read(&archive).unwrap(), backup);
+        assert_eq!(staged_copies(&mirror), 0);
+    }
+
+    #[test]
+    fn deleting_the_last_drive_is_not_undone_by_an_archive_restore() {
+        let dir = TmpDir::new("restore-after-delete");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        write_test_export(&archive, 5);
+        let backup = std::fs::read(&archive).unwrap();
+        let store = DriveStore::open_memory().unwrap();
+        add_test_route(&store, "a/2025-01-16_10-00-00-front.mp4");
+        let n = store
+            .delete_routes_by_files(&["a/2025-01-16_10-00-00-front.mp4".to_string()], &[])
+            .unwrap();
+        assert_eq!(n, 1);
+
+        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+        assert_eq!(store.route_count(), 0);
+        assert_eq!(std::fs::read(&archive).unwrap(), backup);
+    }
+
+    #[test]
+    fn a_copy_left_by_a_crash_during_restore_does_not_block_the_next_one() {
+        let dir = TmpDir::new("restore-crash");
+        let (mirror, archive, cache) =
+            (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        write_test_export(&archive, 5);
+        // What a power cut during the import leaves: a partial local copy.
+        std::fs::write(format!("{}.restore", mirror), b"{\"routes\":[").unwrap();
+        let store = DriveStore::open_memory().unwrap();
+
+        store.sync_to_archive_at(&mirror, &archive, &cache).unwrap();
+        assert_eq!(store.route_count(), 5);
+        assert_eq!(staged_copies(&mirror), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_to_path_failed_copy_leaves_no_tmp() {
+        let dir = TmpDir::new("copy-fail");
+        let (src, dst, cache) = (dir.path("mirror.json"), dir.path("archive.json"), dir.path("cache"));
+        std::fs::write(&src, b"payload").unwrap();
+        std::fs::write(&dst, b"last-good").unwrap();
+        // Writes through this link fail with ENOSPC.
+        let tmp = format!("{}.tmp", dst);
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+
+        assert!(sync_to_path(&src, &dst, &cache, None).is_err());
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"last-good");
+        assert!(!Path::new(&cache).exists());
+    }
+
+    #[test]
+    fn restore_failed_copy_leaves_no_local_copy() {
+        let dir = TmpDir::new("restore-copy-fail");
+        let (mirror, archive) = (dir.path("mirror.json"), dir.path("archive.json"));
+        // A directory where the archive file should be cannot be copied.
+        std::fs::create_dir(&archive).unwrap();
+
+        let store = DriveStore::open_memory().unwrap();
+        assert!(store.restore_from_archive_at(&archive, &mirror).is_err());
+        assert_eq!(staged_copies(&mirror), 0);
+        assert_eq!(store.route_count(), 0);
+    }
+
+    #[test]
+    fn clear_all_drives_rolls_back_when_a_later_delete_fails() {
+        let store = DriveStore::open_memory().unwrap();
+        add_test_route(&store, "a/2025-01-15_10-00-00-front.mp4");
+        store.with_locked_conn(|conn| conn.execute_batch("DROP TABLE drive_tags").unwrap());
+
+        assert!(store.clear_all_drives().is_err());
+        let (routes, processed): (i64, i64) = store.with_locked_conn(|conn| {
+            (
+                conn.query_row("SELECT COUNT(*) FROM routes", [], |r| r.get(0)).unwrap(),
+                conn.query_row("SELECT COUNT(*) FROM processed_files", [], |r| r.get(0)).unwrap(),
+            )
+        });
+        assert_eq!((routes, processed), (1, 1));
     }
 
     #[test]
