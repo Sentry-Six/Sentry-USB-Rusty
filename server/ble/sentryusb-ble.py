@@ -14,19 +14,25 @@ Or via systemd: sentryusb-ble.service
 
 import base64
 import contextlib
+import errno
 import fcntl
+import fnmatch
+import glob
 import dbus
 import dbus.exceptions
 import dbus.mainloop.glib
 import dbus.service
 import hashlib
+import itertools
 import json
 import re
+import shutil
+import socket
 import subprocess
+import tempfile
 import os
 import sys
 import signal
-import hashlib
 import struct
 import logging
 import time
@@ -353,6 +359,42 @@ def writable_root():
             log.warning(f'read-only restore failed: {e}')
         finally:
             lock.close()
+
+
+def restore_read_only():
+    """The rootfs protocol's last-writer step on its own, for a record a writer left behind: under the bookkeeping
+    lock and only while no writer in any process holds the record (a startup migration's hold among them), what it
+    says was read-only is remounted read-only, and the record goes once all of that is. Nothing is made writable.
+    True when no record is left."""
+    try:
+        lock = open(ROOTFS_LOCK, 'a+')
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(ROOTFS_HOLDERS, 'a+') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False  # a writer still holds it: it restores when it leaves
+            try:
+                with open(ROOTFS_STATE) as f:
+                    root, boot = _decode_restore(f.read())
+            except FileNotFoundError:
+                return True
+            # Boot first: it may be mounted under /
+            left_boot = boot and not _remount(boot, True)
+            left_root = root and not _remount('/', True)
+            if left_root or left_boot:
+                return False  # the whole record stays for the next try
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(ROOTFS_STATE)
+            return True
+    except OSError as e:
+        log.warning(f'read-only restore failed: {e}')
+        return False
+    finally:
+        lock.close()
 
 
 def write_private_file(path, text):
@@ -831,7 +873,9 @@ def update_avahi_service_name(name):
 # ============================================================
 
 def scan_wifi_networks():
-    """Scan for visible WiFi networks using nmcli."""
+    """Scan for visible WiFi networks using nmcli, or iw on Armbian and DietPi without NetworkManager."""
+    if wifi_without_nm():
+        return scan_wifi_networks_iw()
     try:
         # Ensure WiFi radio is unblocked
         subprocess.run(['rfkill', 'unblock', 'wifi'],
@@ -873,7 +917,9 @@ def scan_wifi_networks():
         return []
 
 def configure_wifi(ssid, password, hostname=None):
-    """Configure WiFi via NetworkManager and optionally set hostname."""
+    """Configure WiFi via NetworkManager (wpa_supplicant on Armbian and DietPi without it) and optionally set hostname."""
+    if wifi_without_nm():
+        return configure_wifi_without_nm(ssid, password, hostname)
     result = {'connected': False, 'ip': '', 'error': ''}
     try:
         cmd = ['nmcli', 'device', 'wifi', 'connect', ssid]
@@ -923,6 +969,1911 @@ def configure_wifi(ssid, password, hostname=None):
         result['error'] = str(e)
         log.error(f'WiFi configure failed: {e}')
     return result
+
+
+# ============================================================
+# WiFi without NetworkManager (Armbian, DietPi)
+# ============================================================
+
+ARMBIAN_RELEASE = '/etc/armbian-release'
+DIETPI_VERSION = '/boot/dietpi/.version'
+NETPLAN_ETC = '/etc/netplan'
+NETPLAN_DIRS = ('/lib/netplan', NETPLAN_ETC, '/run/netplan')
+DIETPI_WIFI_DB = '/var/lib/dietpi/dietpi-wifi.db'
+DIETPI_WIFIDB = '/boot/dietpi/func/dietpi-wifidb'
+DIETPI_WPA_CONF = '/etc/wpa_supplicant/wpa_supplicant.conf'
+DIETPI_WIFI_TXT = '/boot/dietpi-wifi.txt'
+DIETPI_WIFI_SLOTS = 5
+DIETPI_WIFI_FIELDS = ('SSID', 'KEY', 'KEYMGR', 'PROTO', 'PAIRWISE', 'AUTH_ALG', 'EAP', 'IDENTITY', 'PASSWORD',
+                      'PHASE1', 'PHASE2', 'CERT')
+WPA_CTRL_DIR = '/run/wpa_supplicant'
+IFUPDOWN_INTERFACES = '/etc/network/interfaces'
+IFUPDOWN_INTERFACES_D = '/etc/network/interfaces.d'
+SYSTEMD_DIR = '/run/systemd/system'
+PROC_DIR = '/proc'
+DHCPCD_CONF = '/etc/dhcpcd.conf'
+# Highest priority first, as systemd-networkd reads them
+NETWORKD_DIRS = ('/etc/systemd/network', '/run/systemd/network', '/usr/local/lib/systemd/network',
+                 '/usr/lib/systemd/network', '/lib/systemd/network')
+WIFI_ATTEMPT_MARKER = '/run/sentryusb-wifi-attempt'
+# The Armbian hotspot (Away Mode, setup/pi/networkd-ap.sh): the station it took down, and the lock it starts and
+# stops under
+NETWORKD_AP_OWNER = '/run/sentryusb-networkd-ap-owner'
+NETWORKD_AP_LOCK = '/run/sentryusb-networkd-ap.lock'
+WIFI_JOIN_WAIT_S = 60
+WIFI_DHCP_GRACE_S = 30
+# Asking for a lease again inside a wait needs this much of it left; else the next try (or recovery) does
+WIFI_REASK_MIN_S = 10
+WIFI_RECOVERY_WAITS_S = (0, 30, 60, 120, 300)
+# A stop waits this long for a join, scan or undo under way (systemd kills after 90 s)
+WIFI_STOP_WAIT_S = 75
+# A scan's own steps end this long after it starts, so that with the radio put back after them (each command tried
+# twice) it ends inside WIFI_STOP_WAIT_S
+WIFI_SCAN_S = 30
+_WPA_CLIENT_IDS = itertools.count()
+WIFI_OFF = "Wi-Fi is off on this board. Turn it on with the board's own setup tool first."
+WIFI_RECOVERING = 'Wi-Fi is still recovering from the last attempt. Try again in a minute.'
+WIFI_WITH_AP = ("Wi-Fi on this board is set up together with its WiFi access point; change it with the board's own "
+                "setup tool")
+WIFI_AWAY = "Away Mode is using this board's Wi-Fi. Change Wi-Fi once it is off."
+WIFI_STOPPING = "The board's Bluetooth service is stopping; try again once it is back"
+WIFI_BUSY = 'The Wi-Fi radio is busy; try again'
+# Used with fullmatch: $ also matches before a last newline
+_HOSTNAME = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+_IFACE_NAME = re.compile(r'[A-Za-z0-9_.-]{1,15}')
+_IW_ESCAPE = re.compile(rb'\\x([0-9A-Fa-f]{2})')
+_HEX_PSK = re.compile(r'[0-9A-Fa-f]{64}')
+# A number in wpa_supplicant's config: strtol base 0 (0x hex, 0 octal) over the whole value
+_WPA_INT = re.compile(r'[ \t\n\v\f\r]*([+-]?)(0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*)')
+# Scans and joins both change the radio's state; one at a time
+_wifi_lock = threading.Lock()
+_wifi_join_lock = threading.Lock()
+# Joins, scans and undos under way (a stop of the daemon waits for them); none starts once a stop has begun
+_wifi_ops = 0
+_wifi_stopping = False
+_wifi_ops_done = threading.Condition()
+
+
+def wifi_without_nm():
+    """Armbian and DietPi boards without NetworkManager scan with iw and join through wpa_supplicant."""
+    return shutil.which('nmcli') is None and (os.path.exists(ARMBIAN_RELEASE) or os.path.exists(DIETPI_VERSION))
+
+
+def _run(cmd, timeout=10, **kwargs):
+    """subprocess.run with text output; a missing tool or a timeout is a failed result, not an exception."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, '', str(e))
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def net_interfaces():
+    try:
+        return set(os.listdir('/sys/class/net'))
+    except OSError:
+        return set()
+
+
+class WifiStopping(Exception):
+    """A join, scan or undo asked for once a stop of the daemon has begun."""
+
+
+@contextlib.contextmanager
+def wifi_operation():
+    """A join, scan or undo under way: a stop of the daemon waits for it to end (see stop_wifi). Once a stop has
+    begun none starts (WifiStopping)."""
+    global _wifi_ops
+    with _wifi_ops_done:
+        if _wifi_stopping:
+            raise WifiStopping(WIFI_STOPPING)
+        _wifi_ops += 1
+    try:
+        yield
+    finally:
+        with _wifi_ops_done:
+            _wifi_ops -= 1
+            _wifi_ops_done.notify_all()
+
+
+def wifi_settled(timeout):
+    """True once no join or undo is under way (at once when none is); False when timeout passes first."""
+    with _wifi_ops_done:
+        return _wifi_ops_done.wait_for(lambda: _wifi_ops == 0, timeout)
+
+
+def stop_wifi():
+    """What a stop of the daemon owes the Wi-Fi: no join, scan or undo starts after it begins, and one under way ends
+    first, within systemd's stop timeout: a join's waits end at once and it is undone (wpa_supplicant back on its
+    saved networks and the DHCP client asked again, its marker kept for the next start to see the board back), a scan
+    puts the radio back as it was; past the timeout the marker stays and the next start undoes it. Without
+    NetworkManager, root a writer left writable then gets one last try at read-only (restore only: nothing while a
+    writer holds it; a recovery asked for after the stop began does nothing)."""
+    global _wifi_stopping
+    with _wifi_ops_done:
+        _wifi_stopping = True
+    if not wifi_settled(WIFI_STOP_WAIT_S):
+        log.warning('WiFi: stopped in the middle of a change; the next start undoes it')
+    elif wifi_without_nm() and os.path.exists(ROOTFS_STATE):
+        try:
+            restore_read_only()
+        except Exception as e:
+            log.error(f'WiFi: root could not be made read-only again before the stop: {e}')
+
+
+def away_mode(iface):
+    """Whether the Armbian hotspot (Away Mode, setup/pi/networkd-ap.sh) holds iface: its owner file names the
+    station it took down to free the shared radio."""
+    return _read_text(NETWORKD_AP_OWNER).split()[:1] == [iface]
+
+
+@contextlib.contextmanager
+def networkd_ap_lock(timeout):
+    """networkd-ap.sh's lock (an flock on its lock file, held for each hotspot start and stop), held for a Wi-Fi
+    change on Armbian: the hotspot cannot start in the middle of one, nor one in the middle of a hotspot start or
+    stop. Yields False when it is not got within timeout; other boards have no such hotspot (True)."""
+    if not os.path.exists(ARMBIAN_RELEASE):
+        yield True
+        return
+    try:
+        fd = os.open(NETWORKD_AP_LOCK, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError:
+        yield False
+        return
+    got, deadline = False, time.monotonic() + timeout
+    try:
+        while not got:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+        yield got
+    finally:
+        # (closing it lets the lock go)
+        os.close(fd)
+
+
+def parse_iw_dev_interface(text):
+    """The first station interface in `iw dev` output, or None."""
+    found = []
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == 'Interface':
+            found.append([words[1], None])
+        elif words[:1] == ['Unnamed/non-netdev']:
+            found.append([None, None])
+        elif words[:1] == ['type'] and found:
+            found[-1][1] = ' '.join(words[1:])
+    for name, kind in found:
+        if name and _IFACE_NAME.fullmatch(name) and name != 'ap0' and kind == 'managed':
+            return name
+    return None
+
+
+def wifi_interface():
+    """The station interface `iw dev` lists; None when it lists none or fails."""
+    r = _run(['iw', 'dev'], timeout=5)
+    return parse_iw_dev_interface(r.stdout) if r.returncode == 0 else None
+
+
+def link_is_up(iface):
+    """Whether iface is up; None when that cannot be told."""
+    r = _run(['ip', '-o', 'link', 'show', 'dev', iface], timeout=5)
+    m = re.search(r'<([^>]*)>', r.stdout) if r.returncode == 0 else None
+    return None if m is None else 'UP' in m.group(1).split(',')
+
+
+def wifi_rfkill_ids(iface):
+    """rfkill ids of the interface's radio, or of every WLAN radio when that cannot be told."""
+    ids = [os.path.basename(p)[len('rfkill'):] for p in glob.glob(f'/sys/class/net/{iface}/phy80211/rfkill*')]
+    if not ids:
+        ids = [os.path.basename(d)[len('rfkill'):] for d in glob.glob('/sys/class/rfkill/rfkill*')
+               if _read_text(os.path.join(d, 'type')) == 'wlan']
+    return sorted(i for i in ids if i.isdigit())
+
+
+def rfkill_blocked(ids, kind='soft'):
+    return [i for i in ids if _read_text(f'/sys/class/rfkill/rfkill{i}/{kind}') == '1']
+
+
+def decode_iw_ssid(text):
+    """Undo iw's hex escapes of bytes it cannot print (backslash included); None when the SSID is not UTF-8."""
+    raw = _IW_ESCAPE.sub(lambda m: bytes([int(m.group(1), 16)]), text.encode('utf-8'))
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def _iw_field(line, name):
+    """What follows `name: ` on an iw output line, unstripped; None for any other line."""
+    s = line.lstrip('\t ')
+    if not s.startswith(name + ':'):
+        return None
+    value = s[len(name) + 1:]
+    return value[1:] if value.startswith(' ') else value
+
+
+def level_to_quality(level):
+    """0-100 as NetworkManager shows it: -40 dBm or better is 100, -100 dBm or worse is 0."""
+    if level < 0:
+        level = 100 - int(100.0 * abs(max(-100, min(-40, level)) + 40) / 60.0)
+    return max(0, min(100, level))
+
+
+def parse_iw_scan(text):
+    """`iw dev <if> scan` output in nmcli's shape: one entry per SSID, strongest first, hidden ones left out."""
+    seen = {}
+
+    def add(bss):
+        if not bss or bss['ssid'] is None:
+            return
+        ssid = decode_iw_ssid(bss['ssid'])
+        if not ssid or not ssid.strip('\x00'):
+            return
+        if ssid not in seen or bss['signal'] > seen[ssid]['signal']:
+            seen[ssid] = {'ssid': ssid, 'signal': bss['signal'], 'encrypted': bss['encrypted']}
+
+    bss = None
+    for line in text.splitlines():
+        if line.startswith('BSS '):
+            add(bss)
+            bss = {'ssid': None, 'signal': 0, 'encrypted': False}
+            continue
+        if bss is None:
+            continue
+        ssid = _iw_field(line, 'SSID')
+        if ssid is not None:
+            bss['ssid'] = ssid
+            continue
+        s = line.strip()
+        if s.startswith('signal:'):
+            value = s[len('signal:'):].strip()
+            try:
+                if value.endswith('dBm'):
+                    bss['signal'] = level_to_quality(int(float(value[:-3])))
+                elif '/' in value:
+                    bss['signal'] = max(0, min(100, int(value.split('/')[0])))
+            except ValueError:
+                pass
+        elif s.startswith('capability:') and 'Privacy' in s.split():
+            bss['encrypted'] = True
+        elif s.startswith('RSN:') or s.startswith('WPA:'):
+            bss['encrypted'] = True
+    add(bss)
+    return sorted(seen.values(), key=lambda n: -n['signal'])
+
+
+def _iw_scan_output(iface, deadline):
+    """A fresh scan; the last results while the radio stays busy or the scan runs too long. Over by deadline (its
+    last 10 s kept for the last results)."""
+    for attempt in range(3):
+        left = deadline - 10 - time.monotonic()
+        if left < 1:
+            break
+        r = _run(['iw', 'dev', iface, 'scan'], timeout=min(25, left))
+        if r.returncode == 0:
+            return r.stdout
+        if 'busy' not in r.stderr.lower() and 'timed out' not in r.stderr.lower():
+            log.error(f'WiFi scan failed: iw could not scan {iface}: {r.stderr.strip()}')
+            return ''
+        if attempt < 2:
+            time.sleep(2)
+    r = _run(['iw', 'dev', iface, 'scan', 'dump'], timeout=min(10, max(1, deadline - time.monotonic())))
+    if r.returncode != 0:
+        log.error(f'WiFi scan failed: {iface} stayed busy: {r.stderr.strip()}')
+        return ''
+    return r.stdout
+
+
+def scan_wifi_networks_iw():
+    """Scan with iw; the radio's link and rfkill state are put back as they were."""
+    if shutil.which('iw') is None:
+        log.error('WiFi scan failed: neither nmcli nor iw is installed')
+        return []
+    if not _wifi_lock.acquire(blocking=False):
+        log.warning('WiFi scan skipped: a WiFi change is in progress')
+        return []
+    try:
+        with wifi_operation():
+            return _scan_iw()
+    except WifiStopping:
+        return []
+    finally:
+        _wifi_lock.release()
+
+
+def _scan_iw():
+    deadline = time.monotonic() + WIFI_SCAN_S
+    try:
+        iface = wifi_interface()
+        if iface is None:
+            log.error('WiFi scan failed: no Wi-Fi station interface')
+            return []
+        # The hotspot has the radio (or is starting or stopping): no scan
+        with networkd_ap_lock(0) as got:
+            if not got or away_mode(iface):
+                log.warning('WiFi scan skipped: Away Mode is using the Wi-Fi')
+                return []
+            blocked = rfkill_blocked(wifi_rfkill_ids(iface))
+            was_up = None
+            try:
+                for i in blocked:
+                    _run(['rfkill', 'unblock', i], timeout=3)
+                was_up = link_is_up(iface)
+                if was_up is None:
+                    log.error(f'WiFi scan failed: the state of {iface} cannot be told')
+                    return []
+                if not was_up:
+                    r = _run(['ip', 'link', 'set', 'dev', iface, 'up'], timeout=5)
+                    if r.returncode != 0:
+                        log.error(f'WiFi scan failed: could not bring {iface} up: {r.stderr.strip()}')
+                        return []
+                return parse_iw_scan(_iw_scan_output(iface, deadline))
+            finally:
+                restore = [['ip', 'link', 'set', 'dev', iface, 'down']] if was_up is False else []
+                for cmd in restore + [['rfkill', 'block', i] for i in blocked]:
+                    if _run(cmd, timeout=5).returncode != 0 and _run(cmd, timeout=5).returncode != 0:
+                        log.error(f'WiFi scan: {" ".join(cmd)} failed; the radio is not back as it was')
+    except Exception as e:
+        log.error(f'WiFi scan failed: {e}')
+        return []
+
+
+def wifi_credentials_problem(ssid, password):
+    if not isinstance(ssid, str) or not isinstance(password, str):
+        return 'Network name and password must be text'
+    try:
+        ssid.encode('utf-8'), password.encode('utf-8')
+    except UnicodeEncodeError:
+        return 'Network name and password must be valid text'
+    if not 1 <= len(ssid.encode('utf-8')) <= 32 or any(c in ssid for c in '\r\n\x00'):
+        return 'Network name must be 1-32 bytes'
+    if password and not _HEX_PSK.fullmatch(password):
+        if not 8 <= len(password.encode('utf-8')) <= 63 or any(ord(c) < 32 or ord(c) == 127 for c in password):
+            return 'Wi-Fi password must be 8-63 characters'
+    return None
+
+
+def wpa_psk(ssid, password):
+    """The PSK wpa_supplicant derives from the passphrase (a 64-hex password already is one)."""
+    if _HEX_PSK.fullmatch(password):
+        return password.lower()
+    return hashlib.pbkdf2_hmac('sha1', password.encode('utf-8'), ssid.encode('utf-8'), 4096, 32).hex()
+
+
+def wpa_ssid_value(ssid):
+    if all(32 <= ord(c) < 127 for c in ssid) and '"' not in ssid and '\\' not in ssid:
+        return f'"{ssid}"'
+    return ssid.encode('utf-8').hex()
+
+
+def wpa_settings(ssid, password):
+    """The network as dietpi-wifidb writes it: WPA-PSK with the derived key, or open."""
+    keys = [('key_mgmt', 'WPA-PSK'), ('psk', wpa_psk(ssid, password))] if password else [('key_mgmt', 'NONE')]
+    return [('ssid', wpa_ssid_value(ssid)), ('scan_ssid', '1')] + keys
+
+
+def wpa_network_block(ssid, password, priority):
+    lines = [f'\t{k}={v}\n' for k, v in wpa_settings(ssid, password) + [('priority', str(priority))]]
+    return 'network={\n' + ''.join(lines) + '}\n'
+
+
+def wpa_lines(text):
+    """A config's lines as wpa_supplicant reads them (fgets): each ends at a LF alone, so a vertical tab or a line
+    separator inside a quoted value stays in its line; a CR is trimmed like a space (wpa_conf_line)."""
+    lines = text.split('\n')
+    return [line + '\n' for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
+def read_conf(path):
+    """A config's text as is (no newline translation), or None when it cannot be read."""
+    try:
+        with open(path, 'rb') as f:
+            return f.read().decode('utf-8', 'surrogateescape')
+    except OSError:
+        return None
+
+
+def wpa_conf_line(line):
+    """A wpa_supplicant.conf line as wpa_supplicant reads it: trimmed, and cut at a # that is not inside a
+    pair of double quotes."""
+    pos = line.lstrip(' \t\r')
+    end, start = pos.find('#'), 0
+    while end >= 0:
+        opened = pos.find('"', start)
+        closed = pos.find('"', opened + 1) if 0 <= opened < end else -1
+        if closed < 0:
+            break
+        start = closed + 1
+        if start > end:
+            end = pos.find('#', start)
+    return (pos[:end] if end >= 0 else pos).rstrip('\n \t\r')
+
+
+def wpa_int(text):
+    """A number as wpa_supplicant's config reads one (strtol base 0, the whole value, an int); None when it reads
+    none."""
+    m = _WPA_INT.fullmatch(text)
+    if not m:
+        return None
+    digits = m.group(2)
+    value = int(digits, 16 if digits[:2] in ('0x', '0X') else 8 if digits[0] == '0' else 10)
+    value = -value if m.group(1) == '-' else value
+    return value if -2 ** 31 <= value < 2 ** 31 else None
+
+
+def wpa_block_priority(block_lines):
+    """A network block's priority as wpa_supplicant reads it (0 without one); None when it would not read it."""
+    priority = 0
+    for line in block_lines:
+        s = wpa_conf_line(line)
+        if s.startswith('priority='):
+            priority = wpa_int(s[len('priority='):])
+            if priority is None:
+                return None
+    return priority
+
+
+def decode_c_escapes(text):
+    """Undo printf-style escapes as wpa_supplicant's printf_decode() does (its SSID output, P"..." values): a
+    backslash before a backslash, quote, n, r, t or e, x with one or two hex digits, or one to three octal digits;
+    any other escape just loses its backslash, and a last lone backslash goes. None when the result is not UTF-8."""
+    simple = {0x5c: 0x5c, 0x22: 0x22, 0x6e: 0x0a, 0x72: 0x0d, 0x74: 0x09, 0x65: 0x1b}
+    raw, out, i = text.encode('utf-8'), bytearray(), 0
+    while i < len(raw):
+        if raw[i] != 0x5c:
+            out.append(raw[i])
+            i += 1
+            continue
+        i += 1
+        if i == len(raw):
+            break
+        if raw[i] in simple:
+            out.append(simple[raw[i]])
+            i += 1
+        elif raw[i] == 0x78:
+            digits = re.match(rb'[0-9A-Fa-f]{1,2}', raw[i + 1:i + 3])
+            i += 1 + (len(digits.group(0)) if digits else 0)
+            if digits:
+                out.append(int(digits.group(0), 16))
+        elif 0x30 <= raw[i] <= 0x37:
+            digits = re.match(rb'[0-7]{1,3}', raw[i:i + 3]).group(0)
+            out.append(int(digits, 8) & 0xff)
+            i += len(digits)
+    try:
+        return out.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
+def wpa_block_ssid(block_lines):
+    """The SSID a network block names, read the way wpa_supplicant reads it (quoted raw, P"" escaped, or hex)."""
+    for line in block_lines:
+        s = wpa_conf_line(line)
+        if not s.startswith('ssid='):
+            continue
+        value = s[len('ssid='):]
+        if len(value) >= 3 and value.startswith('P"') and value.endswith('"'):
+            return decode_c_escapes(value[2:-1])
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            return value[1:-1]
+        try:
+            return bytes.fromhex(value).decode('utf-8')
+        except ValueError:
+            return None
+    return None
+
+
+def wpa_conf_with_network(text, ssid, password, priority=None):
+    """wpa_supplicant.conf with the blocks for ssid replaced by one new block that outranks the others (priority,
+    when given, is that rank)."""
+    out, block, top = [], None, 0
+    for line in wpa_lines(text):
+        s = wpa_conf_line(line)
+        if block is None and s == 'network={':
+            block = [line]
+        elif block is not None:
+            block.append(line)
+            if s == '}':
+                if wpa_block_ssid(block) != ssid:
+                    out.extend(block)
+                    top = max(top, wpa_block_priority(block) or 0)
+                block = None
+        else:
+            out.append(line)
+    if block is not None:
+        out.extend(block)
+    kept = ''.join(out)
+    if kept and not kept.endswith('\n'):
+        kept += '\n'
+    return kept + wpa_network_block(ssid, password, top + 1 if priority is None else priority)
+
+
+def wpa_conf_networks(text):
+    """The network blocks of a wpa_supplicant.conf, each as its lines."""
+    blocks, block = [], None
+    for line in wpa_lines(text):
+        s = wpa_conf_line(line)
+        if block is None and s == 'network={':
+            block = [line]
+        elif block is not None:
+            block.append(line)
+            if s == '}':
+                blocks.append(block)
+                block = None
+    return blocks
+
+
+def wpa_conf_top(text, ssid):
+    """The highest priority of the networks other than ssid, as wpa_supplicant reads them (0 for none); None when it
+    would not read one of them."""
+    priorities = [wpa_block_priority(b) for b in wpa_conf_networks(text) if wpa_block_ssid(b) != ssid]
+    return None if None in priorities else max(priorities, default=0)
+
+
+def wpa_conf_repeats_ssid(text):
+    """Whether a network block names its SSID more than once (wpa_supplicant takes the last one)."""
+    return any(sum(wpa_conf_line(line).startswith('ssid=') for line in b) > 1 for b in wpa_conf_networks(text))
+
+
+def wpa_block_scan_ssid(block_lines):
+    """A network block's scan_ssid as wpa_supplicant reads it (0 without one); None when it would not read it."""
+    value = 0
+    for line in block_lines:
+        s = wpa_conf_line(line)
+        if s.startswith('scan_ssid='):
+            value = wpa_int(s[len('scan_ssid='):])
+            if value is None:
+                return None
+    return value
+
+
+# A save has to outlive a reboot: never under these, nor on a tmpfs
+VOLATILE_DIRS = ('/run', '/tmp', '/dev/shm')
+
+
+def volatile(path):
+    """Whether a file (links followed) would not outlive a reboot: under /run, /tmp or /dev/shm, or on a tmpfs or
+    ramfs."""
+    real = os.path.realpath(path)
+    if any(real == d or real.startswith(d + '/') for d in VOLATILE_DIRS):
+        return True
+    best, kind = '', None
+    for line in _proc_mounts().splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        at = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), f[1])
+        if (real == at or real.startswith(at.rstrip('/') + '/')) and len(at) >= len(best):
+            best, kind = at, f[2]
+    return kind in ('tmpfs', 'ramfs')
+
+
+def wpa_conf_whole(text):
+    """Whether a config's network blocks are whole, as wpa_supplicant needs to load it: each network={ closed by a }
+    before the next, and no } of its own."""
+    inside = False
+    for line in wpa_lines(text):
+        s = wpa_conf_line(line)
+        if s == 'network={' or s == '}':
+            if inside == (s == 'network={'):
+                return False
+            inside = s == 'network={'
+    return not inside
+
+
+# Login settings a block can have besides key_mgmt and psk; dietpi-wifidb writes none of them for WPA-PSK or NONE
+_WPA_LOGIN_KEYS = ('wep_key0', 'wep_key1', 'wep_key2', 'wep_key3', 'wep_tx_keyidx', 'sae_password', 'eap', 'identity',
+                   'anonymous_identity', 'password', 'ca_cert', 'client_cert', 'private_key', 'phase1', 'phase2',
+                   'proto', 'pairwise', 'group', 'auth_alg', 'ieee80211w')
+
+
+# The settings dietpi-wifidb writes in a network block for a WPA-PSK or open slot; any other one would go
+_DIETPI_BLOCK_KEYS = ('ssid', 'scan_ssid', 'key_mgmt', 'psk')
+
+
+def wpa_block_keys(block_lines):
+    """The names of the settings a network block sets."""
+    return {s.partition('=')[0] for s in map(wpa_conf_line, block_lines[1:-1]) if s}
+
+
+def wpa_conf_globals(text):
+    """A config's settings outside its network blocks, sorted."""
+    out, inside = [], False
+    for line in wpa_lines(text):
+        s = wpa_conf_line(line)
+        if s == 'network={' or (inside and s == '}'):
+            inside = s == 'network={'
+        elif s and not inside:
+            out.append(s)
+    return sorted(out)
+
+
+def wpa_block_login(block_lines, ssid):
+    """(key_mgmt, PSK, other login settings) a network block logs in with, as wpa_supplicant reads it: the PSK
+    derived from a quoted passphrase or the 64-hex one ('' for one it would not take), key_mgmt as written (its
+    default without one), the names of any other login settings."""
+    key_mgmt, psk, other = 'WPA-PSK WPA-EAP', None, set()
+    for line in block_lines:
+        key, _, value = wpa_conf_line(line).partition('=')
+        if key == 'key_mgmt':
+            key_mgmt = ' '.join(value.split())
+        elif key == 'psk':
+            passphrase = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else None
+            psk = (wpa_psk(ssid, passphrase) if passphrase is not None and 8 <= len(passphrase.encode()) <= 63
+                   else value.lower() if passphrase is None and _HEX_PSK.fullmatch(value) else '')
+        elif key in _WPA_LOGIN_KEYS:
+            other.add(key)
+    return key_mgmt, psk, tuple(sorted(other))
+
+
+def dietpi_logins(slots):
+    """Each slot's SSID and the login dietpi-wifidb writes for it, in slot order."""
+    return [(s[0], dietpi_slot_login(s) if s[0] else None) for s in slots]
+
+
+def dietpi_db_whole():
+    """Whether dietpi-wifi.db sets the SSID, key and key manager of every slot, as dietpi-wifidb writes it."""
+    text = read_conf(DIETPI_WIFI_DB) or ''
+    return len(set(re.findall(r'^aWIFI_(SSID|KEY|KEYMGR)\[([0-4])\]=', text, re.M))) == 3 * DIETPI_WIFI_SLOTS
+
+
+def dietpi_slot_login(slot):
+    """(key_mgmt, PSK, ()) dietpi-wifidb writes for a slot (SSID, key, key manager); None for a kind it writes with
+    other settings (WEP, WPA-EAP) or a key wpa_passphrase would not take."""
+    ssid, key, keymgr = slot
+    if keymgr.upper() == 'NONE':
+        return keymgr, None, ()
+    if keymgr.upper() == 'WPA-PSK' and (_HEX_PSK.fullmatch(key) or 8 <= len(key.encode()) <= 63):
+        return keymgr, wpa_psk(ssid, key), ()
+    return None
+
+
+def ifupdown_roaming(conf):
+    """Whether ifupdown runs the board's Wi-Fi roaming (wpa-roam, networks tagged id_str), as the WiFi access point
+    setup leaves it: each saved network then names the ifupdown entry that gets it an address."""
+    for path in [IFUPDOWN_INTERFACES] + sorted(glob.glob(os.path.join(IFUPDOWN_INTERFACES_D, '*'))):
+        if any(line.split()[:1] == ['wpa-roam'] for line in _read_text(path).splitlines()):
+            return True
+    return any(wpa_conf_line(line).startswith('id_str=') for line in wpa_lines(read_conf(conf) or ''))
+
+
+def wpa_request(iface, *words, timeout=10):
+    """wpa_supplicant's reply to a control command for iface (what wpa_cli sends, with no password on a
+    command line); None when its control socket does not answer."""
+    reply = _wpa_send(iface, ' '.join(words).encode('utf-8'), timeout)
+    # Only the line ends go: a network row ends in a tab when it has no flags
+    return None if reply is None else reply.decode('utf-8', 'replace').rstrip('\r\n')
+
+
+def _wpa_send(iface, command, timeout=10):
+    deadline = time.monotonic() + timeout
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            for attempt in range(3):
+                try:
+                    # An abstract name of its own for the reply
+                    s.bind(f'\0sentryusb-ble-{os.getpid()}-{next(_WPA_CLIENT_IDS)}')
+                    break
+                except OSError as e:
+                    if e.errno != errno.EADDRINUSE or attempt == 2:
+                        raise
+            s.settimeout(timeout)
+            s.connect(os.path.join(WPA_CTRL_DIR, iface))
+            s.send(command)
+            # One deadline for the request: the send may have taken part of it
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            s.settimeout(left)
+            return s.recv(65536)
+    except OSError:
+        return None
+
+
+def wpa_status(iface, timeout=10):
+    return dict(line.split('=', 1) for line in (wpa_request(iface, 'STATUS', timeout=timeout) or '').splitlines()
+                if '=' in line)
+
+
+def wpa_networks(iface, timeout=10):
+    """{network id: (SSID, flags)} of every network the running wpa_supplicant has, a page at a time (a reply
+    holds 4 KB) within timeout; None when a page does not come or is not a network list."""
+    deadline, nets, last = time.monotonic() + timeout, {}, None
+    while True:
+        left = _time_left(deadline, timeout)
+        page = left and wpa_request(iface, 'LIST_NETWORKS', *([f'LAST_ID={last}'] if last else []), timeout=left)
+        lines = (page or '').splitlines()
+        rows = [line.split('\t') for line in lines[1:]]
+        if lines[:1] != ['network id / ssid / bssid / flags'] or any(len(r) != 4 or not r[0].isdigit() for r in rows):
+            return None
+        if not rows:
+            return nets
+        nets.update((r[0], (decode_c_escapes(r[1]), r[3])) for r in rows)
+        if last and int(rows[-1][0]) <= int(last):
+            return None
+        last = rows[-1][0]
+
+
+def trusted_process(pid, name):
+    """Whether pid is root's and runs the system's own binary for name; any process can take a name and
+    arguments of its choosing."""
+    d, binary = os.path.join(PROC_DIR, str(pid)), shutil.which(name)
+    try:
+        with open(os.path.join(d, 'status'), errors='replace') as f:
+            uids = next((line.split()[1:] for line in f if line.startswith('Uid:')), None)
+        exe = os.readlink(os.path.join(d, 'exe'))
+    except OSError:
+        return False
+    exe = exe[:-len(' (deleted)')] if exe.endswith(' (deleted)') else exe
+    return bool(binary) and uids == ['0'] * 4 and os.path.realpath(exe) == os.path.realpath(binary)
+
+
+def processes():
+    """(pid, name, argv) of each running dhclient, dhcpcd and wpa_supplicant that trusted_process vouches for."""
+    for d in glob.glob(os.path.join(PROC_DIR, '[0-9]*')):
+        try:
+            with open(os.path.join(d, 'comm'), errors='replace') as f:
+                name = f.read().strip()
+            if name not in ('dhclient', 'dhcpcd', 'wpa_supplicant') or not trusted_process(os.path.basename(d), name):
+                continue
+            with open(os.path.join(d, 'cmdline'), 'rb') as f:
+                argv = f.read().rstrip(b'\0').decode('utf-8', 'surrogateescape').split('\0')
+        except OSError:
+            continue
+        if argv != ['']:
+            yield int(os.path.basename(d)), name, argv
+
+
+def wpa_supplicant_conf(iface):
+    """The config file wpa_supplicant was started with for iface (-c FILE -i IFACE; -N starts the next interface)."""
+    for _pid, name, argv in processes():
+        if name != 'wpa_supplicant':
+            continue
+        args, opts = argv[1:], {}
+        for n, a in enumerate(args + ['-N']):
+            if a == '-N':
+                if opts.get('i') == iface and os.path.isabs(opts.get('c', '')):
+                    return opts['c']
+                opts = {}
+            elif a[:2] in ('-c', '-i'):
+                opts[a[1]] = a[2:] or (args[n + 1] if n + 1 < len(args) else '')
+    return None
+
+
+def networkd_dhcp4(iface):
+    """Whether systemd-networkd's config for iface turns DHCPv4 on: its .network file, then the drop-ins
+    (<name>.d/*.conf; a drop-in in a higher-priority dir hides one of the same name; in name order)."""
+    status = _run(['networkctl', 'status', '--no-pager', iface], timeout=5).stdout
+    m = re.search(r'^\s*Network File:\s*(/\S+)', status, re.M)
+    if not m:
+        return False
+    dropins = {}
+    for d in reversed(NETWORKD_DIRS):
+        for path in glob.glob(os.path.join(d, os.path.basename(m.group(1)) + '.d', '*.conf')):
+            dropins[os.path.basename(path)] = path
+    dhcp = ''
+    for path in [m.group(1)] + [dropins[name] for name in sorted(dropins)]:
+        section = None
+        for line in _read_text(path).splitlines():
+            s = line.strip()
+            if s.startswith('['):
+                section = s
+            elif section == '[Network]' and s.split('=', 1)[0].strip() == 'DHCP' and '=' in s:
+                dhcp = s.split('=', 1)[1].strip().lower()
+    return dhcp in ('yes', 'true', 'on', '1', 'ipv4', 'both')
+
+
+def dhcpcd_ipv4(argv):
+    """Whether a dhcpcd's command line shows it leases IPv4: a process title (dhcpcd: ...) only when it names [ip4]
+    (a privileged proxy's names no family); a plain command line unless it asks for IPv6 alone."""
+    words = ' '.join(argv).replace(':', ' ').split()
+    if argv[0].startswith('dhcpcd:'):
+        return '[ip4]' in words
+    return '-6' not in argv and '--ipv6only' not in argv
+
+
+def dhcpcd_family(argv):
+    """The address family a dhcpcd was restricted to, as its control commands must repeat it (dhcpcd(8))."""
+    words = ' '.join(argv).replace(':', ' ').split()
+    return ['-4'] if '-4' in argv or '--ipv4only' in argv or ('[ip4]' in words and '[ip6]' not in words) else []
+
+
+def dhcp_client(iface):
+    """What leases iface its address: (name, pid, argv) for networkd, dhcpcd or dhclient; None if none of them."""
+    for line in _run(['networkctl', 'list', '--no-legend', '--no-pager'], timeout=5).stdout.splitlines():
+        w = line.split()
+        if len(w) >= 5 and w[1] == iface and w[4] != 'unmanaged':
+            return ('networkd', None, None) if networkd_dhcp4(iface) else None
+    others, manager, unproven = net_interfaces() - {iface}, None, None
+    for pid, name, argv in processes():
+        # dhcpcd names itself after its interface ("dhcpcd: wlan0 [ip4]"), or none when it serves all
+        words = set(' '.join(argv).replace(':', ' ').split())
+        # A client for IPv6 alone leases no IPv4 address
+        if '-6' in argv or '--ipv6only' in argv or ('[ip6]' in words and '[ip4]' not in words) or others & words:
+            continue
+        if name == 'dhcpcd' and not dhcpcd_ipv4(argv):
+            unproven = unproven or (name, pid, argv)
+            continue
+        if name in ('dhcpcd', 'dhclient') and iface in words:
+            return (name, pid, argv)
+        if name == 'dhcpcd':
+            manager = (name, pid, argv)
+    # A dhcpcd that names no family serves IPv4 here only if iface has a lease now (no other client gave it)
+    if manager is None and unproven and ipv4_address(iface, leased=True):
+        return unproven
+    return manager
+
+
+def dhcpcd_static(iface):
+    """Whether dhcpcd.conf fixes iface's address: static ip_address= before any block, or in an interface
+    block that matches iface (each interface, ssid or profile line starts a new block)."""
+    scope = None
+    for line in _read_text(DHCPCD_CONF).splitlines():
+        words = line.split('#', 1)[0].split()
+        if words[:1] in (['interface'], ['ssid'], ['profile']):
+            scope = (words[0], words[1] if len(words) > 1 else '')
+        elif words[:1] == ['static'] and len(words) > 1 and words[1].startswith('ip_address='):
+            if scope is None or (scope[0] == 'interface' and fnmatch.fnmatchcase(iface, scope[1])):
+                return True
+    return False
+
+
+def dhclient_args(argv, iface):
+    """dhclient's options that can be given to it again: its flags, its pid and lease files (under /run,
+    /var/lib/dhcp or /var/lib/dhcpcd) and iface; None when it was started with any other option."""
+    args, rest = [], list(argv[1:])
+    while rest:
+        a = rest.pop(0)
+        if a in ('-4', '-v', '-i', '-I', '-nw') or (a == iface and iface not in args):
+            args.append(a)
+        elif a in ('-pf', '-lf', '-df') and rest and os.path.normpath(rest[0]) == rest[0] and rest[0].startswith(
+                ('/run/', '/var/lib/dhcp/', '/var/lib/dhcpcd/')):
+            args += [a, rest.pop(0)]
+        else:
+            return None
+    return args if iface in args else None
+
+
+def renew_dhcp(iface, client, deadline=None):
+    """Have iface's DHCP client ask for a lease now. client is (name, argv) as found before the join, so a
+    dhclient that is no longer running is started again. Each step within deadline when one is given. False when
+    that could not be done."""
+    def left(normal):
+        return normal if deadline is None else (_time_left(deadline, normal) or 0.5)
+    name, argv = client
+    if name == 'networkd':
+        return _run(['networkctl', 'reconfigure', iface], timeout=left(15)).returncode == 0
+    if name == 'dhcpcd':
+        # A dhcpcd restricted to IPv4 answers only commands restricted the same way
+        return _run(['dhcpcd'] + dhcpcd_family(argv or ['dhcpcd']) + ['-n', iface], timeout=left(15)).returncode == 0
+    if name != 'dhclient':
+        return False
+    # A dhclient started from this service would be stopped with it: under systemd it gets a unit of its own
+    systemd = os.path.isdir(SYSTEMD_DIR)
+    if systemd and not shutil.which('systemd-run'):
+        return False
+    running = dhcp_client(iface)
+    if running and running[0] == 'dhclient':
+        argv = running[2]
+    args, binary = dhclient_args(argv or [], iface), shutil.which('dhclient')
+    if args is None or not binary:
+        return False
+    # dhclient has no renew command: it is stopped and started again with its arguments, once it is gone (two
+    # would share its lease files); a process that cannot be told for it is not stopped and the renewal fails
+    gone = lambda: not os.path.exists(os.path.join(PROC_DIR, str(running[1])))  # noqa: E731
+    if running and running[0] == 'dhclient' and not gone():
+        if not trusted_process(running[1], 'dhclient'):
+            return False
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(running[1], signal.SIGTERM)
+        for _ in range(50):
+            if gone():
+                break
+            time.sleep(0.1)
+        if not gone():
+            return False
+    # -nw: into the background at once
+    cmd = [binary, '-nw'] + [a for a in args if a != '-nw']
+    if systemd:
+        # A unit of its own, so that a restart of this service does not stop it
+        cmd = ['systemd-run', '--quiet', '--collect', '--service-type=forking',
+               f'--unit=sentryusb-dhclient-{iface}-{int(time.time() * 1000)}', '--'] + cmd
+    return _run(cmd, timeout=left(15)).returncode == 0
+
+
+def ipv4_address(iface, leased=False, timeout=5):
+    """iface's first IPv4 address that is not link-local, '' for none; with leased, only one with a lifetime
+    (from DHCP). None when ip cannot tell."""
+    r = _run(['ip', '-4', '-o', 'addr', 'show', 'dev', iface], timeout=timeout)
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        m = re.search(r'\binet (\d+\.\d+\.\d+\.\d+)/', line)
+        if m and not m.group(1).startswith('169.254.') and (not leased or ' dynamic ' in line):
+            return m.group(1)
+    return ''
+
+
+def _time_left(deadline, normal):
+    """A request's timeout inside a wait: its normal one, cut to the time left (at least half a second);
+    None once the wait is over."""
+    left = deadline - time.monotonic()
+    return max(0.5, min(normal, left)) if left > 0 else None
+
+
+def wait_for_association(iface, on_it, net_id=None):
+    """'' once iface is associated to a network on_it(status) accepts; else 'refused' (wpa_supplicant put
+    net_id on hold after a failed login) or 'timeout' (also as soon as a stop of the daemon has begun)."""
+    deadline = time.monotonic() + WIFI_JOIN_WAIT_S
+    while time.monotonic() < deadline and not _wifi_stopping:
+        time.sleep(1)
+        timeout = _time_left(deadline, 10)
+        st = wpa_status(iface, timeout) if timeout else {}
+        if st.get('wpa_state') == 'COMPLETED' and on_it(st):
+            return ''
+        # No follow-up request after one that got no answer
+        timeout = _time_left(deadline, 10) if st and net_id is not None else None
+        if timeout and '[TEMP-DISABLED]' in (wpa_networks(iface, timeout) or {}).get(net_id, ('', ''))[1]:
+            return 'refused'
+    return 'timeout'
+
+
+def ask_for_address(iface, client, deadline=None):
+    """The old lease goes (fixed addresses stay) and iface's DHCP client asks for a new one, each step within
+    deadline when one is given; raises."""
+    def left(normal):
+        return normal if deadline is None else (_time_left(deadline, normal) or 0.5)
+    r = _run(['ip', '-4', 'addr', 'flush', 'dev', iface, 'dynamic'], timeout=left(5))
+    if r.returncode != 0 or ipv4_address(iface, leased=True, timeout=left(5)) != '':
+        raise RuntimeError(f'Could not clear the old address of {iface}')
+    if not renew_dhcp(iface, client, deadline):
+        raise RuntimeError(f'Could not ask for an address on {iface}')
+
+
+def associated(st, on_it=lambda st: True):
+    """(id, ssid) of the network a status shows the board on, when on_it(status) accepts it; else None."""
+    return (st.get('id'), st.get('ssid')) if st.get('wpa_state') == 'COMPLETED' and on_it(st) else None
+
+
+def fresh_ipv4(iface, on_it, client, renewal=None):
+    """An address iface gets from DHCP from now on, or ''. It counts only while iface stays on the network
+    on_it(status) accepted when it was asked for: on another one it accepts, the lease is asked for again (same
+    wait). The old lease is removed first, so an address from the network before never counts. renewal['on'] is
+    the network the last request was made on. Once a stop of the daemon has begun nothing is asked for: before the
+    first request it raises (as a failed request does), later the wait ends. It raises too, asking nothing, when the
+    status does not confirm a network on_it accepts (no reply, or another network: the lease there stays)."""
+    renewal = {} if renewal is None else renewal
+
+    def ask(network, deadline=None):
+        renewal.pop('on', None)
+        ask_for_address(iface, client, deadline)
+        renewal['on'] = network
+    on = associated(wpa_status(iface), on_it)
+    if _wifi_stopping:
+        raise RuntimeError(WIFI_STOPPING)
+    if on is None:
+        raise RuntimeError('Could not tell which Wi-Fi network the board is on; try again')
+    ask(on)
+    deadline = time.monotonic() + WIFI_DHCP_GRACE_S
+    while time.monotonic() < deadline and not _wifi_stopping:
+        time.sleep(1)
+        # Only a lease (it has a lifetime) counts, not a fixed address
+        timeout = _time_left(deadline, 5)
+        ip = ipv4_address(iface, leased=True, timeout=timeout) if timeout else ''
+        timeout = _time_left(deadline, 10)
+        now = associated(wpa_status(iface, timeout), on_it) if timeout else None
+        if now is not None and now != on:
+            # Too little of the wait left to ask again safely (or a stop under way): the next try (or recovery) does
+            if deadline - time.monotonic() < WIFI_REASK_MIN_S or _wifi_stopping:
+                return ''
+            on = now
+            ask(on, deadline)
+        elif ip and now is not None:
+            return ip
+    return ''
+
+
+def file_state(path):
+    """A file's bytes, mode and owner, to write it again or put it back."""
+    try:
+        st = os.stat(path)
+        with open(path, 'rb') as f:
+            return {'path': path, 'data': f.read(), 'mode': st.st_mode & 0o7777, 'uid': st.st_uid, 'gid': st.st_gid}
+    except FileNotFoundError:
+        return {'path': path, 'data': None}
+
+
+def _replace_file(path, data, mode, uid=None, gid=None):
+    """Atomic replace (of a symlink's target); the temp file has its mode and owner before any data goes in."""
+    directory, base = os.path.split(os.path.realpath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f'.{base}.')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchmod(f.fileno(), mode)
+            if uid is not None:
+                os.fchown(f.fileno(), uid, gid)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(directory, base))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _rewrite(state, data):
+    """Replace a file read by file_state(): root-only (it holds a Wi-Fi key), owner kept."""
+    if state['data'] is None:
+        _replace_file(state['path'], data, 0o600)
+    else:
+        _replace_file(state['path'], data, 0o600, state['uid'], state['gid'])
+
+
+def restore_file(state):
+    if state['data'] is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(state['path'])
+    else:
+        _replace_file(state['path'], state['data'], state['mode'], state['uid'], state['gid'])
+
+
+class _QuotedStr(str):
+    pass
+
+
+def netplan_dump(doc):
+    import yaml
+
+    class Dumper(yaml.SafeDumper):
+        # Values go back as they were read: plain stays plain (version: 2), quoted stays quoted ("12345678")
+        yaml_implicit_resolvers = {}
+
+    Dumper.add_representer(_QuotedStr, lambda d, v: d.represent_scalar('tag:yaml.org,2002:str', str(v), style='"'))
+    return yaml.dump(doc, Dumper=Dumper, default_flow_style=False, sort_keys=False, allow_unicode=True)
+
+
+def netplan_load(path):
+    import yaml
+
+    class Loader(yaml.BaseLoader):
+        pass
+
+    Loader.add_constructor('tag:yaml.org,2002:str', lambda loader, node: (
+        _QuotedStr if node.style in ('"', "'") else str)(loader.construct_scalar(node)))
+    try:
+        with open(path, encoding='utf-8') as f:
+            return yaml.load(f, Loader=Loader) or {}
+    except (OSError, ValueError, yaml.YAMLError):
+        return None
+
+
+def netplan_aliases(path):
+    """Whether a YAML file shares a node through an anchor (or cannot be read): a rewrite of one place would change
+    the others."""
+    import yaml
+    try:
+        with open(path, encoding='utf-8') as f:
+            return any(getattr(e, 'anchor', None) for e in yaml.parse(f, Loader=yaml.BaseLoader))
+    except (OSError, ValueError, yaml.YAMLError):
+        return True
+
+
+def netplan_duplicates(path):
+    """Whether a YAML file sets one key twice in a mapping (or cannot be read): Netplan takes in both, as it does a
+    netdef defined twice, but a rewrite through PyYAML would keep only the last."""
+    import yaml
+    try:
+        with open(path, encoding='utf-8') as f:
+            todo = [yaml.compose(f, Loader=yaml.BaseLoader)]
+    except (OSError, ValueError, yaml.YAMLError):
+        return True
+    while todo:
+        node = todo.pop()
+        if isinstance(node, yaml.MappingNode):
+            keys = [k.value for k, _v in node.value if isinstance(k, yaml.ScalarNode)]
+            if len(keys) != len(set(keys)):
+                return True
+            todo += [n for pair in node.value for n in pair]
+        elif isinstance(node, yaml.SequenceNode):
+            todo += node.value
+    return False
+
+
+def netplan_files():
+    """Netplan's YAML files in the order it reads them; a file in a later dir hides a same-named earlier one."""
+    found = {}
+    for d in NETPLAN_DIRS:
+        for path in glob.glob(os.path.join(d, '*.yaml')):
+            found[os.path.basename(path)] = path
+    return [found[name] for name in sorted(found)]
+
+
+def netplan_wifi_section(doc, netdef):
+    network = doc.get('network') if isinstance(doc, dict) else None
+    wifis = network.get('wifis') if isinstance(network, dict) else None
+    wifi = wifis.get(netdef) if isinstance(wifis, dict) else None
+    return wifi if isinstance(wifi, dict) else None
+
+
+def netplan_wifi_only(doc):
+    network = doc.get('network') if isinstance(doc, dict) else None
+    return (isinstance(network, dict) and set(doc) == {'network'} and isinstance(network.get('wifis'), dict)
+            and set(network) <= {'version', 'renderer', 'wifis'})
+
+
+def netplan_keeps(password):
+    """Whether the password reads back the same from the config Netplan writes; others are saved as their
+    WPA2 key (no WPA3 for that network)."""
+    return (all(32 <= ord(c) < 127 for c in password) and '"' not in password and '\\' not in password
+            and not _HEX_PSK.fullmatch(password))
+
+
+# Netplan's channels and frequencies (util.c), for a saved access point's band and channel
+_NETPLAN_BANDS = {'2.4GHz': {**{c: 2407 + 5 * c for c in range(1, 14)}, 14: 2484},
+                  '5GHz': {c: 5000 + 5 * c for c in (
+                      7, 8, 9, 11, 12, 16, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 68, 96,
+                      100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 132, 134, 136, 138,
+                      140, 142, 144, 149, 151, 153, 155, 157, 159, 161, 165, 169, 173)}}
+_NETPLAN_BANDS.update({'2.4G': _NETPLAN_BANDS['2.4GHz'], '5G': _NETPLAN_BANDS['5GHz']})
+
+
+def netplan_ap_limits(entry):
+    """What Netplan writes for a saved access point's bssid, hidden, band and channel, as settings for the live
+    join; None for a mode, BSSID, band or channel the live join cannot use."""
+    entry = entry if isinstance(entry, dict) else {}
+    bssid, band, channel = entry.get('bssid'), entry.get('band'), entry.get('channel')
+    if entry.get('mode', 'infrastructure') != 'infrastructure' or (
+            bssid is not None and not re.fullmatch(r'[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}', str(bssid))):
+        return None
+    limits = [('bssid', str(bssid))] if bssid is not None else []
+    if str(entry.get('hidden', '')).lower() in ('true', 'on', 'yes', 'y'):
+        limits.append(('scan_ssid', '1'))
+    if band is not None:
+        freqs = _NETPLAN_BANDS.get(band, {})
+        # Channel 0 is none: Netplan lists the whole band
+        if channel is not None and not (str(channel).isdigit() and int(channel) == 0):
+            freqs = {c: f for c, f in freqs.items() if str(channel).isdigit() and int(channel) == c}
+        if not freqs:
+            return None
+        limits.append(('freq_list', ' '.join(str(f) for f in sorted(freqs.values()))))
+    return limits
+
+
+class NetplanWifi:
+    """Netplan (Armbian): the network is added to the Netplan file that holds this Wi-Fi, as armbian-config does."""
+    tools = ('netplan',)
+
+    def __init__(self, netdef):
+        self.netdef, self.path, self.before, self.limits = netdef, None, None, []
+
+    def network(self, ssid, password):
+        """The settings Netplan writes for the saved network: with only a password, WPA2 or WPA3 personal from
+        Netplan 1.0 on and WPA2 before; with the WPA2 key, WPA2. Its saved BSSID, band and channel go too."""
+        if not password:
+            return [('ssid', wpa_ssid_value(ssid)), ('key_mgmt', 'NONE')] + self.limits
+        version = _run(['dpkg-query', '-W', '-f', '${Version}', 'netplan.io'], timeout=10).stdout
+        if netplan_keeps(password) and re.match(r'(\d+:)?[1-9]', version):
+            return [('ssid', wpa_ssid_value(ssid)), ('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'),
+                    ('psk', f'"{password}"')] + self.limits
+        if not netplan_keeps(password):
+            log.info('WiFi configure: Netplan may not keep this password as typed; it is saved as its WPA2 key')
+        return [('ssid', wpa_ssid_value(ssid)), ('key_mgmt', 'WPA-PSK'), ('psk', wpa_psk(ssid, password))] + self.limits
+
+    def target(self, ssid):
+        """(refusal, file, limits): the Netplan file the network is saved in and what its saved access point
+        limits the live join to."""
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            return 'Missing on this board: python3-yaml', None, None
+        # Netplan writes the name as P"..." with C escapes: wpa_supplicant reads a backslash, \b, \f or \v back
+        # as something else, and a quote ahead of # cuts it
+        if '\\' in ssid or ('"' in ssid and '#' in ssid) or any(c in ssid for c in '\b\f\v'):
+            return 'This network name cannot be saved in Netplan', None, None
+        naming, defining = [], []
+        for path in netplan_files():
+            doc = netplan_load(path)
+            if doc is None:
+                return f'{path} cannot be read', None, None
+            if netplan_duplicates(path):
+                return f'{path} sets the same key twice; change Wi-Fi with armbian-config', None, None
+            wifi = netplan_wifi_section(doc, self.netdef)
+            if wifi is not None:
+                defining.append((path, doc))
+                if isinstance(wifi.get('access-points'), dict) and ssid in wifi['access-points']:
+                    naming.append((path, doc))
+        if len(naming) > 1:
+            return f'{ssid} is set in more than one Netplan file', None, None
+        if not defining:
+            return 'Wi-Fi is not set up in Netplan', None, None
+        path, doc = (naming or defining)[-1]
+        if os.path.dirname(path) != NETPLAN_ETC or not netplan_wifi_only(doc):
+            return f'Wi-Fi is set in {path} together with other settings; change it with armbian-config', None, None
+        if netplan_aliases(path):
+            return f'{path} uses YAML anchors; change Wi-Fi with armbian-config', None, None
+        if volatile(path):
+            return f'{path} does not outlive a reboot; change Wi-Fi with armbian-config', None, None
+        limits = netplan_ap_limits(netplan_wifi_section(doc, self.netdef).get('access-points', {}).get(ssid)
+                                   if naming else None)
+        if limits is None:
+            return (f'{ssid} is saved in Netplan with settings Bluetooth setup cannot use; change it with '
+                    'armbian-config', None, None)
+        return None, path, limits
+
+    def prepare(self, ssid):
+        refused, path, limits = self.target(ssid)
+        if not refused:
+            self.path, self.limits = path, limits
+        return refused
+
+    def persist(self, ssid, password):
+        # The checks again: a change made while the network was tried, in any file, decides what Netplan writes
+        refused, path, limits = self.target(ssid)
+        if refused or (path, limits) != (self.path, self.limits):
+            raise RuntimeError(refused or f'{self.path} changed while the network was tried')
+        state = self.before = file_state(self.path)
+        doc = netplan_load(self.path)
+        wifi = netplan_wifi_section(doc, self.netdef)
+        if wifi is None:
+            raise RuntimeError(f'{self.path} no longer holds this Wi-Fi')
+        aps = wifi.get('access-points') if isinstance(wifi.get('access-points'), dict) else {}
+        entry = aps.get(ssid) if isinstance(aps.get(ssid), dict) else {}
+        if netplan_ap_limits(entry) != self.limits:
+            raise RuntimeError(f'{self.path} changed while the network was tried')
+        entry = {k: v for k, v in entry.items() if k not in ('password', 'auth')}
+        if password and netplan_keeps(password):
+            entry = {'password': _QuotedStr(password), **entry}
+        elif password:
+            entry = {'auth': {'key-management': 'psk', 'password': _QuotedStr(wpa_psk(ssid, password))}, **entry}
+        wifi['access-points'] = {(_QuotedStr(k) if k == ssid else k): (entry if k == ssid else v)
+                                 for k, v in aps.items()}
+        if ssid not in aps:
+            wifi['access-points'][_QuotedStr(ssid)] = entry
+        _rewrite(state, netplan_dump(doc).encode('utf-8'))
+        r = _run(['netplan', 'generate'], timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f'netplan generate failed (exit {r.returncode})')
+
+    def unpersist(self):
+        if self.before is None:
+            return
+        restore_file(self.before)
+        r = _run(['netplan', 'generate'], timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f'netplan generate failed (exit {r.returncode})')
+
+
+def dietpi_slots():
+    """(SSID, key, key manager) of each of DietPi's Wi-Fi slots (SSID '' for a free one); None when the db cannot
+    be read."""
+    r = _run(['bash', '-c', '. "$1" && for i in 0 1 2 3 4; do printf "%s\\0%s\\0%s\\0" "${aWIFI_SSID[$i]}" '
+              '"${aWIFI_KEY[$i]}" "${aWIFI_KEYMGR[$i]}"; done', '_', DIETPI_WIFI_DB], timeout=10)
+    fields = r.stdout.split('\0')[:3 * DIETPI_WIFI_SLOTS]
+    if r.returncode != 0 or len(fields) < 3 * DIETPI_WIFI_SLOTS:
+        return None
+    return [tuple(fields[i:i + 3]) for i in range(0, len(fields), 3)]
+
+
+def _bash_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+class DietpiWifiDb:
+    """DietPi: the network goes into a dietpi-wifi.db slot and dietpi-wifidb writes wpa_supplicant.conf, as
+    dietpi-config does."""
+    tools = ('bash',)
+    network = staticmethod(wpa_settings)
+
+    def __init__(self):
+        self.slot, self.before, self.slots = None, (), None
+
+    def prepare(self, ssid):
+        if not (os.path.isfile(DIETPI_WIFIDB) and os.access(DIETPI_WIFIDB, os.X_OK)):
+            return 'Missing on this board: dietpi-wifidb'
+        for path in (DIETPI_WPA_CONF, DIETPI_WIFI_DB):
+            if volatile(path):
+                return f'{path} does not outlive a reboot; change Wi-Fi with dietpi-config'
+        if ifupdown_roaming(DIETPI_WPA_CONF):
+            return WIFI_WITH_AP
+        # dietpi-wifidb puts a waiting /boot/dietpi-wifi.txt in place of the db, this network with it
+        if os.path.isfile(DIETPI_WIFI_TXT):
+            return 'DietPi has Wi-Fi settings waiting in /boot/dietpi-wifi.txt; apply them in dietpi-config first'
+        # dietpi-wifidb writes ssid="..." as is: a quote ahead of # would cut the line
+        if '"' in ssid and '#' in ssid:
+            return 'This network name cannot be saved by dietpi-wifidb'
+        slots = dietpi_slots()
+        if slots is None:
+            return f'{DIETPI_WIFI_DB} cannot be read'
+        ssids = [slot[0] for slot in slots]
+        conf = read_conf(DIETPI_WPA_CONF)
+        if conf is None:
+            return f'{DIETPI_WPA_CONF} cannot be read'
+        if wpa_conf_repeats_ssid(conf):
+            return f'{DIETPI_WPA_CONF} has a network with more than one ssid line; change Wi-Fi with dietpi-config'
+        # dietpi-wifidb writes wpa_supplicant.conf again from the db alone: a network only in the config would go,
+        # one only in the db would come back, and one set otherwise there (a key fixed in the config alone, another
+        # scan_ssid) would get the db's settings
+        names = [wpa_block_ssid(b) for b in wpa_conf_networks(conf)]
+        # Saved twice (two places, two logins): which one to replace cannot be told
+        if ssids.count(ssid) > 1 or names.count(ssid) > 1:
+            return f'{ssid} is saved more than once on this board; change it with dietpi-config'
+        if any(s and s != ssid and s not in names for s in ssids):
+            return ("DietPi's Wi-Fi list has networks wpa_supplicant.conf does not, and saving would add them back; "
+                    "remove them in dietpi-config first")
+        for block in wpa_conf_networks(conf):
+            name = wpa_block_ssid(block)
+            if name is not None and name == ssid:
+                continue
+            if name is None or name not in ssids:
+                return ("wpa_supplicant.conf has Wi-Fi networks DietPi's Wi-Fi list does not, and saving would "
+                        "remove them; add them in dietpi-config first")
+            if (wpa_block_login(block, name) != dietpi_slot_login(slots[ssids.index(name)])
+                    or wpa_block_keys(block) - set(_DIETPI_BLOCK_KEYS) or wpa_block_scan_ssid(block) != 1):
+                return (f"wpa_supplicant.conf and DietPi's Wi-Fi list have different settings for {name}, and saving "
+                        "would change it; set it again in dietpi-config first")
+        if ssid in ssids:
+            self.slot = ssids.index(ssid)
+        elif '' in ssids:
+            self.slot = ssids.index('')
+        else:
+            return 'All 5 DietPi Wi-Fi slots are in use; free one in dietpi-config first'
+        self.slots = slots
+        return None
+
+    def persist(self, ssid, password):
+        refused = self.prepare(ssid)
+        if refused:
+            raise RuntimeError(refused)
+        db, conf = self.before = file_state(DIETPI_WIFI_DB), file_state(DIETPI_WPA_CONF)
+        values = {'SSID': ssid, 'KEY': wpa_psk(ssid, password) if password else '',
+                  'KEYMGR': 'WPA-PSK' if password else 'NONE'}
+        # What every slot is to log in with after the helper, from the slots as they were before the save: this slot
+        # with the new network, every other one as it was
+        expected = dietpi_logins(self.slots)
+        expected[self.slot] = (ssid, dietpi_slot_login((ssid, values['KEY'], values['KEYMGR'])))
+        # The db is sourced by bash: lines added at the end set the slot over what is above them
+        lines = ''.join(f'aWIFI_{k}[{self.slot}]={_bash_quote(values.get(k, ""))}\n' for k in DIETPI_WIFI_FIELDS)
+        old = db['data'] or b''
+        _rewrite(db, old + (b'\n' if old and not old.endswith(b'\n') else b'') + lines.encode('utf-8'))
+        r = _run([DIETPI_WIFIDB, '1'], timeout=60, stdin=subprocess.DEVNULL, env=dict(os.environ, G_INTERACTIVE='0'))
+        if r.returncode != 0:
+            raise RuntimeError(f'dietpi-wifidb failed (exit {r.returncode})')
+        slots = None
+        for _ in range(3):
+            slots = dietpi_slots()
+            if slots is not None:
+                break
+            time.sleep(1)
+        # A db that cannot be read back is no sign of other settings: what was there before goes back
+        if slots is None:
+            raise RuntimeError(f'{DIETPI_WIFI_DB} could not be read back')
+        # A db emptied or cut short is a failed write (both files go back), not settings DietPi applied
+        if not dietpi_db_whole():
+            raise RuntimeError(f'dietpi-wifidb did not write all of {DIETPI_WIFI_DB}')
+        # A /boot/dietpi-wifi.txt that came meanwhile went in place of the db: those settings stay, not this network
+        if slots[self.slot] != (ssid, values['KEY'], values['KEYMGR']):
+            self.before = ()
+            raise RuntimeError('DietPi applied other Wi-Fi settings while the network was saved')
+        # dietpi-wifidb's exit code does not tell whether it wrote all of the config: every network of the db, each
+        # block whole, this one with its key
+        conf = read_conf(DIETPI_WPA_CONF)
+        blocks = [(wpa_block_ssid(b), b) for b in wpa_conf_networks(conf or '')]
+        # Every slot and every block logs in as it did before the helper (a key it failed to convert is no key)
+        if (conf is None or not wpa_conf_whole(conf) or dietpi_logins(slots) != expected
+                or [(n, wpa_block_login(b, n)) for n, b in blocks] != [e for e in expected if e[0]]):
+            raise RuntimeError('dietpi-wifidb did not write all of wpa_supplicant.conf')
+        # Nor did it change the settings outside the networks (it writes its own country and control lines)
+        if wpa_conf_globals(conf) != wpa_conf_globals((self.before[1]['data'] or b'').decode('utf-8', 'surrogateescape')):
+            raise RuntimeError("dietpi-wifidb changed other settings of wpa_supplicant.conf; change Wi-Fi with "
+                               "dietpi-config")
+
+    def unpersist(self):
+        for state in self.before:
+            restore_file(state)
+
+
+class WpaConfWifi:
+    """The board's own wpa_supplicant config: the network block goes in with a priority above the others."""
+    tools = ()
+
+    def __init__(self, conf):
+        self.conf, self.before, self.priority = conf, None, None
+
+    def network(self, ssid, password):
+        """The network as it is saved, its priority too: wpa_supplicant prefers it now as it will after a reload."""
+        return wpa_settings(ssid, password) + [('priority', str(self.priority))]
+
+    def prepare(self, ssid):
+        if ifupdown_roaming(self.conf):
+            return WIFI_WITH_AP
+        if volatile(self.conf):
+            return f"{self.conf} does not outlive a reboot; change Wi-Fi with the board's own setup tool"
+        text = read_conf(self.conf)
+        if text is None:
+            return f'{self.conf} cannot be read'
+        if wpa_conf_repeats_ssid(text):
+            return f"{self.conf} has a network with more than one ssid line; change Wi-Fi with the board's own setup tool"
+        # Saved twice (two logins): the save would put one block in place of both
+        if [wpa_block_ssid(b) for b in wpa_conf_networks(text)].count(ssid) > 1:
+            return f"{ssid} is saved more than once on this board; change it with the board's own setup tool"
+        # A new block after one that is not closed would land inside it
+        if not wpa_conf_whole(text):
+            return f"{self.conf} has a network block that is not closed; change Wi-Fi with the board's own setup tool"
+        # The new block outranks the others as wpa_supplicant reads their priorities
+        top = wpa_conf_top(text, ssid)
+        if top is None or top >= 2 ** 31 - 1:
+            return (f"{self.conf} has a network priority Bluetooth setup cannot go above; change Wi-Fi with the "
+                    "board's own setup tool")
+        self.priority = top + 1
+        return None
+
+    def persist(self, ssid, password):
+        tried = self.priority
+        refused = self.prepare(ssid)
+        if refused or tried not in (None, self.priority):
+            raise RuntimeError(refused or f'{self.conf} changed while the network was tried')
+        state = self.before = file_state(self.conf)
+        text = wpa_conf_with_network((state['data'] or b'').decode('utf-8', 'surrogateescape'), ssid, password,
+                                     self.priority)
+        _rewrite(state, text.encode('utf-8', 'surrogateescape'))
+
+    def unpersist(self):
+        if self.before is not None:
+            restore_file(self.before)
+
+
+def wifi_backend(iface):
+    """Where a joined network is saved, told by the config file the running wpa_supplicant uses."""
+    conf = wpa_supplicant_conf(iface)
+    if not conf:
+        return None
+    name = os.path.basename(conf)
+    if os.path.dirname(conf) == '/run/netplan' and name.startswith('wpa-') and name.endswith('.conf'):
+        return NetplanWifi(name[len('wpa-'):-len('.conf')])
+    if os.path.realpath(conf) == os.path.realpath(DIETPI_WPA_CONF) and os.path.isfile(DIETPI_WIFI_DB):
+        return DietpiWifiDb()
+    return WpaConfWifi(conf) if os.path.isfile(conf) else None
+
+
+def save_attempt(attempt):
+    _replace_file(WIFI_ATTEMPT_MARKER, json.dumps(attempt).encode(), 0o600)
+
+
+def load_attempt_marker():
+    """The record of a join that did not finish: iface, ssid, the network id it added, whether the board was
+    online, its DHCP client and the saved networks it had on. None for no marker, {} when its record is not
+    valid; OSError when it cannot be read."""
+    try:
+        with open(WIFI_ATTEMPT_MARKER) as f:
+            a = json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return {}
+    try:
+        name, argv = a['dhcp']
+        if (_IFACE_NAME.fullmatch(a['iface']) and isinstance(a['ssid'], str) and isinstance(a['online'], bool)
+                and (a['id'] is None or (isinstance(a['id'], str) and a['id'].isdigit()))
+                and isinstance(a['saved'], dict) and all(n.isdigit() for n in a['saved'])
+                and name in ('networkd', 'dhcpcd', 'dhclient')
+                and (argv is None or (isinstance(argv, list) and all(isinstance(x, str) for x in argv)))):
+            return a
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return {}
+
+
+_recovery = None
+_recovery_lock = threading.Lock()
+
+
+def recover_wifi_attempt():
+    """In the background so BLE comes up at once: root is made read-only again while a writer left it
+    writable, and a join that did not finish is undone until the board is back. Boards with NetworkManager have
+    none of either: nothing runs there, as before this daemon joined networks itself."""
+    global _recovery
+    if not wifi_without_nm():
+        return
+    with _recovery_lock:
+        if (os.path.exists(ROOTFS_STATE) or os.path.exists(WIFI_ATTEMPT_MARKER)) and not (
+                _recovery and _recovery.is_alive()):
+            _recovery = threading.Thread(target=_recover_wifi_attempt, name='wifi-recovery', daemon=True)
+            _recovery.start()
+
+
+def regenerate_netplan(iface):
+    """Netplan's wpa_supplicant config made again from its files before wpa_supplicant rereads it: a save cut short
+    inside `netplan generate` can leave it missing. When no wpa_supplicant runs for iface, Netplan's own unit for
+    it starts again (as at boot). True when that worked or nothing was needed."""
+    conf = wpa_supplicant_conf(iface)
+    if not shutil.which('netplan') or not netplan_files() or (conf and os.path.dirname(conf) != '/run/netplan'):
+        return True
+    r = _run(['netplan', 'generate'], timeout=60)
+    if r.returncode != 0:
+        log.error(f'WiFi recovery: netplan generate failed (exit {r.returncode})')
+        return False
+    if conf is None and os.path.isfile(os.path.join(NETPLAN_DIRS[-1], f'wpa-{iface}.conf')):
+        r = _run(['systemctl', 'restart', f'netplan-wpa-{iface}.service'], timeout=30)
+        if r.returncode != 0:
+            log.error(f'WiFi recovery: netplan-wpa-{iface} did not start (exit {r.returncode})')
+            return False
+    return True
+
+
+def unknown_attempt(iface):
+    """A join record for a marker that is not one, on the station interface: no network id (the reload drops whatever
+    was being tried), its DHCP client, nothing to turn back on, and online, so it is back only on a saved network with
+    a new lease. None while there is no DHCP client that can be asked again."""
+    found = dhcp_client(iface)
+    if not found or (found[0] == 'dhclient' and dhclient_args(found[2], iface) is None):
+        return None
+    return {'iface': iface, 'ssid': '', 'id': None, 'online': True, 'dhcp': (found[0], found[2]), 'saved': {}}
+
+
+def renewed_lease(iface, renewal):
+    """Whether iface has a lease and is still on the network the last try asked for it on: that try removed the
+    old lease first, so this one came after (a slow DHCP server can answer once the try stopped waiting)."""
+    on = renewal.get('on')
+    return on is not None and associated(wpa_status(iface)) == on and bool(ipv4_address(iface, leased=True))
+
+
+def _recover_wifi_attempt():
+    global _recovery
+    renewal = {}
+    for wait in itertools.chain(WIFI_RECOVERY_WAITS_S, itertools.repeat(WIFI_RECOVERY_WAITS_S[-1])):
+        time.sleep(wait)
+        try:
+            with wifi_operation():
+                # NetworkManager can take the Wi-Fi over meanwhile: then none of this is the daemon's any more
+                if not wifi_without_nm():
+                    log.warning('WiFi recovery stops: NetworkManager runs the Wi-Fi now')
+                    return
+                if os.path.exists(ROOTFS_STATE):
+                    restore_read_only()
+                with _wifi_join_lock, _wifi_lock:
+                    attempt = load_attempt_marker()
+                    if attempt is not None:
+                        _recover_attempt(attempt, renewal)
+        except WifiStopping:
+            return
+        except Exception as e:
+            log.error(f'WiFi recovery failed: {e}')
+        # Decided under the lock, so a join that leaves something behind now finds no thread and starts one
+        with _recovery_lock:
+            if not os.path.exists(ROOTFS_STATE) and not os.path.exists(WIFI_ATTEMPT_MARKER):
+                _recovery = None
+                return
+
+
+def _recover_attempt(attempt, renewal):
+    """One try at undoing a join that did not finish (attempt {} for a marker that is not a record: it is undone on
+    the station interface as it is now). The marker goes only once the board is back; joins wait until then."""
+    log.warning('WiFi configure: a join did not finish; wpa_supplicant goes back to its saved networks')
+    iface = attempt['iface'] if attempt else wifi_interface()
+    if iface is None:
+        return
+    # Only on the interface it was made on, while iw still lists that one as the station
+    if attempt and iface != wifi_interface():
+        log.warning(f'WiFi recovery waits: {iface} is not the Wi-Fi station now')
+        return
+    # A lease asked for by an earlier try counts only for the record it was asked for
+    if renewal.get('for') != attempt:
+        renewal.clear()
+    with networkd_ap_lock(30) as got:
+        if not got or away_mode(iface):
+            log.warning('WiFi recovery waits: Away Mode is using the Wi-Fi')
+            return
+        # Netplan's files first, every try until they are made: a save cut short inside netplan generate can leave
+        # its wpa_supplicant config and .network missing (the DHCP client of a rebuilt record is read from them), and
+        # the marker stays until they are back, even with the board online again
+        generated = regenerate_netplan(iface)
+        back = bool(attempt) and renewed_lease(iface, renewal)
+        if not back:
+            if not attempt:
+                attempt = unknown_attempt(iface)
+                if attempt:
+                    # Kept before anything is undone: a stop in the middle still finds the client to start again
+                    save_attempt(attempt)
+            back = bool(attempt) and undo_join(attempt, True, renewal)
+            renewal['for'] = json.loads(json.dumps(attempt))
+        if back and generated:
+            renewal.clear()
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(WIFI_ATTEMPT_MARKER)
+
+
+def configure_wifi_without_nm(ssid, password, hostname=None):
+    """Join ssid in the running wpa_supplicant; it is saved only once the board is on it with a new address."""
+    result = {'connected': False, 'ip': '', 'error': ''}
+    try:
+        _configure_wifi_without_nm(ssid, password, hostname, result)
+    except Exception as e:
+        log.error(f'WiFi configure failed: {e}')
+        result['error'] = str(e)
+    # An empty error reads as still connecting
+    if not result['connected'] and not result['error']:
+        result['error'] = 'Wi-Fi setup failed'
+    return result
+
+
+def _configure_wifi_without_nm(ssid, password, hostname, result):
+    password = '' if password is None else password
+    hostname = None if hostname == '' else hostname
+    problem = wifi_credentials_problem(ssid, password)
+    if hostname is not None and (not isinstance(hostname, str) or not _HOSTNAME.fullmatch(hostname)):
+        problem = 'Hostname must be letters, digits and hyphens'
+    if problem:
+        result['error'] = problem
+        return result
+    if not _wifi_join_lock.acquire(blocking=False):
+        result['error'] = 'Another Wi-Fi change is in progress'
+        return result
+    try:
+        if not _wifi_lock.acquire(timeout=40):
+            result['error'] = WIFI_BUSY
+            return result
+        try:
+            with wifi_operation():
+                return _join_wifi(ssid, password, hostname, result)
+        except Exception as e:
+            log.error(f'WiFi configure failed: {e}')
+            result['error'] = str(e)
+            return result
+        finally:
+            _wifi_lock.release()
+    finally:
+        _wifi_join_lock.release()
+        # A marker or a writable root left behind is seen to in the background
+        recover_wifi_attempt()
+
+
+def _join_wifi(ssid, password, hostname, result):
+    if shutil.which('iw') is None:
+        result['error'] = 'Missing on this board: iw'
+        return result
+    iface = wifi_interface()
+    if iface is None:
+        result['error'] = 'Wi-Fi is not set up on this board'
+        return result
+    # The hotspot neither starts in the middle of the join nor has the radio when it starts
+    with networkd_ap_lock(30) as got:
+        if not got:
+            result['error'] = WIFI_BUSY
+        elif away_mode(iface):
+            result['error'] = WIFI_AWAY
+        else:
+            _join_on(iface, ssid, password, hostname, result)
+    return result
+
+
+def _join_on(iface, ssid, password, hostname, result):
+    # One join at a time is undone, whatever its interface; a record that cannot be read is still owed
+    try:
+        pending = load_attempt_marker() is not None
+    except OSError:
+        pending = True
+    if pending:
+        result['error'] = WIFI_RECOVERING
+        return result
+    radios = wifi_rfkill_ids(iface)
+    if rfkill_blocked(radios) or rfkill_blocked(radios, 'hard') or wpa_request(iface, 'PING') != 'PONG':
+        result['error'] = WIFI_OFF
+        return result
+    backend = wifi_backend(iface)
+    if backend is None:
+        result['error'] = "This board's Wi-Fi is set up in a way Bluetooth setup cannot change"
+        return result
+    missing = [t for t in ('ip',) + backend.tools + (('hostnamectl',) if hostname else ()) if shutil.which(t) is None]
+    if missing:
+        result['error'] = f'Missing on this board: {", ".join(missing)}'
+        return result
+    refused = backend.prepare(ssid)
+    found = None if refused else dhcp_client(iface)
+    addr = ipv4_address(iface)
+    lease = ipv4_address(iface, leased=True) if addr else addr
+    # A fixed address never comes back as a lease, which undoing a join waits for
+    if found and ((found[0] == 'dhcpcd' and dhcpcd_static(iface)) or (addr and lease == '')):
+        found = None
+    if not refused and found is None:
+        refused = "Wi-Fi on this board does not get its address over DHCP; change it with the board's own setup tool"
+    elif not refused and found[0] == 'dhclient' and dhclient_args(found[2], iface) is None:
+        refused = "The board's DHCP client runs with options Bluetooth setup cannot repeat; change Wi-Fi with " \
+                  "the board's own setup tool"
+    elif not refused and found[0] == 'dhclient' and os.path.isdir(SYSTEMD_DIR) and not shutil.which('systemd-run'):
+        # dhclient is started again in a unit of its own, or it would go with this service
+        refused = 'Missing on this board: systemd-run'
+    if refused:
+        result['error'] = refused
+        return result
+    client = (found[0], found[2])
+    status, nets = wpa_status(iface), wpa_networks(iface)
+    if 'wpa_state' not in status or nets is None or addr is None or lease is None:
+        result['error'] = "Could not read the board's Wi-Fi state; try again"
+        return result
+    online = status['wpa_state'] == 'COMPLETED' and bool(addr)
+    # An undo reloads the config file and gets back only what it has: a network added at runtime would be lost
+    if online and not in_saved_config(iface, decode_c_escapes(status.get('ssid', ''))):
+        result['error'] = ("The board is on a Wi-Fi network that is not in its saved settings, which a failed change "
+                           "could not bring back; save it with the board's own setup tool first")
+        return result
+    saved = {n: s for n, (s, flags) in nets.items() if '[DISABLED]' not in flags}
+    attempt = {'iface': iface, 'ssid': ssid, 'id': None, 'online': online, 'dhcp': client, 'saved': saved}
+    # The attempt starts with its marker, under the lock a stop takes: a stop begins before it (nothing changes) or
+    # after it (the attempt is undone at once)
+    with _wifi_ops_done:
+        if _wifi_stopping:
+            result['error'] = WIFI_STOPPING
+            return result
+        # Written before anything changes; read at start if the daemon stops in the middle
+        save_attempt(attempt)
+    net_id, selected, persisted, back = None, False, False, False
+    try:
+        net_id = wpa_request(iface, 'ADD_NETWORK')
+        if net_id is None:
+            # An unanswered request may have added it all the same: an entry that was not there before and is still
+            # empty is this attempt's; when that cannot be told, the undo reloads the saved config, which drops it
+            now = wpa_networks(iface)
+            added = None if now is None else [n for n, (s, _flags) in now.items() if n not in nets and not s]
+            if added is None or len(added) > 1:
+                selected = True
+            elif added:
+                attempt['id'] = added[0]
+                save_attempt(attempt)
+        if not (net_id or '').isdigit():
+            raise RuntimeError('wpa_supplicant could not add the network')
+        attempt['id'] = net_id
+        save_attempt(attempt)
+        for key, value in backend.network(ssid, password):
+            if wpa_request(iface, 'SET_NETWORK', net_id, key, value) != 'OK':
+                raise RuntimeError(f'wpa_supplicant refused the network ({key})')
+        selected = True
+        use_network(iface, net_id, ssid, client)
+        persisted = True
+        with writable_root():
+            backend.persist(ssid, password)
+        ip = saved_back_on(iface, saved, ssid) and on_network(iface, net_id, ssid)
+        if not ip:
+            # wpa_supplicant restarted or the board left the network: the saved config has it now
+            if wpa_request(iface, 'RECONFIGURE') != 'OK':
+                raise RuntimeError('wpa_supplicant did not reload its config')
+            nets = wpa_networks(iface) or {}
+            net_id = next((n for n, (s, _flags) in nets.items() if s == ssid), None)
+            if net_id is None:
+                raise RuntimeError(f'{ssid} is not in the saved config')
+            attempt['id'] = net_id
+            save_attempt(attempt)
+            others = {n: s for n, (s, flags) in nets.items() if '[DISABLED]' not in flags and n != net_id}
+            use_network(iface, net_id, ssid, client)
+            ip = saved_back_on(iface, others, ssid) and on_network(iface, net_id, ssid)
+            if not ip:
+                raise RuntimeError('The saved Wi-Fi networks could not be turned back on')
+        back = True
+    except Exception as e:
+        log.error(f'WiFi configure failed: {e}')
+        result['error'] = str(e)
+        restored = True
+        if persisted:
+            try:
+                with writable_root():
+                    backend.unpersist()
+            except Exception as undo_error:
+                restored = False
+                result['error'] += f'; the saved change could not be taken back: {undo_error}'
+                log.error(f'WiFi configure: the saved change could not be taken back: {undo_error}')
+        back = undo_join(attempt, selected) and restored
+        if not back and restored:
+            result['error'] += '; the board is not back on its saved Wi-Fi yet'
+        return result
+    finally:
+        if back:
+            with contextlib.suppress(OSError):
+                os.remove(WIFI_ATTEMPT_MARKER)
+    result['connected'] = True
+    result['ip'] = ip
+    log.info(f'WiFi connected: {ssid} -> {ip}')
+    if hostname and hostname != socket.gethostname():
+        with writable_root():
+            r = _run(['hostnamectl', 'set-hostname', '--', hostname], timeout=10)
+        if r.returncode != 0:
+            result['error'] = f'Joined, but the hostname could not be set (exit {r.returncode})'
+            log.error(f'WiFi configure: {result["error"]}')
+    return result
+
+
+def in_saved_config(iface, ssid):
+    """Whether the config file the running wpa_supplicant reloads (Netplan's in its run dir) has a network ssid."""
+    conf = wpa_supplicant_conf(iface)
+    if conf and os.path.dirname(conf) == '/run/netplan':
+        conf = os.path.join(NETPLAN_DIRS[-1], os.path.basename(conf))
+    text = read_conf(conf) if conf else None
+    return ssid is not None and text is not None and ssid in {wpa_block_ssid(b) for b in wpa_conf_networks(text)}
+
+
+def use_network(iface, net_id, ssid, client):
+    """Have wpa_supplicant use net_id (ssid) alone and get a new address on it; raises with the reason."""
+    if wpa_request(iface, 'SELECT_NETWORK', net_id) != 'OK':
+        raise RuntimeError('wpa_supplicant could not switch to the network')
+    ours = lambda st: st.get('id') == net_id and decode_c_escapes(st.get('ssid', '')) == ssid  # noqa: E731
+    why = wait_for_association(iface, ours, net_id)
+    if why == 'refused':
+        raise RuntimeError(f'Could not join {ssid}; check the password')
+    if why:
+        raise RuntimeError(f'Could not join {ssid} in time')
+    ip = fresh_ipv4(iface, ours, client)
+    if not ip:
+        raise RuntimeError(f'{ssid} gave the board no address in time')
+    return ip
+
+
+def saved_back_on(iface, saved, ssid):
+    """select_network turned the saved networks off: back on, but an old entry for ssid goes (it was replaced
+    on disk). False when wpa_supplicant did not take one of them."""
+    replies = [wpa_request(iface, 'REMOVE_NETWORK' if s == ssid else 'ENABLE_NETWORK', n) for n, s in saved.items()]
+    return all(r == 'OK' for r in replies)
+
+
+def on_network(iface, net_id, ssid):
+    """iface's leased address while it is on net_id (ssid); '' when it is not."""
+    st = wpa_status(iface)
+    if st.get('wpa_state') == 'COMPLETED' and st.get('id') == net_id and decode_c_escapes(st.get('ssid', '')) == ssid:
+        return ipv4_address(iface, leased=True) or ''
+    return ''
+
+
+def undo_join(attempt, selected, renewal=None):
+    """Drop the network being tried; wpa_supplicant rereads its config, which the attempt never changed, and
+    the DHCP client runs again. True once the board is back on a saved network with an address, or was on none.
+    renewal['on'] is the network an address was last asked for on (see fresh_ipv4)."""
+    iface, net_id, client = attempt['iface'], attempt['id'], attempt['dhcp']
+    if renewal is not None:
+        renewal.clear()
+    removed = True
+    if net_id:
+        nets = wpa_networks(iface)
+        # Only while that id is still the attempt's (its SSID, or none yet) and the saved networks keep their ids: a
+        # reload meanwhile numbers them again, and the id can be a saved one's; then the full reload and its check
+        kept = nets is not None and all(nets.get(n, (None,))[0] == s for n, s in attempt['saved'].items())
+        if nets is None:
+            removed = False
+        elif not kept:
+            selected = True
+        elif nets.get(net_id, (None,))[0] in (attempt['ssid'], ''):
+            removed = wpa_request(iface, 'REMOVE_NETWORK', net_id) == 'OK'
+    if not selected:
+        return removed
+    # A reload replaces every network with those in the saved config, so any of them counts
+    reloaded = wpa_request(iface, 'RECONFIGURE') == 'OK'
+    if not reloaded:
+        # Without a reload only the networks that were on before come back, and only they count
+        replies = [wpa_request(iface, 'ENABLE_NETWORK', n) for n in attempt['saved']]
+        if not removed or any(r != 'OK' for r in replies):
+            renew_dhcp(iface, client)
+            return False
+    on_saved = (lambda st: True) if reloaded else (  # noqa: E731
+        lambda st: attempt['saved'].get(st.get('id')) == decode_c_escapes(st.get('ssid', '')))
+    if not attempt['online']:
+        return renew_dhcp(iface, client)
+    if wait_for_association(iface, on_saved):
+        renew_dhcp(iface, client)
+        return False
+    try:
+        return bool(fresh_ipv4(iface, on_saved, client, renewal))
+    except RuntimeError:
+        renew_dhcp(iface, client)
+        return False
 
 
 # ============================================================
@@ -2515,6 +4466,22 @@ def register_android_pairing_agent(bus):
     return agent
 
 
+def stop_while_starting(sig, frame):
+    """SIGTERM/SIGINT before the main loop runs, while startup recovery is under way: its try ends first (see
+    stop_wifi), then the daemon exits. The loop's own handler takes over once it runs."""
+    log.info('Shutting down...')
+    stop_wifi()
+    raise SystemExit(0)
+
+
+def guard_startup_recovery():
+    """Before startup recovery starts, and only when it will (a marker or root left writable) on a board without
+    NetworkManager: a stop that comes before the main loop runs no longer kills it in the middle."""
+    if wifi_without_nm() and (os.path.exists(ROOTFS_STATE) or os.path.exists(WIFI_ATTEMPT_MARKER)):
+        signal.signal(signal.SIGINT, stop_while_starting)
+        signal.signal(signal.SIGTERM, stop_while_starting)
+
+
 def main():
     maybe_install_dbus_policy()
     global mainloop, API_BASE
@@ -2538,6 +4505,8 @@ def main():
     # Kick the version-cache refresh now so the first DeviceInfo read after
     # a connect returns a real version instead of 'unknown'.
     get_version()
+    guard_startup_recovery()
+    recover_wifi_attempt()
 
     # Wait up to 15s for BlueZ to expose the LE adapter — see wait_for_adapter()
     # docstring for race-condition rationale. Single-shot find_adapter() loses
@@ -2666,6 +4635,7 @@ def main():
         mainloop.run()
     except KeyboardInterrupt:
         pass
+    stop_wifi()
 
 
 if __name__ == '__main__':
