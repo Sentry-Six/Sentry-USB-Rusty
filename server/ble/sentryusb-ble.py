@@ -31,6 +31,7 @@ import socket
 import subprocess
 import tempfile
 import os
+import uuid
 import sys
 import signal
 import struct
@@ -882,7 +883,7 @@ def scan_wifi_networks():
                        capture_output=True, timeout=3)
         # Trigger a fresh scan
         subprocess.run(['nmcli', 'device', 'wifi', 'rescan'],
-                       capture_output=True, timeout=10)
+                       capture_output=True, timeout=10, env=nmcli_env())
         # Wait for the scan to complete before listing results —
         # nmcli rescan returns immediately but the actual scan takes a few seconds.
         # Without this delay, wifi list returns stale/empty cached results.
@@ -890,16 +891,17 @@ def scan_wifi_networks():
         time.sleep(3)
         output = subprocess.check_output(
             ['nmcli', '-t', '-f', 'SSID,SIGNAL,SECURITY', 'device', 'wifi', 'list'],
-            text=True, timeout=10, stderr=subprocess.DEVNULL
+            text=True, encoding='utf-8', errors='replace', timeout=10, stderr=subprocess.DEVNULL, env=nmcli_env()
         )
         seen = {}
-        for line in output.strip().split('\n'):
-            if not line.strip():
+        for line in output.split('\n'):
+            if not line:
                 continue
-            parts = line.split(':')
+            parts = nmcli_fields(line)
             if len(parts) < 3:
                 continue
-            ssid = parts[0].strip()
+            # The name as it is: joining looks it up exactly ('' is a hidden network)
+            ssid = parts[0]
             if not ssid:
                 continue
             try:
@@ -917,58 +919,493 @@ def scan_wifi_networks():
         return []
 
 def configure_wifi(ssid, password, hostname=None):
-    """Configure WiFi via NetworkManager (wpa_supplicant on Armbian and DietPi without it) and optionally set hostname."""
+    """Join ssid and optionally set the hostname: through NetworkManager, or wpa_supplicant on Armbian and DietPi
+    without it. The network is saved only once the board is on it."""
     if wifi_without_nm():
         return configure_wifi_without_nm(ssid, password, hostname)
+    return configure_wifi_nm(ssid, password, hostname)
+
+
+# ============================================================
+# WiFi with NetworkManager
+# ============================================================
+# NetworkManager started on a read-only root keeps seeing it read-only (its unit's ProtectSystem gives it a mount
+# namespace of its own), so it cannot save a profile even while the root is writable. The profile is tried from /run,
+# where NetworkManager reads and deletes it, and is written to /etc only once the board is on it: the file-and-load
+# way the Away Mode hotspot is set up (crates/setup/src/network.rs, nm_write_ap_file).
+
+NM_CONNECTIONS = '/etc/NetworkManager/system-connections'
+NM_RUN_CONNECTIONS = '/run/NetworkManager/system-connections'
+NM_JOIN_WAIT_S = 30
+NM_ADDRESS_WAIT_S = 10
+# Back on the network before a failed join: wpa_supplicant keeps away from an access point for a while after a failed
+# handshake (about 18 s on the test board)
+NM_BACK_WAIT_S = 25
+# On top of nmcli's own --wait, in case it hangs
+NM_HANG_S = 5
+# The try and its undo end this long before a stop of the daemon stops waiting for them (WIFI_STOP_WAIT_S)
+NM_STOP_MARGIN_S = 5
+# Kept for the undo's removal of the tried profile, before its wait to go back (NM_BACK_WAIT_S)
+NM_UNDO_S = 5
+# The save's write and loads once the board is on the network; a try leaves that and a little for the address
+NM_SAVE_S = 3
+NM_COMMIT_S = NM_SAVE_S + 2
+NM_PRIORITY_MAX = 999
+
+
+def nmcli_env():
+    """nmcli's messages in English whatever the board's language (they are matched), names in UTF-8 (plain C turns
+    them into '?')."""
+    env = {k: v for k, v in os.environ.items() if k != 'LANGUAGE'}
+    env['LC_ALL'] = 'C.UTF-8'
+    return env
+
+
+def _nmcli(args, timeout=10, deadline=None):
+    """nmcli in nmcli_env(), its output read as UTF-8 (the child's locale does not decide how Python reads it). With
+    deadline, the timeout is cut to what is left of it (half a second at least)."""
+    if deadline is not None:
+        timeout = min(timeout, max(0.5, deadline - time.monotonic()))
+    return _run(['nmcli'] + args, timeout=timeout, env=nmcli_env(), encoding='utf-8')
+
+
+def nmcli_fields(line):
+    """A line of `nmcli -t` output split into its fields: ':' separates them, a backslash escapes ':' and itself."""
+    fields, field, escaped = [], [], False
+    for ch in line:
+        if escaped:
+            field.append(ch)
+            escaped = False
+        elif ch == '\\':
+            escaped = True
+        elif ch == ':':
+            fields.append(''.join(field))
+            field = []
+        else:
+            field.append(ch)
+    fields.append(''.join(field))
+    return fields
+
+
+def nm_rows(args, fields, timeout=10, deadline=None):
+    """`nmcli -t -f <fields> <args>` as rows of exactly those fields; None when nmcli fails."""
+    r = _nmcli(['-t', '-f', ','.join(fields)] + args, timeout=timeout, deadline=deadline)
+    if r.returncode != 0:
+        return None
+    # Only '\n' ends a row: splitlines() would also split a name at U+2028 and the like
+    lines = r.stdout.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    return [row for row in map(nmcli_fields, lines) if len(row) == len(fields)]
+
+
+def nm_values(profile_id, props, deadline=None):
+    """A profile's values of props, in order; None when nmcli cannot give them."""
+    r = _nmcli(['-e', 'no', '-g', ','.join(props), 'connection', 'show', 'uuid', profile_id], deadline=deadline)
+    values = r.stdout.split('\n') if r.returncode == 0 else []
+    if values and values[-1] == '':
+        values.pop()
+    return values if len(values) == len(props) else None
+
+
+def nm_key_mgmt(security):
+    """The key-mgmt for a network with these nmcli SECURITY flags: None when it is open, '' when Bluetooth setup
+    cannot join it (WEP, or a sign-in with a user name)."""
+    flags = set(security.split()) - {'--'}
+    if not flags:
+        return None
+    if flags & {'WEP', '802.1X'}:
+        return ''
+    if flags & {'WPA1', 'WPA2'}:
+        return 'wpa-psk'
+    if 'WPA3' in flags:
+        return 'sae'
+    return 'owe' if flags == {'OWE'} else ''
+
+
+def nm_security(cells, password):
+    """The key-mgmt to join with: with a password PSK first (it joins WPA2/WPA3 networks too), then SAE; without one
+    an open network. '' when none of the cells takes it."""
+    kinds = {nm_key_mgmt(security) for _, security in cells}
+    order = ('wpa-psk', 'sae', None, 'owe') if password else (None, 'owe')
+    return next((k for k in order if k in kinds), '')
+
+
+def nm_visible(ssid, rescan):
+    """(device, security) of each cell NetworkManager sees broadcasting ssid, strongest first; None when nmcli
+    cannot list them."""
+    rows = nm_rows(['device', 'wifi', 'list', '--rescan', 'yes' if rescan else 'no'],
+                   ('SSID', 'SECURITY', 'DEVICE', 'SIGNAL'), timeout=30 if rescan else 10)
+    if rows is None:
+        return None
+    cells = [(int(signal) if signal.isdigit() else 0, device, security)
+             for name, security, device, signal in rows if name == ssid and device]
+    return [(device, security) for _, device, security in sorted(cells, key=lambda cell: -cell[0])]
+
+
+def nm_wifi_profiles():
+    """NetworkManager's Wi-Fi profiles (uuid, file, ssid, mode, autoconnect priority); None when nmcli cannot tell."""
+    rows = nm_rows(['connection', 'show'], ('UUID', 'TYPE', 'FILENAME'))
+    if rows is None:
+        return None
+    profiles = []
+    for profile_id, kind, filename in rows:
+        if kind != '802-11-wireless':
+            continue
+        values = nm_values(profile_id, ('802-11-wireless.ssid', '802-11-wireless.mode',
+                                        'connection.autoconnect-priority', '802-11-wireless.hidden'))
+        if values is None:
+            return None
+        ssid, mode, priority, hidden = values
+        profiles.append({'uuid': profile_id, 'file': filename, 'ssid': ssid, 'mode': mode,
+                         'priority': int(priority) if re.fullmatch(r'-?[0-9]+', priority) else 0,
+                         'hidden': hidden == 'yes'})
+    return profiles
+
+
+def nm_active(states=None, deadline=None):
+    """{device: uuid} of the active profiles (with states, only those in one of them: activating, activated,
+    deactivating); None when nmcli cannot tell."""
+    rows = nm_rows(['connection', 'show', '--active'], ('UUID', 'DEVICE', 'STATE'), deadline=deadline)
+    return None if rows is None else {device: profile_id for profile_id, device, state in rows
+                                      if device and (states is None or state in states)}
+
+
+def nm_back_on(device, profile_id, deadline):
+    """Has profile_id up on device by deadline, asking for it whenever it is not coming up (NetworkManager's own
+    autoconnect may be bringing it up, and an access point may refuse the radio for a while after a failed join)."""
+    while True:
+        up = nm_active(('activated',), deadline=deadline)
+        if up and up.get(device) == profile_id:
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        # Asked for unless it is coming up or up already (one going down is not coming back)
+        if (nm_active(('activating', 'activated'), deadline=deadline) or {}).get(device) != profile_id:
+            r = _nmcli(['--wait', str(max(1, int(left))), 'connection', 'up', 'uuid', profile_id, 'ifname', device],
+                       timeout=left, deadline=deadline)
+            if r.returncode == 0:
+                continue
+        time.sleep(1)
+
+
+def nm_file(profile_id, deadline=None):
+    """The file NetworkManager reads profile_id from, '' when it has no such profile; None when nmcli cannot tell."""
+    rows = nm_rows(['connection', 'show'], ('UUID', 'FILENAME'), deadline=deadline)
+    return None if rows is None else next((f for u, f in rows if u == profile_id), '')
+
+
+def nm_load(*paths, deadline=None):
+    """NetworkManager reads paths again: a new file is taken, a missing one dropped."""
+    return _nmcli(['connection', 'load'] + list(paths), timeout=15, deadline=deadline).returncode == 0
+
+
+def nm_hotspot_up(profiles, deadline=None):
+    """Whether an access point profile (Away Mode's hotspot) is up or coming up; a Wi-Fi one not in profiles (made
+    since) is asked for. None when nmcli cannot tell."""
+    rows = nm_rows(['connection', 'show', '--active'], ('UUID', 'TYPE'), deadline=deadline)
+    if rows is None:
+        return None
+    modes = {p['uuid']: p['mode'] for p in profiles}
+    for profile_id, kind in rows:
+        if kind != '802-11-wireless':
+            continue
+        if profile_id not in modes:
+            values = nm_values(profile_id, ('802-11-wireless.mode',), deadline=deadline)
+            if values is None:
+                return None
+            modes[profile_id] = values[0]
+        if modes[profile_id] == 'ap':
+            return True
+    return False
+
+
+def nm_saved_here(path):
+    """Whether a profile's file is a keyfile in /etc (netplan's are made from its own files, at every start)."""
+    return bool(path) and os.path.dirname(path) == NM_CONNECTIONS
+
+
+def keyfile_string(value):
+    """value as GLib writes a keyfile string (g_key_file_set_string): leading blanks, newlines, carriage returns and
+    backslashes escaped."""
+    out, leading = [], True
+    for ch in value:
+        if ch in ' \t':
+            out.append(('\\s' if ch == ' ' else '\\t') if leading else ch)
+        elif ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        else:
+            out.append('\\\\' if ch == '\\' else ch)
+            leading = False
+    return ''.join(out)
+
+
+def nm_wifi_keyfile(profile_id, ssid, password, key_mgmt, priority, autoconnect, hidden=False):
+    """A NetworkManager keyfile that joins ssid. The name goes in as its bytes, so any name reads back the same."""
+    lines = ['[connection]', 'id=' + keyfile_string(ssid), 'uuid=' + profile_id, 'type=wifi']
+    if not autoconnect:
+        lines.append('autoconnect=false')
+    if priority:
+        lines.append(f'autoconnect-priority={priority}')
+    lines += ['', '[wifi]', 'mode=infrastructure', 'ssid=' + ''.join(f'{b};' for b in ssid.encode('utf-8'))]
+    if hidden:
+        # Looked for by name: a network that does not send its name is found only that way after a restart
+        lines.append('hidden=true')
+    if key_mgmt:
+        lines += ['', '[wifi-security]', 'key-mgmt=' + key_mgmt]
+        if key_mgmt in ('wpa-psk', 'sae'):
+            lines.append('psk=' + keyfile_string(password))
+    lines += ['', '[ipv4]', 'method=auto', '', '[ipv6]', 'method=auto', '']
+    return '\n'.join(lines)
+
+
+def nm_join_error(r, ssid):
+    text = '\n'.join(t for t in (r.stderr, r.stdout) if t).strip()
+    if 'Secrets were required' in text:
+        return f'Could not join {ssid}; check the password'
+    if r.returncode == 3:
+        return f'Could not join {ssid} in time'
+    errors = [line for line in text.splitlines() if line.startswith('Error:')]
+    return errors[0] if errors else (text.splitlines() or [f'nmcli exited with {r.returncode}'])[0]
+
+
+def nm_address(device, profile_id, deadline):
+    """device's address once profile_id is up on it; '' when none comes in NM_ADDRESS_WAIT_S (or by deadline) or a
+    stop begins. Each look keeps to that window too."""
+    until = min(time.monotonic() + NM_ADDRESS_WAIT_S, deadline)
+    while True:
+        active = nm_active(('activated',), deadline=until)
+        left = until - time.monotonic()
+        ip = ipv4_address(device, timeout=max(0.5, min(5, left))) \
+            if left > 0 and active and active.get(device) == profile_id else ''
+        if ip or _wifi_stopping or time.monotonic() >= until:
+            return ip or ''
+        time.sleep(1)
+
+
+def configure_wifi_nm(ssid, password, hostname=None):
+    """Join ssid through NetworkManager from a profile in /run; it is saved to /etc only once the board is on it with
+    an address. A failed join is taken back and the board goes back on what it was on. Once the profile is written,
+    the join and its undo take at most NM_JOIN_WAIT_S + NM_BACK_WAIT_S + 2 * NM_HANG_S and a few nmcli calls, inside
+    the WIFI_STOP_WAIT_S a stop of the daemon waits; a stop that begins first changes nothing."""
     result = {'connected': False, 'ip': '', 'error': ''}
     try:
-        cmd = ['nmcli', 'device', 'wifi', 'connect', ssid]
-        if password:
-            cmd += ['password', password]
-        # The hostname and NetworkManager's saved profile both live on root.
-        with writable_root():
-            if hostname:
-                subprocess.run(['hostnamectl', 'set-hostname', hostname], capture_output=True, timeout=5)
+        _configure_wifi_nm(ssid, password, hostname, result)
+    except Exception as e:
+        log.error(f'WiFi configure failed: {e}')
+        result['error'] = str(e)
+    # An empty error reads as still connecting
+    if not result['connected'] and not result['error']:
+        result['error'] = 'Wi-Fi setup failed'
+    return result
 
-            # Delete any stale connection profile for this SSID — avoids
-            # "802-11-wireless-security.key-mgmt: property is missing" errors
-            # when a previous connection attempt left a broken profile.
-            subprocess.run(['nmcli', 'connection', 'delete', ssid],
-                           capture_output=True, timeout=5)
 
-            # Connect via NetworkManager
-            connect_result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=30
-            )
-        if connect_result.returncode != 0:
-            err_msg = connect_result.stderr.strip() or connect_result.stdout.strip()
-            result['error'] = err_msg or 'nmcli connect failed'
-            log.error(f'WiFi connect failed: {err_msg}')
-            return result
+def _configure_wifi_nm(ssid, password, hostname, result):
+    password = '' if password is None else password
+    hostname = None if hostname == '' else hostname
+    # The password itself is checked once the network's security is known: an open network ignores one
+    problem = wifi_credentials_problem(ssid, '') if isinstance(password, str) else \
+        'Network name and password must be text'
+    if hostname is not None and (not isinstance(hostname, str) or not _HOSTNAME.fullmatch(hostname)):
+        problem = 'Hostname must be letters, digits and hyphens'
+    missing = [t for t in ('nmcli', 'ip') + (('hostnamectl',) if hostname else ()) if shutil.which(t) is None]
+    if not problem and missing:
+        problem = f'Missing on this board: {", ".join(missing)}'
+    if problem:
+        result['error'] = problem
+        return
+    if not _wifi_join_lock.acquire(blocking=False):
+        result['error'] = 'Another Wi-Fi change is in progress'
+        return
+    try:
+        with wifi_operation():
+            deadline = _join_nm(ssid, password, result)
+            if result['connected'] and hostname and hostname != socket.gethostname():
+                with writable_root():
+                    r = _run(['hostnamectl', 'set-hostname', '--', hostname],
+                             timeout=max(0.5, min(10, deadline - time.monotonic())))
+                if r.returncode != 0:
+                    error = f'Joined, but the hostname could not be set (exit {r.returncode})'
+                    result['error'] = '; '.join(e for e in (result['error'], error) if e)
+                    log.error(f'WiFi configure: {error}')
+    except WifiStopping as e:
+        result['error'] = str(e)
+    finally:
+        _wifi_join_lock.release()
+        # Root left writable by a read-only remount that failed is seen to in the background
+        recover_wifi_attempt()
 
-        # Wait for IP address (up to 15 seconds)
-        import time
-        for _ in range(15):
-            time.sleep(1)
-            try:
-                ip_output = subprocess.check_output(
-                    ['ip', '-4', 'addr', 'show', 'wlan0'], text=True, timeout=3
-                )
-                for line in ip_output.split('\n'):
-                    if 'inet ' in line:
-                        ip = line.strip().split(' ')[1].split('/')[0]
-                        result['connected'] = True
-                        result['ip'] = ip
-                        log.info(f'WiFi connected: {ssid} -> {ip}')
-                        return result
-            except Exception:
-                pass
 
-        result['error'] = 'Connection timed out'
+def _join_nm(ssid, password, result):
+    """The join; returns the deadline its steps from the try on (and the hostname after it) keep to."""
+    profiles = nm_wifi_profiles()
+    if profiles is None:
+        result['error'] = 'NetworkManager could not list its profiles'
+        return
+    # Before any scan: the hotspot has the radio
+    hotspot = nm_hotspot_up(profiles)
+    if hotspot is not False:
+        result['error'] = WIFI_AWAY if hotspot else 'NetworkManager could not list its profiles'
+        return
+    # A board on a network may list only the cells it is on until it scans again
+    cells = nm_visible(ssid, rescan=False) or nm_visible(ssid, rescan=True)
+    if cells is None:
+        result['error'] = 'NetworkManager could not list the Wi-Fi networks'
+        return
+    if not cells:
+        result['error'] = f"No network with SSID '{ssid}' found."
+        return
+    key_mgmt = nm_security(cells, password)
+    if key_mgmt == '':
+        kinds = {nm_key_mgmt(security) for _, security in cells}
+        result['error'] = (f'{ssid} needs a password' if kinds & {'wpa-psk', 'sae'} else
+                           f'Bluetooth setup cannot join {ssid}: it needs WEP or a sign-in with a user name')
+        return
+    if key_mgmt in ('wpa-psk', 'sae'):
+        problem = wifi_credentials_problem(ssid, password)
+        if problem:
+            result['error'] = problem
+            return
+    device = next(d for d, security in cells if nm_key_mgmt(security) == key_mgmt)
+    # The board's other profiles for ssid in /etc go once it is on it, and the new one keeps their rank; one that stays
+    # (netplan's) is outranked
+    same = [p for p in profiles if p['ssid'] == ssid and p['mode'] != 'ap']
+    ranks = [p['priority'] for p in same if nm_saved_here(p['file'])]
+    ranks += [p['priority'] + 1 for p in same if not nm_saved_here(p['file'])]
+    priority = max(min(max(ranks), NM_PRIORITY_MAX), -NM_PRIORITY_MAX) if ranks else 0
+    # A network the board has saved as hidden stays so (Imager can set one up that way)
+    hidden = any(p['hidden'] for p in same)
+    profile_id = str(uuid.uuid4())
+    name = f'sentryusb-wifi-{profile_id}.nmconnection'
+    trial, saved = os.path.join(NM_RUN_CONNECTIONS, name), os.path.join(NM_CONNECTIONS, name)
+    # Again right before the try: the hotspot may have come up during the scan, and a stop may have begun
+    active = nm_active()
+    if active is None:
+        result['error'] = 'NetworkManager could not list its profiles'
+        return
+    hotspot = nm_hotspot_up(profiles)
+    if hotspot is not False:
+        result['error'] = WIFI_AWAY if hotspot else 'NetworkManager could not list its profiles'
+        return
+    if _wifi_stopping:
+        result['error'] = WIFI_STOPPING
+        return
+    before = active.get(device)
+    # Everything from here on, the undo too, ends inside the wait a stop of the daemon gives it; the steps up to the
+    # save keep to an earlier one (forward), so the undo always has its whole window
+    deadline = time.monotonic() + WIFI_STOP_WAIT_S - NM_STOP_MARGIN_S
+    forward = deadline - NM_BACK_WAIT_S - NM_UNDO_S
+    tried = False
+    try:
+        os.makedirs(NM_RUN_CONNECTIONS, exist_ok=True)
+        _replace_file(trial, nm_wifi_keyfile(profile_id, ssid, password, key_mgmt, priority, False, hidden)
+                      .encode('utf-8'), 0o600)
+        if not nm_load(trial, deadline=forward) or nm_file(profile_id, deadline=forward) != trial:
+            raise RuntimeError('NetworkManager did not take the network')
+        # Last look right before the radio is used (Away Mode has no lock to share on NetworkManager boards)
+        hotspot = nm_hotspot_up(profiles, forward)
+        if hotspot is not False:
+            raise RuntimeError(WIFI_AWAY if hotspot else 'NetworkManager could not list its profiles')
+        if _wifi_stopping:
+            raise RuntimeError(WIFI_STOPPING)
+        # The radio is used only with time left before forward for the whole try and, after it, the address and the
+        # save: a try that works at the end of its wait is then saved, not taken back for want of time
+        if forward - time.monotonic() < NM_JOIN_WAIT_S + NM_COMMIT_S:
+            raise RuntimeError('NetworkManager is answering too slowly; try again')
+        tried = True
+        r = _nmcli(['--wait', str(NM_JOIN_WAIT_S), 'connection', 'up', 'uuid', profile_id, 'ifname', device],
+                   timeout=NM_JOIN_WAIT_S + NM_HANG_S, deadline=forward - NM_COMMIT_S)
+        if r.returncode != 0:
+            raise RuntimeError(nm_join_error(r, ssid))
+        ip = nm_address(device, profile_id, forward - NM_SAVE_S)
+        # A stop that begins before the save takes the join back
+        if _wifi_stopping:
+            raise RuntimeError(WIFI_STOPPING)
+        if not ip:
+            raise RuntimeError(f'{ssid} gave the board no address in time')
+        # Saved for good: NetworkManager reads it from /etc from now on, and it stays up. A stop that begins once the
+        # save has begun lets it finish (as the non-NM path does), so the board ends on a saved network either way
+        try:
+            with writable_root():
+                os.makedirs(NM_CONNECTIONS, exist_ok=True)
+                _replace_file(saved, nm_wifi_keyfile(profile_id, ssid, password, key_mgmt, priority, True, hidden)
+                              .encode('utf-8'), 0o600)
+        except OSError as e:
+            raise RuntimeError(f'{ssid} could not be saved on this board: {e.strerror or e}') from e
+        os.remove(trial)
+        if not nm_load(saved, trial, deadline=forward) or nm_file(profile_id, deadline=forward) != saved:
+            raise RuntimeError('NetworkManager did not take the saved network')
     except Exception as e:
         result['error'] = str(e)
-        log.error(f'WiFi configure failed: {e}')
-    return result
+        log.error(f'WiFi connect failed: {e}')
+        # The board goes back only if the radio was used: before that, nothing of it changed
+        gone, back = nm_undo(profile_id, trial, saved, device, before if tried else None, deadline)
+        if not gone:
+            result['error'] += '; the network tried could not be removed again'
+        if not back:
+            result['error'] += '; the board is not back on its saved Wi-Fi yet'
+        return deadline
+    result['connected'] = True
+    result['ip'] = ip
+    log.info(f'WiFi connected: {ssid} -> {ip}')
+    if not nm_forget([p for p in same if nm_saved_here(p['file'])], deadline):
+        result['error'] = f'Joined and saved; an older saved copy of {ssid} could not be removed'
+        log.warning(f'WiFi configure: {result["error"]}')
+    return deadline
+
+
+def nm_undo(profile_id, trial, saved, device, before, deadline):
+    """The tried profile goes from NetworkManager and from disk, and device goes back on the profile before, by
+    deadline. (gone, back)"""
+    gone = back = False
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(trial)
+        if os.path.lexists(saved):
+            with writable_root():
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(saved)
+        nm_load(trial, saved, deadline=deadline)
+        if nm_file(profile_id, deadline=deadline):
+            _nmcli(['connection', 'delete', 'uuid', profile_id], timeout=15, deadline=deadline)
+        gone = nm_file(profile_id, deadline=deadline) == ''
+    except Exception as e:
+        log.error(f'WiFi configure: the network tried could not be removed again: {e}')
+    try:
+        back = not before or nm_back_on(device, before, min(time.monotonic() + NM_BACK_WAIT_S, deadline))
+    except Exception as e:
+        log.error(f'WiFi configure: could not go back on the network before: {e}')
+    return gone, back
+
+
+def nm_forget(profiles, deadline):
+    """The files of the board's old profiles for the network just saved go, and NetworkManager drops them (those whose
+    file went, even when another's could not). True once none is left."""
+    if not profiles:
+        return True
+    gone, ok = [], True
+    try:
+        with writable_root():
+            for p in profiles:
+                try:
+                    os.remove(p['file'])
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    ok = False
+                    log.warning(f'WiFi configure: {p["file"]} could not be removed: {e}')
+                    continue
+                gone.append(p['file'])
+        if gone:
+            nm_load(*gone, deadline=deadline)
+        rows = nm_rows(['connection', 'show'], ('UUID',), deadline=deadline)
+        return ok and rows is not None and not {p['uuid'] for p in profiles} & {u for u, in rows}
+    except Exception as e:
+        log.warning(f'WiFi configure: old profiles for the network could not be removed: {e}')
+        return False
 
 
 # ============================================================
@@ -1093,15 +1530,15 @@ def stop_wifi():
     """What a stop of the daemon owes the Wi-Fi: no join, scan or undo starts after it begins, and one under way ends
     first, within systemd's stop timeout: a join's waits end at once and it is undone (wpa_supplicant back on its
     saved networks and the DHCP client asked again, its marker kept for the next start to see the board back), a scan
-    puts the radio back as it was; past the timeout the marker stays and the next start undoes it. Without
-    NetworkManager, root a writer left writable then gets one last try at read-only (restore only: nothing while a
-    writer holds it; a recovery asked for after the stop began does nothing)."""
+    puts the radio back as it was; past the timeout the marker stays and the next start undoes it. Root a writer left
+    writable then gets one last try at read-only (restore only: nothing while a writer holds it; a recovery asked for
+    after the stop began does nothing)."""
     global _wifi_stopping
     with _wifi_ops_done:
         _wifi_stopping = True
     if not wifi_settled(WIFI_STOP_WAIT_S):
         log.warning('WiFi: stopped in the middle of a change; the next start undoes it')
-    elif wifi_without_nm() and os.path.exists(ROOTFS_STATE):
+    elif os.path.exists(ROOTFS_STATE):
         try:
             restore_read_only()
         except Exception as e:
@@ -2482,13 +2919,11 @@ _recovery_lock = threading.Lock()
 
 def recover_wifi_attempt():
     """In the background so BLE comes up at once: root is made read-only again while a writer left it
-    writable, and a join that did not finish is undone until the board is back. Boards with NetworkManager have
-    none of either: nothing runs there, as before this daemon joined networks itself."""
+    writable (restore only, nothing while a writer holds it), and without NetworkManager a join that did not finish
+    is undone until the board is back. With NetworkManager a join leaves no marker (its try is in /run)."""
     global _recovery
-    if not wifi_without_nm():
-        return
     with _recovery_lock:
-        if (os.path.exists(ROOTFS_STATE) or os.path.exists(WIFI_ATTEMPT_MARKER)) and not (
+        if (os.path.exists(ROOTFS_STATE) or (wifi_without_nm() and os.path.exists(WIFI_ATTEMPT_MARKER))) and not (
                 _recovery and _recovery.is_alive()):
             _recovery = threading.Thread(target=_recover_wifi_attempt, name='wifi-recovery', daemon=True)
             _recovery.start()
@@ -2537,23 +2972,22 @@ def _recover_wifi_attempt():
         time.sleep(wait)
         try:
             with wifi_operation():
-                # NetworkManager can take the Wi-Fi over meanwhile: then none of this is the daemon's any more
-                if not wifi_without_nm():
-                    log.warning('WiFi recovery stops: NetworkManager runs the Wi-Fi now')
-                    return
                 if os.path.exists(ROOTFS_STATE):
                     restore_read_only()
-                with _wifi_join_lock, _wifi_lock:
-                    attempt = load_attempt_marker()
-                    if attempt is not None:
-                        _recover_attempt(attempt, renewal)
+                # The join's part only without NetworkManager (one that takes the Wi-Fi over meanwhile leaves none of
+                # it to the daemon)
+                if wifi_without_nm():
+                    with _wifi_join_lock, _wifi_lock:
+                        attempt = load_attempt_marker()
+                        if attempt is not None:
+                            _recover_attempt(attempt, renewal)
         except WifiStopping:
             return
         except Exception as e:
             log.error(f'WiFi recovery failed: {e}')
         # Decided under the lock, so a join that leaves something behind now finds no thread and starts one
         with _recovery_lock:
-            if not os.path.exists(ROOTFS_STATE) and not os.path.exists(WIFI_ATTEMPT_MARKER):
+            if not os.path.exists(ROOTFS_STATE) and not (wifi_without_nm() and os.path.exists(WIFI_ATTEMPT_MARKER)):
                 _recovery = None
                 return
 
@@ -4475,9 +4909,9 @@ def stop_while_starting(sig, frame):
 
 
 def guard_startup_recovery():
-    """Before startup recovery starts, and only when it will (a marker or root left writable) on a board without
-    NetworkManager: a stop that comes before the main loop runs no longer kills it in the middle."""
-    if wifi_without_nm() and (os.path.exists(ROOTFS_STATE) or os.path.exists(WIFI_ATTEMPT_MARKER)):
+    """Before startup recovery starts, and only when it will (root left writable on any board, or a marker without
+    NetworkManager): a stop that comes before the main loop runs no longer kills it in the middle."""
+    if os.path.exists(ROOTFS_STATE) or (wifi_without_nm() and os.path.exists(WIFI_ATTEMPT_MARKER)):
         signal.signal(signal.SIGINT, stop_while_starting)
         signal.signal(signal.SIGTERM, stop_while_starting)
 

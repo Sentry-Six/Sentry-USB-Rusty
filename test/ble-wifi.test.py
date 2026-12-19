@@ -10,6 +10,7 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import types
 import unittest
+import unittest.mock
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -2859,18 +2861,25 @@ class JoinTest(Patched):
         # Startup recovery is guarded before it starts
         self.assertLess(src.index('guard_startup_recovery()'), src.index('recover_wifi_attempt()'))
 
-    def test_only_startup_recovery_without_networkmanager_takes_a_stop_early(self):
+    def test_only_startup_recovery_takes_a_stop_early(self):
         sig = ble.signal
         before = sig.getsignal(sig.SIGTERM), sig.getsignal(sig.SIGINT)
         self.addCleanup(lambda: (sig.signal(sig.SIGTERM, before[0]), sig.signal(sig.SIGINT, before[1])))
         # Nothing to recover: as before
         ble.guard_startup_recovery()
         self.assertEqual((sig.getsignal(sig.SIGTERM), sig.getsignal(sig.SIGINT)), before)
-        # A NetworkManager board with root left writable: as before
-        Path(ble.ROOTFS_STATE).write_text('root=ro\nboot=\n')
+        # A NetworkManager board with a marker only (no join of its own leaves one): as before
         self.missing = set()
+        Path(ble.WIFI_ATTEMPT_MARKER).write_text('x')
         ble.guard_startup_recovery()
         self.assertEqual((sig.getsignal(sig.SIGTERM), sig.getsignal(sig.SIGINT)), before)
+        Path(ble.WIFI_ATTEMPT_MARKER).unlink()
+        # A NetworkManager board with root left writable: its recovery puts root back, and a stop waits for that
+        Path(ble.ROOTFS_STATE).write_text('root=ro\nboot=\n')
+        ble.guard_startup_recovery()
+        self.assertIs(sig.getsignal(sig.SIGTERM), ble.stop_while_starting)
+        self.assertIs(sig.getsignal(sig.SIGINT), ble.stop_while_starting)
+        Path(ble.ROOTFS_STATE).unlink()
         # Without NetworkManager, root left writable or a marker: the recovery's try ends before the daemon does
         self.missing = {'nmcli'}
         for left in (ble.ROOTFS_STATE, ble.WIFI_ATTEMPT_MARKER):
@@ -3552,12 +3561,12 @@ class RecoveryTest(Patched):
         ble.stop_wifi()
         self.assertEqual(self.remounts, [('/', True)])
         self.assertFalse(state.exists())
-        # Not on a board with NetworkManager
+        # On a board with NetworkManager too: its join writes in writable_root as well
         state.write_text('root=ro\nboot=\n')
         self.missing = set()
         ble.stop_wifi()
-        self.assertEqual(self.remounts, [('/', True)])
-        self.assertTrue(state.exists())
+        self.assertEqual(self.remounts, [('/', True), ('/', True)])
+        self.assertFalse(state.exists())
 
     def test_nothing_starts_once_a_stop_has_begun(self):
         tools = self.use(FakeTools())
@@ -3614,16 +3623,22 @@ class RecoveryTest(Patched):
         self.assertEqual(Path(ble.ROOTFS_STATE).read_text(), 'root=ro\nboot=\n')
         self.assertEqual(entered, [])
 
-    def test_a_board_with_networkmanager_runs_no_recovery_at_all(self):
+    def test_a_board_with_networkmanager_only_gets_its_root_put_back(self):
         tools = self.use(FakeTools())
         self.leave_marker()
         Path(ble.ROOTFS_STATE).write_text('root=ro\nboot=\n')
         self.missing = set()
         ble._recovery = None
         self.saved['recover_wifi_attempt']()
+        ble._recovery.join(5)
+        self.assertEqual((tools.calls, self.wpa.calls, self.remounts), ([], [], [('/', True)]))
+        self.assertFalse(os.path.exists(ble.ROOTFS_STATE))
+        self.assertTrue(os.path.exists(ble.WIFI_ATTEMPT_MARKER))
         self.assertIsNone(ble._recovery)
-        self.assertEqual((tools.calls, self.wpa.calls, self.remounts), ([], [], []))
-        self.assertTrue(os.path.exists(ble.WIFI_ATTEMPT_MARKER) and os.path.exists(ble.ROOTFS_STATE))
+        # A marker alone (a board that had no NetworkManager before) starts nothing there
+        ble._recovery = None
+        self.saved['recover_wifi_attempt']()
+        self.assertIsNone(ble._recovery)
 
     def test_root_is_only_put_back_and_never_while_a_writer_holds_it(self):
         state = Path(ble.ROOTFS_STATE)
@@ -3759,6 +3774,908 @@ class FileSafetyTest(Patched):
         ble._rewrite(ble.file_state(str(link)), b'new')
         self.assertTrue(link.is_symlink())
         self.assertEqual(real.read_text(), 'new')
+
+
+def nmcli_escape(value):
+    return str(value).replace('\\', '\\\\').replace(':', '\\:')
+
+
+def keyfile_value(text):
+    """A keyfile string as GLib reads it (g_key_file_get_string): blanks after '=' skipped, escapes undone."""
+    text = text.lstrip(' \t')
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == '\\' and i + 1 < len(text):
+            out.append({'s': ' ', 't': '\t', 'n': '\n', 'r': '\r', '\\': '\\'}.get(text[i + 1], '\\' + text[i + 1]))
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return ''.join(out)
+
+
+def read_keyfile(path):
+    """A profile as NetworkManager reads one of the daemon's keyfiles."""
+    sections, current = {}, None
+    for line in Path(path).read_text(encoding='utf-8').split('\n'):
+        if line.startswith('[') and line.endswith(']'):
+            current = sections.setdefault(line[1:-1], {})
+        elif '=' in line and current is not None:
+            key, _, value = line.partition('=')
+            current[key.strip()] = value
+    c, w, sec = sections.get('connection', {}), sections.get('wifi', {}), sections.get('wifi-security', {})
+    raw = w.get('ssid', '')
+    ssid = (bytes(int(b) for b in raw.split(';') if b).decode('utf-8') if re.fullmatch(r'([0-9]+;)+', raw)
+            else keyfile_value(raw))
+    return {'uuid': c['uuid'], 'id': keyfile_value(c.get('id', '')), 'ssid': ssid, 'hidden': w.get('hidden') == 'true',
+            'mode': w.get('mode', 'infrastructure'), 'priority': int(c.get('autoconnect-priority', '0')),
+            'autoconnect': c.get('autoconnect', 'true') != 'false', 'key_mgmt': sec.get('key-mgmt'),
+            'psk': keyfile_value(sec['psk']) if 'psk' in sec else None, 'type': '802-11-wireless'}
+
+
+class FakeNm:
+    """NetworkManager as nmcli shows it, reading the daemon's keyfiles from the test's /etc and /run folders. Root is
+    read-only to it: it never writes in /etc."""
+
+    def __init__(self, etc, run, events, cells, passwords, lease='192.0.2.40'):
+        self.etc, self.run_dir, self.events = etc, run, events
+        self.cells = list(cells)          # (ssid, security, device, signal) a scan finds
+        self.cached = list(cells)         # what it lists without a scan
+        self.passwords = dict(passwords)  # ssid -> what its access point takes ('' when open)
+        self.lease = lease
+        self.storage = {}                 # file -> profile read from it (the /run one wins for a uuid)
+        self.loaded = {}                  # every file loaded -> what it held then
+        self.active = {}                  # device -> uuid
+        self.calls = []
+        self.take = lambda path: True     # False: a load "works" but the profile does not show up
+        self.refuse_up = set()            # uuids whose up fails as if the network were gone
+        self.comes_back = set()           # refused, but autoconnect brings it up anyway
+        self.no_lease = set()             # networks that give the board no address
+        self.refuse_times = {}            # uuid -> how many ups of it fail before one works
+        self.after_failed_try = None      # (uuid, polls, 'activated' | 'gone'[, state]): after a failed try
+        self.coming = {}                  # device -> [polls left in state, then 'activated' | 'gone', state]
+        self.envs = []                    # the environment each nmcli call got
+        self.on_run = lambda line: None   # called before each command is answered
+        self.keeps = set()                # files whose profile stays after the file is gone
+        self.clock, self.hang = None, False  # with hang, every nmcli call takes its whole timeout and fails
+        self.failing = set()              # command lines answered with exit 1
+        self.slow = 0                     # every command takes this long (a timeout shorter than it ends it)
+        self.kwargs = []                  # what each nmcli call was run with
+        self.hostnames = []
+
+    def seed(self, path, uuid, ssid, psk=None, mode='infrastructure', priority=0, kind='802-11-wireless', hidden=False):
+        """A profile the board already has; its file need not exist (netplan's is made at every start)."""
+        self.storage[str(path)] = {'uuid': uuid, 'id': ssid, 'ssid': ssid, 'mode': mode, 'priority': priority,
+                                   'hidden': hidden,
+                                   'autoconnect': True, 'key_mgmt': 'wpa-psk' if psk else None, 'psk': psk,
+                                   'type': kind}
+        return uuid
+
+    def profiles(self):
+        out = {}
+        for path, p in sorted(self.storage.items(), key=lambda kv: not kv[0].startswith(self.run_dir)):
+            out.setdefault(p['uuid'], dict(p, file=path))
+        return out
+
+    def load(self, path):
+        if not os.path.exists(path):
+            if path not in self.keeps:
+                self.storage.pop(path, None)
+        elif self.take(path):
+            self.storage[path] = self.loaded[path] = read_keyfile(path)
+        live = self.profiles()
+        self.active = {d: u for d, u in self.active.items() if u in live}
+
+    def run(self, cmd, timeout=10, **kwargs):
+        line = ' '.join(cmd)
+        self.calls.append(line)
+        self.events.append(('run', line))
+        self.on_run(line)
+        done = lambda out='', rc=0, err='': subprocess.CompletedProcess(cmd, rc, out, err)  # noqa: E731
+        if self.slow:
+            self.clock.now += min(self.slow, timeout)
+            if self.slow > timeout:
+                return done(rc=127, err='timed out')
+        rows = lambda items: done(''.join(':'.join(map(nmcli_escape, i)) + '\n' for i in items))  # noqa: E731
+        if cmd[0] == 'hostnamectl':
+            self.hostnames.append(cmd[-1])
+            return done()
+        if cmd[:2] == ['ip', '-4']:
+            device = cmd[-1]
+            on = self.profiles().get(self.active.get(device), {}).get('ssid')
+            return done(f'4: {device}    inet {self.lease}/24 brd 192.0.2.255 scope global dynamic {device}\\       '
+                        'valid_lft 86400sec preferred_lft 86400sec\n' if on and on not in self.no_lease else '')
+        assert cmd[0] == 'nmcli', line
+        self.kwargs.append(kwargs)
+        if self.hang:
+            self.clock.now += timeout
+            return done(rc=127, err='timed out')
+        if line in self.failing:
+            return done(rc=1, err='Error: NetworkManager is not running.')
+        env = kwargs.get('env')
+        self.envs.append(env)
+        # A board in German, unless nmcli is asked for its own messages
+        self.english = bool(env) and env.get('LC_ALL') == 'C.UTF-8' and 'LANGUAGE' not in env
+        a = cmd[1:]
+        if a[:2] == ['-t', '-f']:
+            fields, rest = a[2], a[3:]
+            if rest[:3] == ['device', 'wifi', 'list']:
+                if rest[4] == 'yes':
+                    self.cached = list(self.cells)
+                return rows(self.cached)
+            if rest == ['connection', 'show', '--active'] and fields == 'UUID,TYPE':
+                live = self.profiles()
+                return rows((u, live[u]['type']) for u, _, _ in self.active_rows() if u in live)
+            if rest == ['connection', 'show', '--active']:
+                return rows(self.active_rows())
+            if rest == ['connection', 'show'] and fields == 'UUID,TYPE,FILENAME':
+                return rows((p['uuid'], p['type'], p['file']) for p in self.profiles().values())
+            if rest == ['connection', 'show'] and fields == 'UUID,FILENAME':
+                return rows((p['uuid'], p['file']) for p in self.profiles().values())
+            if rest == ['connection', 'show'] and fields == 'UUID':
+                return rows((p['uuid'],) for p in self.profiles().values())
+        if a[:3] == ['-e', 'no', '-g'] and a[4:6] == ['connection', 'show']:
+            p = self.profiles().get(a[-1])
+            if p is None:
+                return done(rc=10, err='Error: unknown connection')
+            values = {'802-11-wireless.ssid': p['ssid'], '802-11-wireless.mode': p['mode'],
+                      'connection.autoconnect-priority': p['priority'],
+                      '802-11-wireless.hidden': 'yes' if p.get('hidden') else 'no'}
+            return done(''.join(f'{values[k]}\n' for k in a[3].split(',')))
+        if a[:2] == ['connection', 'load']:
+            for path in a[2:]:
+                self.load(path)
+            return done()
+        if a[:3] == ['connection', 'delete', 'uuid']:
+            gone = [f for f, p in self.storage.items() if p['uuid'] == a[3]]
+            for f in gone:
+                del self.storage[f]
+                if f.startswith(self.run_dir):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(f)
+            self.active = {d: u for d, u in self.active.items() if u != a[3]}
+            return done() if gone else done(rc=10, err='Error: unknown connection')
+        if a[0] == '--wait' and a[2:4] == ['connection', 'up'] and a[4] == 'uuid' and a[6] == 'ifname':
+            return self.up(done, a[5], a[7])
+        raise AssertionError(f'unexpected: {line}')
+
+    def active_rows(self):
+        rows = []
+        for device, uuid in list(self.active.items()):
+            coming = self.coming.get(device)
+            if coming and coming[0] > 0:
+                coming[0] -= 1
+                rows.append((uuid, device, coming[2]))
+                continue
+            if coming:
+                del self.coming[device]
+                if coming[1] == 'gone':
+                    del self.active[device]
+                    continue
+            rows.append((uuid, device, 'activated'))
+        return rows
+
+    def up(self, done, uuid, device):
+        p = self.profiles().get(uuid)
+        if p is None:
+            return done(rc=10, err=f"Error: unknown connection '{uuid}'.")
+        if self.refuse_times.get(uuid):
+            self.refuse_times[uuid] -= 1
+            self.active.pop(device, None)
+            return done(rc=4, err='Error: Connection activation failed: The base network connection was interrupted\n')
+        self.coming.pop(device, None)
+        self.active.pop(device, None)
+        if uuid in self.refuse_up or not any(c[0] == p['ssid'] and c[2] == device for c in self.cells):
+            if uuid in self.comes_back:
+                self.active[device] = uuid
+            return done(rc=4, err='Error: Connection activation failed: The Wi-Fi network could not be found\n')
+        if (p['psk'] or '') != self.passwords.get(p['ssid'], ''):
+            if self.after_failed_try:
+                back, polls, then, *state = self.after_failed_try
+                self.after_failed_try = None
+                self.active[device], self.coming[device] = back, [polls, then, (state or ['activating'])[0]]
+            if not self.english:
+                return done(rc=4, err='Fehler: Aktivierung der Verbindung ist gescheitert: Geheimdaten waren '
+                                      'erforderlich, wurden aber nicht angegeben\n')
+            return done(rc=4, err=f"Passwords or encryption keys are required to access the wireless network "
+                                  f"'{p['ssid']}'.\nError: Connection activation failed: Secrets were required, but "
+                                  "not provided\n")
+        self.active[device] = uuid
+        return done('Connection successfully activated (D-Bus active path: '
+                    '/org/freedesktop/NetworkManager/ActiveConnection/9)\n')
+
+
+HOME_ID = '0b1c2d3e-0000-4000-8000-00000000a001'
+
+
+class NetworkManagerJoinTest(Patched):
+    """A Raspberry Pi OS board: NetworkManager started on the read-only root and still sees it read-only, so the
+    daemon writes the keyfiles itself (/etc only inside writable_root) and nmcli loads them."""
+    NM_NAMES = ('NM_CONNECTIONS', 'NM_RUN_CONNECTIONS', '_replace_file')
+
+    def setUp(self):
+        super().setUp()
+        saved = {n: getattr(ble, n) for n in self.NM_NAMES}
+        self.addCleanup(lambda: [setattr(ble, n, v) for n, v in saved.items()])
+        os.remove(ble.ARMBIAN_RELEASE)
+        self.missing = set()
+        self.etc, self.run = self.dir / 'etc-nm', self.dir / 'run-nm'
+        self.etc.mkdir()
+        ble.NM_CONNECTIONS, ble.NM_RUN_CONNECTIONS = str(self.etc), str(self.run)
+        self.writable, self.events = False, []
+
+        @contextlib.contextmanager
+        def writable_root():
+            self.writable = True
+            self.events.append(('rw',))
+            try:
+                yield
+            finally:
+                self.writable = False
+                self.events.append(('ro',))
+        ble.writable_root = writable_root
+        self.fail_write = lambda path: False
+        self.fail_remove = lambda path: False
+
+        def replace(path, data, mode, uid=None, gid=None):
+            self.events.append(('write', os.path.dirname(path), self.writable))
+            if self.fail_write(path):
+                raise OSError(errno.EROFS, 'Read-only file system', path)
+            return saved['_replace_file'](path, data, mode, uid, gid)
+        ble._replace_file = replace
+        remove = ble.os.remove
+
+        def recorded_remove(path):
+            self.events.append(('remove', os.path.dirname(path), self.writable))
+            if self.fail_remove(path):
+                raise OSError(errno.EROFS, 'Read-only file system', path)
+            return remove(path)
+        ble.os.remove = recorded_remove
+        self.nm = FakeNm(str(self.etc), str(self.run), self.events,
+                         [('ExampleHome', 'WPA2', 'wlan0', '80'), ('Phone Hotspot', 'WPA2 WPA3', 'wlan0', '61'),
+                          ('Phone Hotspot', 'WPA2 WPA3', 'wlan0', '40')],
+                         {'ExampleHome': 'home-passphrase', 'Phone Hotspot': 'hotspot-pass'})
+        ble._run = self.nm.run
+        self.nm.clock = self.clock
+        # On its home network from netplan's profile, made in /run at every start
+        self.nm.seed(self.run / 'netplan-wlan0-ExampleHome.nmconnection', HOME_ID, 'ExampleHome', 'home-passphrase')
+        self.nm.active['wlan0'] = HOME_ID
+
+    def ours(self, folder):
+        return sorted(f for f in os.listdir(folder) if f.startswith('sentryusb-wifi-')) if os.path.isdir(folder) else []
+
+    def saved_profile(self):
+        files = self.ours(self.etc)
+        self.assertEqual(len(files), 1, files)
+        return self.etc / files[0], read_keyfile(self.etc / files[0])
+
+    def test_a_network_is_tried_from_run_and_saved_to_etc_once_the_board_is_on_it(self):
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result, {'connected': True, 'ip': '192.0.2.40', 'error': ''})
+        path, p = self.saved_profile()
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual((p['ssid'], p['id'], p['key_mgmt'], p['psk'], p['autoconnect'], p['priority']),
+                         ('Phone Hotspot', 'Phone Hotspot', 'wpa-psk', 'hotspot-pass', True, 0))
+        self.assertEqual(path.name, f'sentryusb-wifi-{p["uuid"]}.nmconnection')
+        self.assertEqual(self.ours(self.run), [])
+        self.assertEqual(self.nm.profiles()[p['uuid']]['file'], str(path))
+        self.assertEqual(self.nm.active, {'wlan0': p['uuid']})
+        trial = str(self.run / path.name)
+        self.assertFalse(self.nm.loaded[trial]['autoconnect'])
+        self.assertEqual(self.nm.loaded[trial]['psk'], 'hotspot-pass')
+        # Nothing went to /etc before the board was on the network, and only inside writable_root
+        writes = [e for e in self.events if e[0] == 'write']
+        self.assertEqual(writes, [('write', str(self.run), False), ('write', str(self.etc), True)])
+        up = self.events.index(('run', f'nmcli --wait 30 connection up uuid {p["uuid"]} ifname wlan0'))
+        self.assertLess(up, self.events.index(('write', str(self.etc), True)))
+        self.assertIn(HOME_ID, self.nm.profiles())
+
+    def test_a_wrong_password_is_taken_back_and_the_board_goes_back_on_its_network(self):
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result, {'connected': False, 'ip': '',
+                                  'error': 'Could not join Phone Hotspot; check the password'})
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertEqual(set(self.nm.profiles()), {HOME_ID})
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+        self.assertIn(f'nmcli --wait {ble.NM_BACK_WAIT_S} connection up uuid {HOME_ID} ifname wlan0', self.nm.calls)
+        self.assertNotIn(('rw',), self.events)
+
+    def test_a_board_that_does_not_come_back_says_so(self):
+        self.nm.refuse_up.add(HOME_ID)
+        start = self.clock.now
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password; the board is not back '
+                                          'on its saved Wi-Fi yet')
+        self.assertGreaterEqual(self.clock.now - start, ble.NM_BACK_WAIT_S)
+        self.assertEqual(set(self.nm.profiles()), {HOME_ID})
+
+    def test_its_network_coming_back_on_its_own_counts(self):
+        self.nm.refuse_up.add(HOME_ID)
+        self.nm.comes_back.add(HOME_ID)
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+
+    def test_the_boards_language_does_not_change_what_is_read(self):
+        with unittest.mock.patch.dict(os.environ, {'LANGUAGE': 'de', 'LC_ALL': 'de_DE.UTF-8', 'LANG': 'de_DE.UTF-8'}):
+            result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        self.assertTrue(self.nm.envs)
+        for env in self.nm.envs:
+            self.assertEqual((env['LC_ALL'], 'LANGUAGE' in env, env['LANG']), ('C.UTF-8', False, 'de_DE.UTF-8'))
+
+    def test_the_board_is_asked_back_while_its_access_point_holds_it_off(self):
+        self.nm.refuse_times[HOME_ID] = 3
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        self.assertEqual(sum(f'up uuid {HOME_ID} ' in c for c in self.nm.calls), 4)
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_its_network_coming_up_on_its_own_is_waited_for(self):
+        self.nm.after_failed_try = (HOME_ID, 3, 'activated')
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        self.assertFalse([c for c in self.nm.calls if f'up uuid {HOME_ID} ' in c])
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_its_network_failing_to_come_up_on_its_own_is_asked_for(self):
+        self.nm.after_failed_try = (HOME_ID, 2, 'gone')
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        self.assertEqual(sum(f'up uuid {HOME_ID} ' in c for c in self.nm.calls), 1)
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_its_network_stuck_going_down_is_asked_for(self):
+        self.nm.after_failed_try = (HOME_ID, 10 ** 6, 'gone', 'deactivating')
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        self.assertEqual(sum(f'up uuid {HOME_ID} ' in c for c in self.nm.calls), 1)
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_a_try_ended_before_the_radio_is_used_does_not_ask_for_the_network_before(self):
+        hotspot = self.nm.seed(self.run / 'SENTRYUSB_AP.nmconnection', '0b1c2d3e-0000-4000-8000-00000000c003',
+                               'SentryUSB-1234', 'hotspot-key', mode='ap')
+
+        def hook(line):
+            if line.startswith('nmcli connection load') and str(self.run) in line and 'ap0' not in self.nm.active:
+                # Away Mode takes the radio: the station drops off its network
+                self.nm.active = {'ap0': hotspot}
+        self.nm.on_run = hook
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_AWAY)
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+
+    def test_one_column_rows_have_no_empty_last_row(self):
+        self.assertEqual(ble.nm_rows(['connection', 'show'], ('UUID',)), [[HOME_ID]])
+
+    def test_a_missing_folder_for_saved_profiles_is_made(self):
+        self.etc.rmdir()
+        self.assertTrue(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['connected'])
+        self.assertTrue(self.saved_profile()[0].exists())
+
+    def stop_during(self, match, seconds=0.0):
+        """A daemon stop begins when a command with match in it is run, which then takes seconds."""
+        at = []
+
+        def hook(line):
+            if match in line and not at:
+                ble._wifi_stopping = True
+                at.append(self.clock.now)
+                self.clock.now += seconds
+        self.nm.on_run = hook
+        return at
+
+    def test_a_stop_during_the_try_takes_it_back_inside_the_stops_wait(self):
+        for slow_back in (False, True):
+            with self.subTest(slow_back=slow_back):
+                ble._wifi_stopping, self.nm.active, self.nm.refuse_up = False, {'wlan0': HOME_ID}, set()
+                at = self.stop_during('connection up uuid', ble.NM_JOIN_WAIT_S)
+                if slow_back:
+                    self.nm.refuse_up.add(HOME_ID)
+                result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+                self.assertFalse(result['connected'])
+                self.assertTrue(result['error'].startswith(ble.WIFI_STOPPING), result)
+                self.assertLessEqual(self.clock.now - at[0], ble.WIFI_STOP_WAIT_S)
+                self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+                self.assertEqual(self.nm.active, {} if slow_back else {'wlan0': HOME_ID})
+        self.assertLess(ble.NM_JOIN_WAIT_S + ble.NM_BACK_WAIT_S + 2 * ble.NM_HANG_S, ble.WIFI_STOP_WAIT_S)
+
+    def test_a_stop_during_the_scan_changes_nothing(self):
+        self.nm.cached = []
+        self.stop_during('--rescan yes')
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_STOPPING)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+
+    def test_the_hotspot_coming_up_during_the_scan_is_caught(self):
+        self.nm.cached = []
+        hotspot = self.nm.seed(self.run / 'SENTRYUSB_AP.nmconnection', '0b1c2d3e-0000-4000-8000-00000000c003',
+                               'SentryUSB-1234', 'hotspot-key', mode='ap')
+
+        def hook(line):
+            if '--rescan yes' in line:
+                self.nm.active['ap0'] = hotspot
+        self.nm.on_run = hook
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_AWAY)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+
+    def test_the_new_profile_keeps_the_rank_of_the_ones_it_replaces(self):
+        for etc_rank, netplan_rank, want in ((7, 0, 7), (7, 9, 10), (-4, -9, -4), (998, 998, 999)):
+            with self.subTest(etc_rank=etc_rank, netplan_rank=netplan_rank):
+                for f in self.ours(self.etc):
+                    os.remove(self.etc / f)
+                    self.nm.load(str(self.etc / f))
+                old = self.etc / 'ExampleHome.nmconnection'
+                old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'ExampleHome', 'old-pass',
+                                                   'wpa-psk', etc_rank, True))
+                self.nm.load(str(old))
+                self.nm.seed(self.run / 'netplan-wlan0-ExampleHome.nmconnection', HOME_ID, 'ExampleHome',
+                             'home-passphrase', priority=netplan_rank)
+                self.assertEqual(ble.configure_wifi('ExampleHome', 'home-passphrase')['error'], '')
+                self.assertFalse(old.exists())
+                self.assertEqual(self.saved_profile()[1]['priority'], want)
+
+    def test_an_old_copy_that_stays_is_said_and_outranked_never(self):
+        old = self.etc / 'Phone Hotspot.nmconnection'
+        old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'Phone Hotspot', 'old-pass',
+                                           'wpa-psk', 5, True))
+        self.nm.load(str(old))
+        self.fail_remove = lambda path: path == str(old)
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result, {'connected': True, 'ip': '192.0.2.40',
+                                  'error': 'Joined and saved; an older saved copy of Phone Hotspot could not be removed'})
+        self.assertTrue(old.exists())
+        self.assertGreaterEqual(self.saved_profile()[1]['priority'], 5)
+
+    def test_a_stop_ends_the_wait_for_an_address_at_once(self):
+        self.nm.no_lease.add('Phone Hotspot')
+        at = self.stop_during('connection up uuid')
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertTrue(result['error'].startswith(ble.WIFI_STOPPING), result)
+        self.assertLess(self.clock.now - at[0], ble.NM_ADDRESS_WAIT_S)
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_an_old_copy_networkmanager_keeps_is_said(self):
+        old = self.etc / 'Phone Hotspot.nmconnection'
+        old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'Phone Hotspot', 'old-pass',
+                                           'wpa-psk', 0, True))
+        self.nm.load(str(old))
+        self.nm.keeps.add(str(old))
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'Joined and saved; an older saved copy of Phone Hotspot could not be removed')
+        self.assertFalse(old.exists())
+
+    def test_a_password_matters_only_to_a_network_that_takes_one(self):
+        self.nm.cells.append(('Open Cafe', '--', 'wlan0', '50'))
+        self.nm.passwords['Open Cafe'] = ''
+        result = ble.configure_wifi('Open Cafe', 'abc')
+        self.assertTrue(result['connected'], result)
+        self.assertEqual(read_keyfile(self.etc / self.ours(self.etc)[0])['psk'], None)
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'abc')['error'], 'Wi-Fi password must be 8-63 characters')
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 7)['error'], 'Network name and password must be text')
+
+    def test_nmcli_hanging_through_the_undo_still_ends_inside_the_stops_wait(self):
+        at = []
+
+        def hook(line):
+            if 'connection up uuid' in line and not at:
+                ble._wifi_stopping = True
+                at.append(self.clock.now)
+                self.nm.hang = True
+        self.nm.on_run = hook
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertFalse(result['connected'])
+        self.assertLessEqual(self.clock.now - at[0], ble.WIFI_STOP_WAIT_S)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+
+    def test_nmcli_output_is_read_as_utf8(self):
+        self.assertTrue(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['connected'])
+        self.assertTrue(self.nm.kwargs)
+        self.assertEqual({k.get('encoding') for k in self.nm.kwargs}, {'utf-8'})
+
+    def test_a_hotspot_profile_made_during_the_scan_is_caught(self):
+        self.nm.cached = []
+
+        def hook(line):
+            if '--rescan yes' in line:
+                self.nm.seed(self.run / 'SENTRYUSB_AP.nmconnection', '0b1c2d3e-0000-4000-8000-00000000c009',
+                             'SentryUSB-1234', 'hotspot-key', mode='ap')
+                self.nm.active['ap0'] = '0b1c2d3e-0000-4000-8000-00000000c009'
+        self.nm.on_run = hook
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_AWAY)
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+
+    def test_old_copies_whose_files_went_are_dropped_when_another_stays(self):
+        old = []
+        for i, name in enumerate(('Phone Hotspot.nmconnection', 'Phone Hotspot-1.nmconnection')):
+            f = self.etc / name
+            f.write_text(ble.nm_wifi_keyfile(f'0b1c2d3e-0000-4000-8000-00000000b00{i}', 'Phone Hotspot', 'old-pass',
+                                             'wpa-psk', 0, True))
+            self.nm.load(str(f))
+            old.append(f)
+        self.fail_remove = lambda path: path == str(old[1])
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'Joined and saved; an older saved copy of Phone Hotspot could not be removed')
+        self.assertFalse(old[0].exists())
+        self.assertNotIn('0b1c2d3e-0000-4000-8000-00000000b000', self.nm.profiles())
+        self.assertIn('0b1c2d3e-0000-4000-8000-00000000b001', self.nm.profiles())
+
+    def test_the_hotspot_or_a_stop_right_before_the_try_ends_it_with_the_radio_untouched(self):
+        hotspot = self.nm.seed(self.run / 'SENTRYUSB_AP.nmconnection', '0b1c2d3e-0000-4000-8000-00000000c003',
+                               'SentryUSB-1234', 'hotspot-key', mode='ap')
+        for what, error in (('hotspot', ble.WIFI_AWAY), ('stop', ble.WIFI_STOPPING)):
+            with self.subTest(what=what):
+                ble._wifi_stopping, self.nm.active = False, {'wlan0': HOME_ID}
+                self.nm.calls.clear()
+
+                def hook(line, what=what):
+                    if line.startswith('nmcli connection load') and str(self.run) in line and 'ap0' not in self.nm.active:
+                        if what == 'hotspot':
+                            self.nm.active['ap0'] = hotspot
+                        else:
+                            ble._wifi_stopping = True
+                self.nm.on_run = hook
+                self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], error)
+                self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+                self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+                self.assertEqual(self.nm.active.get('wlan0'), HOME_ID)
+
+    def test_no_join_when_networkmanager_cannot_say_whether_the_hotspot_is_up(self):
+        self.nm.failing.add('nmcli -t -f UUID,TYPE connection show --active')
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'],
+                         'NetworkManager could not list its profiles')
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c or 'load' in c])
+
+    def test_the_hotspot_check_asks_only_about_wifi_profiles(self):
+        self.nm.seed(self.run / 'eth0.nmconnection', '0b1c2d3e-0000-4000-8000-00000000e001', '', kind='802-3-ethernet')
+        self.nm.active['eth0'] = '0b1c2d3e-0000-4000-8000-00000000e001'
+        self.assertTrue(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['connected'])
+        self.assertFalse([c for c in self.nm.calls if '802-11-wireless.mode' in c and c.endswith('e001')])
+
+    def test_a_hostname_that_fails_keeps_the_older_copy_note(self):
+        old = self.etc / 'Phone Hotspot.nmconnection'
+        old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'Phone Hotspot', 'old-pass',
+                                           'wpa-psk', 0, True))
+        self.nm.load(str(old))
+        self.fail_remove = lambda path: path == str(old)
+        run = self.nm.run
+        self.nm.run = lambda cmd, timeout=10, **kw: (subprocess.CompletedProcess(cmd, 1, '', 'busy')
+                                                     if cmd[0] == 'hostnamectl' else run(cmd, timeout, **kw))
+        ble._run = self.nm.run
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass', 'sentryusb-car')
+        self.assertEqual(result['error'], 'Joined and saved; an older saved copy of Phone Hotspot could not be removed; '
+                                          'Joined, but the hostname could not be set (exit 1)')
+
+    def test_old_copies_are_checked_with_one_listing(self):
+        for i in range(3):
+            f = self.etc / f'Phone Hotspot-{i}.nmconnection'
+            f.write_text(ble.nm_wifi_keyfile(f'0b1c2d3e-0000-4000-8000-00000000b00{i}', 'Phone Hotspot', 'old-pass',
+                                             'wpa-psk', 0, True))
+            self.nm.load(str(f))
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], '')
+        self.assertEqual(sum(c == 'nmcli -t -f UUID connection show' for c in self.nm.calls), 1)
+
+    def test_the_radio_is_used_only_with_time_for_the_try_and_its_undo(self):
+        def hook(line):
+            # Slow but answering: each call inside its timeout
+            if line.startswith('nmcli connection load') and str(self.run) in line:
+                self.nm.slow = 9
+            if ' up ' in line:
+                self.nm.slow = 0
+        self.nm.on_run = hook
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'NetworkManager is answering too slowly; try again')
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+        # Slow up to the try, but with time for it: it runs, takes its whole wait and fails, and the undo still has
+        # its whole window before the deadline
+        self.nm.slow, loads, ups = 0, [], []
+
+        def slow_then_timed(line):
+            if line.startswith('nmcli connection load') and str(self.run) in line:
+                loads.append(self.clock.now)
+                if len(loads) == 1:
+                    self.nm.slow = 1
+            if 'connection up uuid' in line:
+                self.nm.slow = 0
+                ups.append(line)
+                if HOME_ID not in line:
+                    self.clock.now += ble.NM_JOIN_WAIT_S
+        self.nm.on_run = slow_then_timed
+        result = ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')
+        self.assertEqual(result['error'], 'Could not join Phone Hotspot; check the password')
+        deadline = loads[0] + ble.WIFI_STOP_WAIT_S - ble.NM_STOP_MARGIN_S
+        self.assertGreaterEqual(deadline - loads[1], ble.NM_BACK_WAIT_S + ble.NM_UNDO_S)
+        self.assertLessEqual(self.clock.now - loads[0], ble.WIFI_STOP_WAIT_S)
+        self.assertEqual(sum(HOME_ID in line for line in ups), 1)
+
+    def test_a_try_is_started_only_with_time_left_to_save_it(self):
+        # Slow up to the try: a try started then and working only at the end of its wait would have no time left for
+        # the address and the save, and a join that works would be taken back
+        def hook(line):
+            if line.startswith('nmcli connection load') and str(self.run) in line:
+                self.nm.slow = 3.2
+        self.nm.on_run = hook
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'],
+                         'NetworkManager is answering too slowly; try again')
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+        # Started with that time left, a try that works only at the end of its wait is saved
+        self.nm.slow, self.nm.calls[:] = 0, []
+
+        def late(line):
+            if 'connection up uuid' in line:
+                self.clock.now += ble.NM_JOIN_WAIT_S
+        self.nm.on_run = late
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result, {'connected': True, 'ip': '192.0.2.40', 'error': ''})
+        self.assertEqual(self.saved_profile()[1]['ssid'], 'Phone Hotspot')
+
+    def test_a_stop_once_the_save_has_begun_lets_it_finish(self):
+        real = ble._replace_file
+
+        def replace(path, data, mode, uid=None, gid=None):
+            if os.path.dirname(path) == str(self.etc):
+                ble._wifi_stopping = True
+            return real(path, data, mode, uid, gid)
+        ble._replace_file = replace
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result, {'connected': True, 'ip': '192.0.2.40', 'error': ''})
+        self.assertEqual(self.saved_profile()[1]['ssid'], 'Phone Hotspot')
+
+    def test_the_wait_for_an_address_keeps_to_its_window(self):
+        # A look that turns slow near the end of the window ends with it
+        self.nm.no_lease.add('Phone Hotspot')
+        looks, ends = [], []
+
+        def hook(line):
+            if 'connection up uuid' in line and HOME_ID not in line:
+                looks.append('up')
+            elif looks and 'nmcli -t -f UUID,DEVICE,STATE connection show --active' in line and not ends:
+                looks.append(self.clock.now)
+                if len(looks) == 11:
+                    self.nm.slow = 9
+            elif 'connection load' in line and looks and not ends:
+                self.nm.slow = 0
+                ends.append(self.clock.now)
+        self.nm.on_run = hook
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'Phone Hotspot gave the board no address in time')
+        self.assertGreaterEqual(len(looks), 11)
+        self.assertLessEqual(ends[0] - looks[1], ble.NM_ADDRESS_WAIT_S + 0.5)
+
+    def test_a_hidden_network_stays_hidden(self):
+        old = self.etc / 'preconfigured.nmconnection'
+        old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'Phone Hotspot', 'old-pass',
+                                           'wpa-psk', 0, True, True))
+        self.nm.load(str(old))
+        self.assertTrue(self.nm.profiles()['0b1c2d3e-0000-4000-8000-00000000b002']['hidden'])
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], '')
+        path, p = self.saved_profile()
+        self.assertTrue(p['hidden'])
+        self.assertTrue(self.nm.loaded[str(self.run / path.name)]['hidden'])
+        # netplan's hidden copy, which stays, makes the new one hidden too; a network saved without it does not
+        self.nm.seed(self.run / 'netplan-wlan0-ExampleHome.nmconnection', HOME_ID, 'ExampleHome', 'home-passphrase',
+                     hidden=True)
+        self.assertTrue(ble.configure_wifi('ExampleHome', 'home-passphrase')['connected'])
+        self.assertTrue(next(read_keyfile(self.etc / f) for f in self.ours(self.etc)
+                             if read_keyfile(self.etc / f)['ssid'] == 'ExampleHome')['hidden'])
+        self.nm.cells.append(('Open Cafe', '--', 'wlan0', '50'))
+        self.nm.passwords['Open Cafe'] = ''
+        self.assertTrue(ble.configure_wifi('Open Cafe', '')['connected'])
+        self.assertFalse(next(read_keyfile(self.etc / f) for f in self.ours(self.etc)
+                              if read_keyfile(self.etc / f)['ssid'] == 'Open Cafe')['hidden'])
+
+    def test_a_relock_that_failed_is_tried_again_after_a_join_and_at_a_stop(self):
+        calls = []
+        ble.recover_wifi_attempt = lambda: calls.append('recovery')
+        self.assertTrue(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['connected'])
+        self.assertEqual(calls, ['recovery'])
+        Path(ble.ROOTFS_STATE).write_text('root=ro\nboot=\n')
+        restored = []
+        real = ble.restore_read_only
+        self.addCleanup(setattr, ble, 'restore_read_only', real)
+        ble.restore_read_only = lambda: restored.append(True)
+        ble.stop_wifi()
+        self.assertEqual(restored, [True])
+
+    def test_names_with_unicode_line_breaks_and_only_spaces(self):
+        for name in ('Line\u2028Break', 'Next\x85Line', '   '):
+            with self.subTest(name=name):
+                self.nm.cells.append((name, 'WPA2', 'wlan0', '50'))
+                self.nm.passwords[name] = 'other-pass'
+                self.assertTrue(ble.configure_wifi(name, 'other-pass')['connected'])
+
+    def test_a_network_that_gives_no_address_is_taken_back(self):
+        self.nm.no_lease.add('Phone Hotspot')
+        self.nm.lease = '192.0.2.41'
+        start = self.clock.now
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result, {'connected': False, 'ip': '', 'error': 'Phone Hotspot gave the board no address in '
+                                                                         'time'})
+        self.assertGreaterEqual(self.clock.now - start, ble.NM_ADDRESS_WAIT_S)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+        self.nm.no_lease.clear()
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['ip'], '192.0.2.41')
+
+    def test_an_old_profile_for_the_network_goes_only_once_the_new_one_works(self):
+        old = self.etc / 'Phone Hotspot.nmconnection'
+        old.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000b002', 'Phone Hotspot', 'old-pass',
+                                           'wpa-psk', 0, True))
+        os.chmod(old, 0o600)
+        self.nm.load(str(old))
+        self.assertFalse(ble.configure_wifi('Phone Hotspot', 'wrong-passphrase')['connected'])
+        self.assertTrue(old.exists())
+        self.assertIn('0b1c2d3e-0000-4000-8000-00000000b002', self.nm.profiles())
+        self.events.clear()
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertTrue(result['connected'], result)
+        self.assertFalse(old.exists())
+        self.assertNotIn('0b1c2d3e-0000-4000-8000-00000000b002', self.nm.profiles())
+        self.assertIn(('remove', str(self.etc), True), self.events)
+        path, p = self.saved_profile()
+        self.assertEqual(p['priority'], 0)
+
+    def test_netplans_profile_for_the_network_stays_and_the_new_one_outranks_it(self):
+        result = ble.configure_wifi('ExampleHome', 'home-passphrase')
+        self.assertTrue(result['connected'], result)
+        path, p = self.saved_profile()
+        self.assertEqual(p['priority'], 1)
+        self.assertIn(HOME_ID, self.nm.profiles())
+        self.assertEqual(self.nm.active, {'wlan0': p['uuid']})
+
+    def test_the_new_one_outranks_netplans_highest_up_to_the_limit(self):
+        for priority, want in ((5, 6), (-3, -2), (-1, 0), (998, 999), (999, 999)):
+            with self.subTest(priority=priority):
+                for f in self.ours(self.etc):
+                    os.remove(self.etc / f)
+                    self.nm.load(str(self.etc / f))
+                self.nm.seed(self.run / 'netplan-wlan0-ExampleHome.nmconnection', HOME_ID, 'ExampleHome',
+                             'home-passphrase', priority=priority)
+                self.assertTrue(ble.configure_wifi('ExampleHome', 'home-passphrase')['connected'])
+                self.assertEqual(self.saved_profile()[1]['priority'], want)
+
+    def test_a_network_out_of_range_changes_nothing(self):
+        result = ble.configure_wifi('Elsewhere', 'passphrase')
+        self.assertEqual(result['error'], "No network with SSID 'Elsewhere' found.")
+        self.assertIn('nmcli -t -f SSID,SECURITY,DEVICE,SIGNAL device wifi list --rescan no', self.nm.calls)
+        self.assertIn('nmcli -t -f SSID,SECURITY,DEVICE,SIGNAL device wifi list --rescan yes', self.nm.calls)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_a_board_that_lists_only_its_own_network_scans_again(self):
+        self.nm.cached = [('ExampleHome', 'WPA2', 'wlan0', '80')]
+        self.assertTrue(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['connected'])
+        self.assertIn('nmcli -t -f SSID,SECURITY,DEVICE,SIGNAL device wifi list --rescan yes', self.nm.calls)
+
+    def test_how_each_kind_of_network_is_joined(self):
+        self.nm.cells += [('Open Cafe', '', 'wlan0', '50'), ('Cafe Two', '--', 'wlan0', '50'),
+                          ('New Router', 'WPA3', 'wlan0', '50'), ('Enhanced Open', 'OWE', 'wlan0', '50'),
+                          ('Old Router', 'WPA1', 'wlan0', '50')]
+        self.nm.passwords.update({'Open Cafe': '', 'Cafe Two': '', 'New Router': 'router-pass',
+                                  'Enhanced Open': '', 'Old Router': 'router-pass'})
+        for ssid, password, key_mgmt, psk in (('Open Cafe', '', None, None), ('Cafe Two', 'typed-anyway', None, None),
+                                              ('New Router', 'router-pass', 'sae', 'router-pass'),
+                                              ('Enhanced Open', '', 'owe', None),
+                                              ('Old Router', 'router-pass', 'wpa-psk', 'router-pass'),
+                                              ('Phone Hotspot', 'hotspot-pass', 'wpa-psk', 'hotspot-pass')):
+            with self.subTest(ssid=ssid):
+                result = ble.configure_wifi(ssid, password)
+                self.assertTrue(result['connected'], result)
+                p = next(read_keyfile(self.etc / f) for f in self.ours(self.etc)
+                         if read_keyfile(self.etc / f)['ssid'] == ssid)
+                self.assertEqual((p['key_mgmt'], p['psk']), (key_mgmt, psk))
+
+    def test_networks_bluetooth_setup_cannot_join_are_refused_before_anything_changes(self):
+        self.nm.cells += [('Office', 'WPA2 802.1X', 'wlan0', '50'), ('Old Office', 'WEP', 'wlan0', '50')]
+        for ssid, password, error in (
+                ('Office', 'passphrase', 'Bluetooth setup cannot join Office: it needs WEP or a sign-in with a user '
+                                         'name'),
+                ('Old Office', 'passphrase', 'Bluetooth setup cannot join Old Office: it needs WEP or a sign-in with '
+                                             'a user name'),
+                ('Phone Hotspot', '', 'Phone Hotspot needs a password')):
+            with self.subTest(ssid=ssid):
+                self.assertEqual(ble.configure_wifi(ssid, password)['error'], error)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+
+    def test_away_mode_keeps_the_radio(self):
+        # Before any scan, a rescan included
+        self.nm.cached = []
+        self.nm.seed(self.run / 'SENTRYUSB_AP.nmconnection', '0b1c2d3e-0000-4000-8000-00000000c003', 'SentryUSB-1234',
+                     'hotspot-key', mode='ap')
+        self.nm.active['ap0'] = '0b1c2d3e-0000-4000-8000-00000000c003'
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_AWAY)
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertFalse([c for c in self.nm.calls if 'device wifi' in c])
+
+    def test_one_join_at_a_time_and_none_once_a_stop_began(self):
+        with ble._wifi_join_lock:
+            self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'],
+                             'Another Wi-Fi change is in progress')
+        ble._wifi_stopping = True
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass')['error'], ble.WIFI_STOPPING)
+        self.assertEqual(self.nm.calls, [])
+
+    def test_a_save_that_fails_is_taken_back(self):
+        self.fail_write = lambda path: os.path.dirname(path) == str(self.etc)
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'Phone Hotspot could not be saved on this board: Read-only file system')
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertEqual(set(self.nm.profiles()), {HOME_ID})
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_a_profile_networkmanager_does_not_take_is_removed(self):
+        self.nm.take = lambda path: not path.startswith(str(self.run))
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'NetworkManager did not take the network')
+        self.assertFalse([c for c in self.nm.calls if ' up ' in c])
+        self.assertEqual(self.ours(self.run), [])
+
+    def test_a_saved_copy_networkmanager_does_not_take_is_taken_back(self):
+        self.nm.take = lambda path: not path.startswith(str(self.etc))
+        result = ble.configure_wifi('Phone Hotspot', 'hotspot-pass')
+        self.assertEqual(result['error'], 'NetworkManager did not take the saved network')
+        self.assertEqual((self.ours(self.etc), self.ours(self.run)), ([], []))
+        self.assertIn(('remove', str(self.etc), True), self.events)
+        self.assertEqual(set(self.nm.profiles()), {HOME_ID})
+        self.assertEqual(self.nm.active, {'wlan0': HOME_ID})
+
+    def test_the_hostname_is_set_only_after_a_join(self):
+        self.assertFalse(ble.configure_wifi('Phone Hotspot', 'wrong-passphrase', 'sentryusb-car')['connected'])
+        self.assertEqual(self.nm.hostnames, [])
+        self.events.clear()
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass', 'sentryusb-car')['error'], '')
+        self.assertEqual(self.nm.hostnames, ['sentryusb-car'])
+        at = self.events.index(('run', 'hostnamectl set-hostname -- sentryusb-car'))
+        self.assertEqual(self.events[at - 1], ('rw',))
+        self.assertGreater(at, self.events.index(('write', str(self.etc), True)))
+        self.missing = {'hostnamectl'}
+        self.assertEqual(ble.configure_wifi('Phone Hotspot', 'hotspot-pass', 'other')['error'],
+                         'Missing on this board: hostnamectl')
+
+    def test_any_name_and_password_read_back_as_they_were(self):
+        for ssid in (' Café; x:y\\z #1 ', '\tTab', 'a\\b', '123', '1;2;', 'trailing  ', '#hash', '[Section]',
+                     'é' * 16, '  '):
+            for password in ('pass word\\ x ', ' leading', '\\\\\\', 'semi;colon#'):
+                with self.subTest(ssid=ssid, password=password):
+                    path = self.dir / 'probe.nmconnection'
+                    path.write_text(ble.nm_wifi_keyfile('0b1c2d3e-0000-4000-8000-00000000d004', ssid, password,
+                                                        'wpa-psk', 0, True), encoding='utf-8')
+                    p = read_keyfile(path)
+                    self.assertEqual((p['ssid'], p['id'], p['psk']), (ssid, ssid, password))
+        for text, written in ((' a', '\\sa'), ('a b', 'a b'), ('  x ', '\\s\\sx '), ('\tx', '\\tx'),
+                              ('a\\b', 'a\\\\b'), ('\\ x', '\\\\ x'), (' \t', '\\s\\t')):
+            self.assertEqual(ble.keyfile_string(text), written)
+
+    def test_nmcli_fields(self):
+        self.assertEqual(ble.nmcli_fields('a\\:b:c\\\\:d'), ['a:b', 'c\\', 'd'])
+        self.assertEqual(ble.nmcli_fields(''), [''])
+        self.assertEqual(ble.nmcli_fields('::'), ['', '', ''])
+
+    def test_the_scan_keeps_names_as_they_are(self):
+        envs, encodings = [], []
+
+        class Scan:
+            DEVNULL = subprocess.DEVNULL
+
+            def run(self, cmd, **kwargs):
+                envs.append((cmd[0], kwargs.get('env')))
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            def check_output(self, cmd, **kwargs):
+                envs.append((cmd[0], kwargs.get('env')))
+                encodings.append(kwargs.get('encoding'))
+                return ' Caf\\\\é\\: 2G :70:WPA2\nPlain:50:--\n:40:WPA2\nPlain:20:--\nLine\u2028Break:30:WPA2\n   :10:--\n'
+        ble.subprocess = Scan()
+        self.assertEqual(ble.scan_wifi_networks(), [{'ssid': ' Caf\\é: 2G ', 'signal': 70, 'encrypted': True},
+                                                    {'ssid': 'Plain', 'signal': 50, 'encrypted': False},
+                                                    {'ssid': 'Line\u2028Break', 'signal': 30, 'encrypted': True},
+                                                    {'ssid': '   ', 'signal': 10, 'encrypted': False}])
+        # The same environment as the join's, so a name reads the same in both
+        self.assertEqual([e['LC_ALL'] for tool, e in envs if tool == 'nmcli'], ['C.UTF-8', 'C.UTF-8'])
+        self.assertEqual(encodings, ['utf-8'])
+
 
 
 if __name__ == '__main__':
