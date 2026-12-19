@@ -2746,6 +2746,9 @@ function set_time () {
       local -r clocktime_end=$(date +%s.%N)
       # The wall-clock change minus the time that really passed is the
       # step itself. A slow answer points at the network, not the clock.
+      # Tells the server the clock is right since this start (/run is
+      # cleared at every start); the holiday theme schedule waits for it.
+      date +%s > /run/sentryusb_time_checked 2>/dev/null || true
       log "$(awk "BEGIN {printf \"Clock corrected by %.2f seconds (the time server took %.1f seconds to answer)\", ($clocktime_end-$clocktime_start)-($uptime_end-$uptime_start), $uptime_end-$uptime_start}")"
       return
     fi

@@ -66,7 +66,7 @@ test("the metadata table says how each setting is saved and what changing it cos
   const prefs = [
     "storage_auto_repair", "storage_auto_force_repair", "keep_awake_webui_mode", "community_wraps_enabled",
     "community_chimes_enabled", "auto_install_stable_updates", "auto_update_check", "update_channel", "analytics_opt_in",
-    "backup_location", "notify_archive_start", "notify_music_sync",
+    "backup_location", "notify_archive_start", "notify_music_sync", "holiday_theme", "new_year_theme",
   ]
   assert.equal(Object.keys(SETTINGS_META).filter((key) => key.startsWith("notify_")).length, 11)
   assert.equal(SETTINGS_META.notify_rtc_battery.label, "Clock battery low")

@@ -38,6 +38,7 @@ impl axum::extract::FromRef<AppState> for sentryusb_ws::Hub {
 pub fn build_router(state: AppState) -> Router {
     crate::status::start_network_sampler(state.net_sampler.clone());
     crate::live_status::spawn(state.clone());
+    crate::holiday_schedule::spawn(state.drives.store.clone());
     crate::update_file::spawn_housekeeping();
     let api = Router::new()
         // Status & config

@@ -13,7 +13,7 @@ Settings is split into nine areas. Each area shows a one-line summary of how it'
 | **Network & Remote Access** | Wi-Fi and Ethernet status, the Pi's hostname, the WiFi hotspot, Away Mode, Travel Mode and Sentry Cloud |
 | **Notifications** | Where notifications go and which events you hear about |
 | **Integrations** | Home Assistant, and community wraps and lock chimes |
-| **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the holiday theme in December |
+| **Display & Units** | The measurement system, temperature, distance and tire pressure units, tire pressure ranges, the time zone, and the Christmas and New Year themes |
 | **Updates** | The installed version, checking for updates, automatic updates, and installing an update from a file |
 | **Security & Privacy** | The web login, device counting, and the list of data Sentry USB sends |
 | **System & Maintenance** | The Pi's status, health check, speed test, USB connect and disconnect, restart, the clock battery, backup and restore |
@@ -94,11 +94,15 @@ Travel Mode is for a Pi that stays online while you drive, for example through a
 
 **Travel Mode** is a switch under **Network & Remote Access → Away Mode**, with **How often to take snapshots** and **Retry quickly after failures**. They take effect at once. They can't be changed while an archive is running.
 
-## Units and the holiday theme
+## Units and the holiday themes
 
 **Display & Units → Measurement system** sets temperature, distance and tire pressure together: **Metric** or **Imperial**. You can still set each one on its own below it. The Pi's own temperatures have a separate unit, **Pi temperatures**, under **Advanced**.
 
-**Holiday theme** (under **Appearance**) shows from December 1 to January 1. It's on unless you turn it off.
+**Christmas theme** and **New Year theme** are under **Appearance**. Only one shows at a time: turning one on turns the other off. A theme you turn on shows whatever the date, so you can have Christmas in July.
+
+They also follow the seasons by themselves. Christmas comes on December 1 and goes off December 26; New Year comes on January 1 and goes off January 3. The Pi only does this once its clock has been checked with a time server, so a Pi that starts with the wrong date doesn't switch early. Each year's theme comes on by itself even if you turned last year's off, and turning a theme off lasts for the rest of that season.
+
+To see a theme outside its season, open the web UI with `?holiday=christmas` or `?holiday=new-year` at the end of the address.
 
 ## The clock battery
 

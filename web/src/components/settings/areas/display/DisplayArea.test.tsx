@@ -78,7 +78,7 @@ test("the area stages a unit for the bar to save and lists every row for search"
   }
 })
 
-test("the holiday theme switch shows only in the holiday window, on by default, and saves as a preference", async () => {
+test("the Christmas and New Year switches show all year, read on in their season, and save as preferences", async () => {
   const win = new Window({ url: "http://localhost/settings" })
   const values = { window: win, document: win.document, navigator: win.navigator, Element: win.Element, HTMLElement: win.HTMLElement, CustomEvent: win.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true }
   const descriptors = Object.keys(values).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
@@ -106,21 +106,31 @@ test("the holiday theme switch shows only in the holiday window, on by default, 
     await settle()
     return { container, root }
   }
-  const holidaySwitch = (container: HTMLElement) => container.querySelector<HTMLInputElement>('input[aria-label="Holiday theme"]')
+  const themeSwitch = (container: HTMLElement, label: string) => container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)
   try {
     const july = await draw(new Date(2026, 6, 4))
-    assert.equal(holidaySwitch(july.container), null)
+    assert.equal(themeSwitch(july.container, "Christmas theme")!.checked, false, "shown all year, off out of season")
+    assert.equal(themeSwitch(july.container, "New Year theme")!.checked, false)
     await act(async () => july.root.unmount())
 
     const december = await draw(new Date(2026, 11, 1))
-    const toggle = holidaySwitch(december.container)
+    const toggle = themeSwitch(december.container, "Christmas theme")
     assert.ok(toggle)
-    assert.equal(toggle.checked, true, "on by default")
-    await act(async () => toggle.click())
+    assert.equal(toggle.checked, true, "on in its season with no choice made")
+    assert.equal(themeSwitch(december.container, "New Year theme")!.checked, false)
+    // Only one theme shows at a time: New Year on turns Christmas off.
+    await act(async () => themeSwitch(december.container, "New Year theme")!.click())
     await settle()
-    assert.deepEqual(prefWrites, [{ key: "holiday_theme", value: "disabled" }])
-    assert.equal(holidaySwitch(december.container)!.checked, false)
-    assert.equal(changed, 1, "the theme hears about the change")
+    assert.deepEqual(prefWrites, [{ key: "new_year_theme", value: "enabled" }, { key: "holiday_theme", value: "disabled" }])
+    assert.equal(themeSwitch(december.container, "Christmas theme")!.checked, false)
+    assert.equal(themeSwitch(december.container, "New Year theme")!.checked, true)
+    assert.ok(changed >= 1, "the theme hears about the change")
+    // Turning one off leaves the other as it is.
+    await act(async () => themeSwitch(december.container, "New Year theme")!.click())
+    await settle()
+    assert.deepEqual(prefWrites.at(-1), { key: "new_year_theme", value: "disabled" })
+    assert.equal(prefWrites.length, 3)
+    assert.equal(toggle.checked, false)
     await act(async () => december.root.unmount())
   } finally {
     resetConfigDraftForTests()

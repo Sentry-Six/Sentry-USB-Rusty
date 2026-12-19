@@ -1,5 +1,5 @@
 import { useSyncExternalStore, type ChangeEvent, type KeyboardEvent } from "react"
-import { HOLIDAY_THEME_EVENT, HOLIDAY_THEME_PREF } from "@/lib/holiday"
+import { HOLIDAY_THEME_EVENT, THEME_PREFS } from "@/lib/holiday"
 import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
 import { requiredByProvider } from "@/lib/setup/notificationFields"
@@ -360,7 +360,7 @@ function savePref(key: string, value: PrefValue): Promise<boolean> {
       preferencesChanged()
       // The sidebar shows or hides Community from these two.
       if (key.startsWith("community_")) window.dispatchEvent(new CustomEvent("community-prefs-changed"))
-      if (key === HOLIDAY_THEME_PREF) window.dispatchEvent(new CustomEvent(HOLIDAY_THEME_EVENT))
+      if (Object.values(THEME_PREFS).includes(key)) window.dispatchEvent(new CustomEvent(HOLIDAY_THEME_EVENT))
       return true
     } catch {
       if (state.prefs[key] === value) {

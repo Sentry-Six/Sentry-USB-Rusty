@@ -5,7 +5,7 @@ import { TIME_ZONES } from "@/components/settings/areas/display/timeZones"
 import { resolvedUnits, unitUpdates, type UnitKey } from "@/components/settings/areas/display/units"
 import { RowSegmented } from "@/components/settings/rows/RowControls"
 import { SelectMenu } from "@/components/ui/SelectMenu"
-import { HOLIDAY_THEME_PREF, holidayClock, holidayPrefOn, inHolidayWindow } from "@/lib/holiday"
+import { THEME_PREFS, holidayClock, themeOn, type HolidaySeason } from "@/lib/holiday"
 import { useConfigDraft, usePref, useSetting } from "@/lib/settings/configDraft"
 import { useUnits } from "@/lib/units"
 
@@ -29,11 +29,10 @@ export default function DisplayArea() {
       <SettingsGroup title="Region">
         <TimeZoneRow />
       </SettingsGroup>
-      {inHolidayWindow(holidayClock.now()) && (
-        <SettingsGroup title="Appearance">
-          <HolidayThemeRow />
-        </SettingsGroup>
-      )}
+      <SettingsGroup title="Appearance">
+        <HolidayThemeRow theme="christmas" label="Christmas theme" />
+        <HolidayThemeRow theme="new_year" label="New Year theme" />
+      </SettingsGroup>
       <AdvancedGroup>
         <UnitRow {...PI_TEMPERATURE} />
       </AdvancedGroup>
@@ -113,13 +112,23 @@ function TimeZoneRow() {
   )
 }
 
-/** Shown only from December 1 to January 1, when the theme can show. */
-function HolidayThemeRow() {
-  const pref = usePref(HOLIDAY_THEME_PREF)
+/**
+ * A theme's switch. With no choice made it reads on in the theme's season;
+ * the Pi moves it with the season, and the owner can turn it on any time.
+ * Only one theme shows at a time, so turning one on turns the other off.
+ */
+function HolidayThemeRow({ theme, label }: { theme: HolidaySeason; label: string }) {
+  const other: HolidaySeason = theme === "christmas" ? "new_year" : "christmas"
+  const pref = usePref(THEME_PREFS[theme])
+  const otherPref = usePref(THEME_PREFS[other])
+  const now = holidayClock.now()
   return (
-    <SettingRow settingKey={HOLIDAY_THEME_PREF} label="Holiday theme">
-      <RowSwitch label="Holiday theme" checked={holidayPrefOn(pref.value)} disabled={!pref.ready}
-        onChange={(next) => void pref.set(next ? "enabled" : "disabled")} />
+    <SettingRow settingKey={THEME_PREFS[theme]} label={label}>
+      <RowSwitch label={label} checked={themeOn(theme, pref.value, now)} disabled={!pref.ready || !otherPref.ready}
+        onChange={(next) => {
+          void pref.set(next ? "enabled" : "disabled")
+          if (next && themeOn(other, otherPref.value, now)) void otherPref.set("disabled")
+        }} />
     </SettingRow>
   )
 }

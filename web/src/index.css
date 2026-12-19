@@ -302,6 +302,66 @@ html[data-holiday] ::selection { background: rgb(185 28 28 / 0.6); color: #fff; 
 html[data-holiday] ::-webkit-scrollbar-thumb { background: rgb(153 27 27 / 0.45); }
 html[data-holiday] ::-webkit-scrollbar-thumb:hover { background: rgb(185 28 28 / 0.6); }
 
+/* ── New Year theme (components/layout/NewYear.tsx) ──────────────────
+   Gold glitter along the top edge of the page's cards, a gold star on the
+   active page, gold on a few decorative touches, the mirror ball, and the
+   greeting that fades in and out once. */
+html[data-new-year] main[data-holiday-cards] {
+  --holiday-snow:
+    radial-gradient(circle at 50% 0, rgb(251 191 36 / 0.55) 0 1px, transparent 1.6px) 0 0 / 11px 3px repeat-x,
+    radial-gradient(circle at 50% 0, rgb(226 232 240 / 0.45) 0 1px, transparent 1.6px) 5px 0 / 17px 3px repeat-x,
+    linear-gradient(90deg, transparent, rgb(251 191 36 / 0.35), transparent) 0 0 / 100% 1px no-repeat;
+}
+html[data-new-year] .glass-sidebar nav a[aria-current="page"] { position: relative; }
+html[data-new-year] .glass-sidebar nav a[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  filter: drop-shadow(0 0 3px #fbbf24);
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M10 0 L12.6 7 L20 7.6 L14.2 12.3 L16.2 19.5 L10 15.4 L3.8 19.5 L5.8 12.3 L0 7.6 L7.4 7 Z' fill='%23fbbf24'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+html[data-new-year] .holiday-brand-tile {
+  background: linear-gradient(160deg, #1e1b4b, #0b0f1c);
+  box-shadow: inset 0 0 0 1px rgb(251 191 36 / 0.65), 0 0 12px rgb(251 191 36 / 0.3);
+}
+html[data-new-year] .glass-card-hover:hover { border-color: rgb(251 191 36 / 0.4); }
+html[data-new-year] ::selection { background: rgb(180 83 9 / 0.6); color: #fff; }
+html[data-new-year] ::-webkit-scrollbar-thumb { background: rgb(180 83 9 / 0.45); }
+html[data-new-year] ::-webkit-scrollbar-thumb:hover { background: rgb(217 119 6 / 0.6); }
+.ny-mirror-ball {
+  background:
+    repeating-linear-gradient(0deg, rgb(15 23 42 / 0.35) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, rgb(15 23 42 / 0.35) 0 1px, transparent 1px 4px),
+    radial-gradient(circle at 35% 30%, #ffffff 0 10%, #e2e8f0 30%, #94a3b8 65%, #475569);
+}
+.ny-gold-text {
+  background: linear-gradient(100deg, #b45309 0%, #fde68a 30%, #fffbeb 45%, #fbbf24 60%, #b45309 100%) 0 0 / 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 18px rgb(251 191 36 / 0.45));
+  animation: ny-shine 2.6s ease-in-out infinite;
+}
+.ny-greeting { animation: ny-greeting 4.2s ease-in-out forwards; }
+@keyframes ny-shine {
+  0% { background-position: 100% 0; }
+  100% { background-position: 0 0; }
+}
+@keyframes ny-greeting {
+  0% { opacity: 0; transform: translateY(14px) scale(0.96); }
+  15% { opacity: 1; transform: none; }
+  75% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(-10px) scale(1.02); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ny-gold-text { animation: none; }
+}
+
 /* Headings use Inter (matching SentryCloud) */
 h1, h2, h3, h4, h5, h6 {
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;

@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { useHolidayRootMark, useHolidayTheme } from "@/lib/holiday"
+import { useHolidayRootMark, useHolidaySeason } from "@/lib/holiday"
+import { BrandNewYearHat, NewYearConfettiPile, NewYearOrnaments, NewYearScene, NewYearTinsel } from "@/components/layout/NewYear"
 import { cn } from "@/lib/utils"
 
 /**
- * The holiday theme, December 1 to January 1 unless switched off in
- * Settings: snow, stars and a snow drift behind the page; strings of lights,
+ * The Christmas theme, through December unless switched off in Settings
+ * (the Pi switches it off from December 26, see holiday.ts): snow, stars and a snow drift behind the page; strings of lights,
  * ornaments, a Santa hat and a snowy sidebar foot; red and gold touches and
  * a candy-cane mark on the active page (index.css). Nothing takes clicks or
  * sits over text, everything sits below dialogs and the developer
  * watermark, and nothing moves with reduced motion.
  */
 export function HolidayTheme() {
-  const on = useHolidayTheme()
-  useHolidayRootMark(on)
-  return on ? createPortal(<><Stars /><Snow /><WindowDrift /></>, document.body) : null
+  const season = useHolidaySeason()
+  useHolidayRootMark(season)
+  if (season === "christmas") return createPortal(<><Stars /><Snow /><WindowDrift /></>, document.body)
+  if (season === "new_year") return createPortal(<NewYearScene />, document.body)
+  return null
 }
 
 /** Behind everything on the page: under cards, dialogs and the watermark. */
@@ -243,8 +246,9 @@ function WindowDrift() {
 
 /** Snow resting at the foot of the sidebar. It takes its own room at the end of the column. */
 export function SidebarDrift() {
-  const on = useHolidayTheme()
-  if (!on) return null
+  const season = useHolidaySeason()
+  if (season === "new_year") return <NewYearConfettiPile />
+  if (season !== "christmas") return null
   return (
     <div aria-hidden="true" className="pointer-events-none relative h-5 shrink-0 overflow-hidden">
       <svg className="absolute inset-x-0 bottom-0 h-5 w-full" viewBox="0 0 224 20" preserveAspectRatio="none">
@@ -280,8 +284,9 @@ function useWidth<T extends HTMLElement>() {
  * parent, in the 16px above the parent's content, one bulb about every 22px.
  */
 export function HolidayLights({ className }: { className?: string }) {
-  const on = useHolidayTheme()
-  if (!on) return null
+  const season = useHolidaySeason()
+  if (season === "new_year") return <NewYearTinsel className={className} />
+  if (season !== "christmas") return null
   return <LightString className={className} />
 }
 
@@ -323,8 +328,9 @@ const ORNAMENTS = [
  * the right of the product name. Only for the full-width sidebar.
  */
 export function HolidayOrnaments() {
-  const on = useHolidayTheme()
-  if (!on) return null
+  const season = useHolidaySeason()
+  if (season === "new_year") return <NewYearOrnaments />
+  if (season !== "christmas") return null
   return (
     <div aria-hidden="true" data-holiday-ornaments="" className="pointer-events-none absolute right-0 top-0 h-12 w-14">
       {ORNAMENTS.map((o, i) => (
@@ -345,8 +351,9 @@ export function HolidayOrnaments() {
  * inside the mark's (relative) tile.
  */
 export function BrandHolidayHat() {
-  const on = useHolidayTheme()
-  if (!on) return null
+  const season = useHolidaySeason()
+  if (season === "new_year") return <BrandNewYearHat />
+  if (season !== "christmas") return null
   return (
     <>
       <svg aria-hidden="true" data-holiday-hat="" viewBox="0 0 30 22"

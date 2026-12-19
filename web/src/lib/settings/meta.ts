@@ -170,7 +170,8 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   PRESSURE_UNIT: live("display", "Tire pressure"),
   TIRE_PSI_BANDS: live("display", "Tire pressure ranges"),
   SYSTEM_TEMPERATURE_UNIT: live("display", "Pi temperatures"),
-  holiday_theme: pref("display", "Holiday theme"),
+  holiday_theme: pref("display", "Christmas theme"),
+  new_year_theme: pref("display", "New Year theme"),
   TIME_ZONE: setup("display", "Time zone", { values: { auto: "Detect automatically" } }),
 
   // ── Updates ──
