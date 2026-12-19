@@ -59,6 +59,12 @@ Anything else is uncharted — community help on [Discord](https://discord.gg/9Q
 
 Yes. Install the Sentry USB integration in Home Assistant and it reads the car's battery, charging, temperatures and tire pressures, plus the Pi's archive state and storage, straight from the Pi on your network. It can't see the car's location. You can also let it control charging, the climate and Sentry Mode; that is off until you turn it on. See [Home Assistant](Home-Assistant).
 
+## Where do the car's Tidal downloads go?
+
+The car saves them to the Dashcam drive, in a `TeslaMedia` folder next to `TeslaCam`, not to the Music drive. They use space on the Dashcam drive, so it holds less footage before the oldest clips are cleared.
+
+Sentry USB doesn't delete them and doesn't archive them. The Dashboard's storage bar shows them as their own slice, named after the service (Tidal). The files have coded names and play only in the car, so there's nothing to copy off. Remove them from the car's Downloads screen.
+
 ## What does Sentry Cloud see of my drives?
 
 Nothing readable. Each route is encrypted on the Pi before it leaves your network. The cloud only ever sees ciphertext. Decryption happens in your browser when you sign in to view a drive — there's no key on the server.

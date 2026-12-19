@@ -153,6 +153,10 @@ export interface ClipEntry {
 
 export interface StorageBreakdown {
   cam_size: number
+  /** The car's own downloads (Tidal) on the dashcam drive; older Pis leave it out. */
+  car_downloads_size?: number
+  /** The same space per service, named as the car's folders are ("Tidal"). */
+  car_downloads?: { name: string; size: number }[]
   music_size: number
   lightshow_size: number
   boombox_size: number

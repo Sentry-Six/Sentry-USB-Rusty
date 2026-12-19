@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use serde::Serialize;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -608,6 +609,12 @@ async fn compute_network_info() -> CachedNetwork {
 #[derive(Serialize)]
 struct StorageBreakdown {
     cam_size: i64,
+    /// Part of the dashcam drive that the car's own downloads (Tidal and
+    /// the like, in `TeslaMedia`) use. Counted out of `cam_size`.
+    car_downloads_size: i64,
+    /// The same space by service: one entry per folder in `TeslaMedia`,
+    /// named as the car names it ("Tidal"), largest first.
+    car_downloads: Vec<CarDownloads>,
     music_size: i64,
     lightshow_size: i64,
     boombox_size: i64,
@@ -615,6 +622,12 @@ struct StorageBreakdown {
     total_space: i64,
     free_space: i64,
     storage_health: ManagedStorageHealth,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct CarDownloads {
+    name: String,
+    size: i64,
 }
 
 pub async fn get_storage_breakdown(
@@ -627,8 +640,12 @@ pub async fn get_storage_breakdown(
         disk_usage("/backingfiles/boombox_disk.bin"),
     );
     let health = tokio::task::spawn_blocking(managed_storage_health).await.unwrap_or_else(|_| ManagedStorageHealth::unknown());
+    let by_service = tokio::task::spawn_blocking(car_downloads).await.unwrap_or_default();
+    let car_downloads = by_service.iter().map(|d| d.size).sum::<i64>().min(cam.max(0));
     let mut sb = StorageBreakdown {
-        cam_size: cam,
+        cam_size: cam - car_downloads,
+        car_downloads_size: car_downloads,
+        car_downloads: by_service,
         music_size: music,
         lightshow_size: lightshow,
         boombox_size: boombox,
@@ -639,7 +656,7 @@ pub async fn get_storage_breakdown(
     };
 
     // Reflink clones make `du` unsuitable; derive snapshot usage by subtraction.
-    let disk_images = sb.cam_size + sb.music_size + sb.lightshow_size + sb.boombox_size;
+    let disk_images = sb.cam_size + sb.car_downloads_size + sb.music_size + sb.lightshow_size + sb.boombox_size;
     let used = sb.total_space - sb.free_space;
     sb.snapshots_size = (used - disk_images).max(0);
 
@@ -1075,6 +1092,93 @@ fn iface_is_up(dev: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Snapshots of the dashcam drive, mounted on access by autofs.
+const SNAPSHOT_MOUNTS: &str = "/tmp/snapshots";
+const SNAPSHOT_DIRS: &str = "/backingfiles/snapshots";
+/// Where the car keeps what it downloads to the drive itself.
+const CAR_DOWNLOADS_DIR: &str = "TeslaMedia";
+
+/// The car's downloads on the dashcam drive, per service, read from the
+/// newest snapshot: the live drive belongs to the car and is never mounted
+/// here. A snapshot is at most one archive cycle old, which is close enough
+/// for a storage bar. Walked again only when a newer snapshot appears.
+fn car_downloads() -> Vec<CarDownloads> {
+    static CACHE: Mutex<Option<(String, Vec<CarDownloads>)>> = Mutex::new(None);
+    let Some(newest) = newest_snapshot_name(Path::new(SNAPSHOT_DIRS)) else { return Vec::new() };
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((name, list)) = cache.as_ref() {
+            if *name == newest {
+                return list.clone();
+            }
+        }
+    }
+    let list = downloads_by_service(&Path::new(SNAPSHOT_MOUNTS).join(&newest).join(CAR_DOWNLOADS_DIR));
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((newest, list.clone()));
+    }
+    list
+}
+
+/// One entry per folder in `dir` that holds anything, largest first; files
+/// loose in `dir` itself count as "Other".
+fn downloads_by_service(dir: &Path) -> Vec<CarDownloads> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut list = Vec::new();
+    let mut loose: i64 = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            let size = folder_size(&entry.path());
+            if size > 0 {
+                list.push(CarDownloads { name: entry.file_name().to_string_lossy().into_owned(), size });
+            }
+        } else if kind.is_file() {
+            use std::os::unix::fs::MetadataExt;
+            loose += entry.metadata().map(|m| m.blocks() as i64 * 512).unwrap_or(0);
+        }
+    }
+    if loose > 0 {
+        list.push(CarDownloads { name: "Other".into(), size: loose });
+    }
+    list.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    list
+}
+
+/// The newest committed snapshot directory (`snap-<number>` holding a `snap.bin`).
+fn newest_snapshot_name(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let n: u64 = name.strip_prefix("snap-")?.parse().ok()?;
+            e.path().join("snap.bin").is_file().then_some((n, name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
+/// Drive space the regular files under `dir` take, in whole allocation
+/// units: the car's downloads are thousands of small files, and the unused
+/// end of each unit is space the drive no longer has. 0 if `dir` doesn't exist.
+fn folder_size(dir: &Path) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                total += entry.metadata().map(|m| m.blocks() * 512).unwrap_or(0);
+            }
+        }
+    }
+    i64::try_from(total).unwrap_or(i64::MAX)
+}
+
 async fn disk_usage(path: &str) -> i64 {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1116,4 +1220,58 @@ pub async fn dashboard_snapshot(
             "drive_status": drive_status.1.0,
         })),
     )
+}
+
+#[cfg(test)]
+mod car_downloads_tests {
+    use super::*;
+
+    #[test]
+    fn each_service_folder_is_its_own_entry() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, len) in [("Tidal", 200_000usize), ("Spotify", 50_000)] {
+            std::fs::create_dir_all(dir.path().join(folder).join("album")).unwrap();
+            std::fs::write(dir.path().join(folder).join("album").join("track"), vec![1u8; len]).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("Empty")).unwrap();
+        std::fs::write(dir.path().join("index"), vec![1u8; 10]).unwrap();
+        let space = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().blocks() as i64 * 512;
+        let list = downloads_by_service(dir.path());
+        let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Tidal", "Spotify", "Other"]);
+        assert_eq!(list[0].size, space(dir.path().join("Tidal/album/track")));
+        assert_eq!(list[2].size, space(dir.path().join("index")));
+        assert!(downloads_by_service(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn the_newest_committed_snapshot_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, committed) in [("snap-000009", true), ("snap-000010", true), ("snap-000011", false), ("other", true)] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            if committed {
+                std::fs::write(dir.path().join(name).join("snap.bin"), b"").unwrap();
+            }
+        }
+        assert_eq!(newest_snapshot_name(dir.path()).as_deref(), Some("snap-000010"));
+        assert_eq!(newest_snapshot_name(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn folder_size_counts_drive_space_in_every_subfolder() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("Tidal").join("657b5d5a");
+        std::fs::create_dir_all(&album).unwrap();
+        let files = [album.join("a"), album.join("b"), dir.path().join("Tidal").join("c")];
+        for (file, len) in files.iter().zip([100_000usize, 500, 25]) {
+            std::fs::write(file, vec![1u8; len]).unwrap();
+        }
+        let on_disk: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().blocks() * 512).sum();
+        assert_eq!(folder_size(dir.path()), on_disk as i64);
+        // Whole allocation units, so never less than the bytes written.
+        assert!(on_disk >= 100_525);
+        assert_eq!(folder_size(&dir.path().join("missing")), 0);
+    }
 }

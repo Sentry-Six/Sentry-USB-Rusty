@@ -740,6 +740,9 @@ function NetworkTile({ status }: { status: PiStatus }) {
   )
 }
 
+/** The car's downloads, one slice per service (Tidal first today). */
+const DOWNLOAD_COLORS = ["#14b8a6", "#84cc16", "#f97316", "#e11d48"]
+
 function StorageTile({
   status,
   breakdown,
@@ -757,6 +760,11 @@ function StorageTile({
   const segments = breakdown
     ? [
         { label: "Dashcam", size: breakdown.cam_size, color: "#3b82f6" },
+        ...(breakdown.car_downloads ?? []).map((d, i) => ({
+          label: d.name,
+          size: d.size,
+          color: DOWNLOAD_COLORS[i % DOWNLOAD_COLORS.length],
+        })),
         { label: "Music", size: breakdown.music_size, color: "#a855f7" },
         { label: "Lightshow", size: breakdown.lightshow_size, color: "#f59e0b" },
         { label: "Boombox", size: breakdown.boombox_size, color: "#ec4899" },
