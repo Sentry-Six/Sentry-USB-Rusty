@@ -390,6 +390,7 @@ jobs:
           python3 test/ble-auth.test.py
           python3 test/avahi-service.test.py
           python3 test/ble-frames.test.py
+          python3 test/ble-wifi.test.py
           bash test/usb-startup.test.sh
           bash test/archiveloop-gadget-cycle-min.test.sh
           bash test/archiveloop-exfat-reclaim.test.sh
