@@ -104,6 +104,24 @@ export interface ArchiveCycle {
   cancelling: boolean
 }
 
+/** The drive-data download build (GET /api/drives/data/export-status). */
+export interface DriveExportStatus {
+  running: boolean
+  routes: number
+  total: number
+  routesDone: boolean
+  /** Orders this reply against "drive_export" events. */
+  boot: number
+  rev: number
+  attempt?: string
+  /** How the last build ended, for a page that missed its final event. */
+  lastPhase?: "complete" | "cancelled" | "error"
+  lastError?: string
+  lastAttempt?: string
+  /** Results of recent clicks, newest last: how each build ended, or "refused" for one turned away. */
+  outcomes?: { phase: "complete" | "cancelled" | "error" | "refused"; error?: string; attempt?: string }[]
+}
+
 export interface DriveStatus {
   running: boolean
   routes_count: number
@@ -341,6 +359,9 @@ export const api = {
   getStorageBreakdown: (signal?: AbortSignal) => request<StorageBreakdown>("/status/storage", { signal }),
   getDriveStats: (signal?: AbortSignal) => request<DriveStats>("/drives/stats", { signal }),
   getDriveStatus: (signal?: AbortSignal) => request<DriveStatus>("/drives/status", { signal }),
+  getDriveExportStatus: (signal?: AbortSignal) =>
+    // Always the live state, never a cached reply.
+    request<DriveExportStatus>("/drives/data/export-status", { signal, cache: "no-store" }),
   getFSDAnalytics: (period: string = "week") =>
     request<FSDAnalytics>(`/drives/fsd-analytics?period=${period}`),
   getSafetyAnalytics: (period: string = "month") =>

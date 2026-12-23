@@ -33,6 +33,11 @@ impl ArchiveWorkGuard {
     }
 }
 
+/// Whether an update holds the exclusive work slot (new background work is refused).
+pub fn update_active() -> bool {
+    BACKGROUND_WORK.load(Ordering::SeqCst) == UPDATE_EXCLUSIVE
+}
+
 /// Prevent a new processor/export/cloud sweep from starting during replacement.
 pub struct UpdateWorkGuard;
 impl UpdateWorkGuard {

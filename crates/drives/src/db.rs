@@ -407,6 +407,17 @@ impl DriveStore {
     /// and prime the row-count caches. Equivalent to Go `NewStore(p)
     /// + Load()`.
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_importing(path, IMPORT_SOURCE_CANDIDATES)
+    }
+
+    /// As [`open`](Self::open), but never imports a drive-data JSON: for tests
+    /// and tools whose database must not pick up (and rename) a device's real
+    /// backup from the import locations.
+    pub fn open_isolated(path: &str) -> Result<Self> {
+        Self::open_importing(path, &[])
+    }
+
+    fn open_importing(path: &str, import_candidates: &[&str]) -> Result<Self> {
         let path = if path.is_empty() {
             DEFAULT_DATA_PATH.to_string()
         } else {
@@ -455,7 +466,7 @@ impl DriveStore {
             route_overview_gen: AtomicU64::new(0),
         };
 
-        store.load_locked(IMPORT_SOURCE_CANDIDATES)?;
+        store.load_locked(import_candidates)?;
 
         info!("Drive store opened at {}", store.path);
         Ok(store)
@@ -1385,8 +1396,9 @@ impl DriveStore {
         Ok(())
     }
 
-    /// Full store snapshot — all routes + processed files + tags. Used
-    /// by `GET /api/drives/data/download`. Allocates the whole payload.
+    /// Full store snapshot: all routes + processed files + tags, the whole
+    /// payload in memory. The download streams from
+    /// `export_json_to_file_with_hooks` instead.
     pub fn get_data(&self) -> Result<StoreData> {
         let conn = self.conn.lock().unwrap();
 
@@ -2653,8 +2665,8 @@ impl DriveStore {
     /// Atomic via tmp + rename.
     ///
     /// Opens a fresh read-only connection rather than locking the shared
-    /// writer connection, so the 3+ minute mirror regeneration on a
-    /// well-used Pi doesn't block `/api/drives`, `/api/drives/routes`,
+    /// writer connection, so the mirror regeneration (seconds with buffered
+    /// writes; it took minutes unbuffered) doesn't block `/api/drives`, `/api/drives/routes`,
     /// or any other DB-touching endpoint. WAL mode (set in
     /// `apply_pragmas`) lets this reader stream a consistent snapshot
     /// concurrently with writes from the main connection. Falls back
@@ -2662,19 +2674,57 @@ impl DriveStore {
     /// connection, since you can't open a second handle to an
     /// in-memory DB.
     pub fn export_json_to_file(&self, path: &str) -> Result<()> {
+        self.export_json_to_file_with_hooks(path, crate::json_compat::ExportHooks::default())
+    }
+
+    /// As [`export_json_to_file`], with progress and cancel hooks. A write that
+    /// fails or is cancelled removes its partial `.tmp` file.
+    pub fn export_json_to_file_with_hooks(
+        &self,
+        path: &str,
+        hooks: crate::json_compat::ExportHooks<'_>,
+    ) -> Result<()> {
         if let Some(dir) = Path::new(path).parent() {
             if !dir.as_os_str().is_empty() && dir != Path::new("/") {
                 std::fs::create_dir_all(dir)?;
             }
         }
+        // Writers of the same file take turns (the NAS mirror has one fixed
+        // name); otherwise two would share the .tmp and one's cleanup could
+        // remove the other's.
+        let lock = export_path_lock(path);
+        let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.export_json_to_file_holding_lock(path, hooks)
+    }
+
+    /// The body of [`export_json_to_file_with_hooks`], for a caller that
+    /// already holds `export_path_lock(path)`.
+    fn export_json_to_file_holding_lock(
+        &self,
+        path: &str,
+        hooks: crate::json_compat::ExportHooks<'_>,
+    ) -> Result<()> {
+        if hooks.cancelled() {
+            return Err(crate::json_compat::ExportCancelled.into());
+        }
         let tmp = format!("{}.tmp", path);
-        if self.path == ":memory:" {
+        let written = if self.path == ":memory:" {
             let conn = self.conn.lock().unwrap();
-            write_export_json(&conn, &tmp)?;
+            write_export_json_with_hooks(&conn, &tmp, hooks)
         } else {
-            let conn = open_readonly_connection(&self.path)
-                .with_context(|| format!("export_json_to_file: open read-only {}", self.path))?;
-            write_export_json(&conn, &tmp)?;
+            open_readonly_connection(&self.path)
+                .with_context(|| format!("export_json_to_file: open read-only {}", self.path))
+                .and_then(|conn| write_export_json_with_hooks(&conn, &tmp, hooks))
+        };
+        let written = written.and_then(|()| {
+            if hooks.cancelled() {
+                return Err(crate::json_compat::ExportCancelled.into());
+            }
+            Ok(())
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
@@ -2689,7 +2739,7 @@ impl DriveStore {
     ///
     /// Called at the tail of every processing run (see `Processor::do_process`)
     /// — the CIFS/NFS analogue of post-archive-process.sh's rsync/rclone
-    /// blocks. Skips the multi-minute export when no new routes landed
+    /// blocks. Skips the export when no new routes landed
     /// since the last successful sync (`ARCHIVE_SYNC_ROUTE_COUNT_KEY`
     /// baseline). The baseline only advances on a successful copy, so
     /// routes mapped while away from the archive (snapshotloop with
@@ -2766,7 +2816,7 @@ impl DriveStore {
         // Read pool, not the writer: this runs at the tail of every
         // processing pass and the COUNT walks the whole samples table.
         // A COUNT failure propagates — treating it as 0 would spuriously
-        // mismatch the baseline and trigger a full multi-minute export.
+        // mismatch the baseline and trigger a full export.
         let (samples_now, last_synced, last_synced_samples, last_export_date) =
             self.with_read_conn(|conn| -> Result<_> {
                 let samples: i64 = conn
@@ -2803,8 +2853,19 @@ impl DriveStore {
             return Ok(());
         }
 
-        self.export_json_to_file(mirror)?;
-        sync_to_path(mirror, archive, cache, mount_guard)?;
+        {
+            // Held through the copy, so the archive gets the file just
+            // written, not one another export replaced meanwhile.
+            let lock = export_path_lock(mirror);
+            let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(dir) = Path::new(mirror).parent() {
+                if !dir.as_os_str().is_empty() && dir != Path::new("/") {
+                    std::fs::create_dir_all(dir)?;
+                }
+            }
+            self.export_json_to_file_holding_lock(mirror, Default::default())?;
+            sync_to_path(mirror, archive, cache, mount_guard)?;
+        }
 
         let conn = self.conn.lock().unwrap();
         schema::meta_set(&conn, ARCHIVE_SYNC_ROUTE_COUNT_KEY, &routes_now.to_string())?;
@@ -2826,6 +2887,9 @@ impl DriveStore {
         if !Path::new(archive).exists() {
             return Ok(false);
         }
+        // The mirror's exports use the same .tmp: take turns with them.
+        let lock = export_path_lock(mirror);
+        let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Don't restore if we already have local data — the importer
         // would skip it anyway, and we'd rather not churn disk.
         if Path::new(mirror).exists() {
@@ -2845,7 +2909,13 @@ impl DriveStore {
         // Stream the copy (tmp + rename for atomicity) — the archive JSON
         // can be hundreds of MB; never buffer it in RAM.
         let tmp = format!("{}.tmp", mirror);
-        let copied = std::fs::copy(archive, &tmp)?;
+        let copied = match std::fs::copy(archive, &tmp) {
+            Ok(copied) => copied,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        };
         if let Err(e) = std::fs::rename(&tmp, mirror) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
@@ -3597,7 +3667,7 @@ fn open_connection(path: &str) -> Result<Connection> {
 
 /// Open a second SQLite handle on the same DB file, in read-only mode,
 /// for long-running reads (the JSON export mirror) that would otherwise
-/// hold the shared writer connection's mutex for minutes. WAL mode on
+/// hold the shared writer connection's mutex throughout. WAL mode on
 /// the writer lets this handle see a consistent snapshot.
 /// What a read-only handle is for. The two roles want opposite page
 /// strategies, so they no longer share pragmas.
@@ -3708,11 +3778,64 @@ fn apply_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn write_export_json(conn: &Connection, tmp_path: &str) -> Result<()> {
+/// One lock per export destination, kept while some export holds it.
+pub(crate) fn export_path_lock(path: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(path).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+/// Fails every write once the export is cancelled, so serialization stops
+/// within one buffer of the cancel wherever it is in the document.
+struct CancelWriter<'a> {
+    inner: std::fs::File,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl std::io::Write for CancelWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(std::io::Error::other(crate::json_compat::ExportCancelled));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_export_json_with_hooks(
+    conn: &Connection,
+    tmp_path: &str,
+    hooks: crate::json_compat::ExportHooks<'_>,
+) -> Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(tmp_path)?;
-    crate::json_compat::export_json(conn, &mut f).context("export_json")?;
-    f.flush()?;
+    // serde_json writes token by token; straight to the File that was one
+    // write(2) per token, and on a 15k-route store about 90% of the export's
+    // CPU time went to the kernel.
+    let file = CancelWriter { inner: std::fs::File::create(tmp_path)?, cancel: hooks.cancel };
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let written = crate::json_compat::export_json_with_hooks(conn, &mut out, hooks)
+        .context("export_json")
+        .and_then(|()| out.flush().map_err(Into::into));
+    if let Err(e) = written {
+        // Dropping the writer would flush its buffer again into a file about
+        // to be removed.
+        drop(out.into_parts());
+        return Err(e);
+    }
+    let f = out.into_inner().map_err(|e| e.into_error())?.inner;
+    if hooks.cancelled() {
+        return Err(crate::json_compat::ExportCancelled.into());
+    }
     f.sync_all()?;
     Ok(())
 }
@@ -6959,6 +7082,46 @@ mod tests {
         store.with_locked_conn(|conn| {
             schema::meta_set(conn, ARCHIVE_SYNC_EXPORT_DATE_KEY, "2000-01-01").unwrap();
         });
+    }
+
+    #[test]
+    fn a_cancelled_export_stops_writing_at_once() {
+        use std::io::Write;
+        let dir = TmpDir::new("cancel-writer");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut w = CancelWriter { inner: std::fs::File::create(dir.path("out")).unwrap(), cancel: Some(&cancel) };
+        w.write_all(b"before").unwrap();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = w.write_all(b"after").unwrap_err();
+        assert!(err.get_ref().is_some_and(|e| e.is::<crate::json_compat::ExportCancelled>()));
+        assert_eq!(std::fs::read(dir.path("out")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn archive_restore_waits_for_an_export_of_the_mirror() {
+        let dir = TmpDir::new("restore-lock");
+        let (mirror, archive) = (dir.path("mirror.json"), dir.path("archive.json"));
+        std::fs::write(&archive, "{\"routes\":[]}").unwrap();
+        let store = Arc::new(DriveStore::open_memory().unwrap());
+        let lock = export_path_lock(&mirror);
+        let turn = lock.lock().unwrap();
+        let restore = {
+            let (store, archive, mirror) = (store.clone(), archive.clone(), mirror.clone());
+            std::thread::spawn(move || store.restore_from_archive_at(&archive, &mirror).unwrap())
+        };
+        // The restore has taken its own handle on the same lock: it is waiting.
+        let started = std::time::Instant::now();
+        while Arc::strong_count(&lock) < 2 {
+            assert!(!restore.is_finished(), "the restore finished without waiting for the lock");
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the restore never reached the lock");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!Path::new(&mirror).exists(), "no copy while an export holds the mirror");
+        assert!(!Path::new(&format!("{mirror}.tmp")).exists());
+        drop(turn);
+        assert!(restore.join().unwrap());
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "{\"routes\":[]}");
     }
 
     #[test]

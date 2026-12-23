@@ -779,12 +779,71 @@ struct ChargeCostJson {
 /// export at a few hundred KB of working memory vs. the ~17 MB that
 /// materialising all routes used to consume.
 pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
+    export_json_with_hooks(conn, writer, ExportHooks::default())
+}
+
+/// Progress callback for [`export_json_with_hooks`]: `(routes_written,
+/// routes_total, routes_done)`. `routes_done` is set on the call made when the
+/// route list ends (always made, also for an empty list). Runs on the
+/// serializer thread, so it must be cheap and must not take the store's
+/// connection lock.
+pub type ProgressFn<'a> = dyn Fn(u64, u64, bool) + Send + Sync + 'a;
+
+/// Routes between progress callbacks: a few per second on a Radxa Zero 3.
+pub const PROGRESS_INTERVAL: u64 = 200;
+
+/// Optional observers for [`export_json_with_hooks`].
+#[derive(Clone, Copy, Default)]
+pub struct ExportHooks<'a> {
+    /// Called every [`PROGRESS_INTERVAL`] routes and once when the route list
+    /// ends.
+    pub progress: Option<&'a ProgressFn<'a>>,
+    /// Read before every route and telemetry row. Once set, the export stops
+    /// and returns [`ExportCancelled`].
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl ExportHooks<'_> {
+    /// Whether the cancel flag is set.
+    pub fn cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The error an export returns when its cancel flag stopped it.
+#[derive(Debug)]
+pub struct ExportCancelled;
+
+impl std::fmt::Display for ExportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("export cancelled")
+    }
+}
+
+impl std::error::Error for ExportCancelled {}
+
+/// As [`export_json`], with optional progress and cancel hooks. The route
+/// count is only queried when a progress callback is attached.
+pub fn export_json_with_hooks<W: Write>(
+    conn: &Connection,
+    writer: &mut W,
+    hooks: ExportHooks<'_>,
+) -> Result<()> {
+    // One read snapshot for the route count and every list, so the count
+    // matches the routes written even while processing adds routes. Inside a
+    // caller's open transaction, that transaction is the snapshot.
+    let _snapshot = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let mut processed_files = {
         let mut stmt =
             conn.prepare("SELECT file FROM processed_files ORDER BY file")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
+            // Clips without GPS are listed too: this can far outnumber routes.
+            if out.len() % 1024 == 0 && hooks.cancelled() {
+                return Err(ExportCancelled.into());
+            }
             out.push(r?);
         }
         out
@@ -793,6 +852,9 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
     // byte-wise re-sort just pins deterministic output even if the
     // query ever changes.
     processed_files.sort();
+    if hooks.cancelled() {
+        return Err(ExportCancelled.into());
+    }
 
     let drive_tags = {
         let mut stmt = conn
@@ -802,6 +864,9 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
         let mut out: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for r in rows {
+            if hooks.cancelled() {
+                return Err(ExportCancelled.into());
+            }
             let (k, t) = r?;
             out.entry(k).or_default().push(t);
         }
@@ -819,6 +884,9 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
         let mut out: std::collections::BTreeMap<i64, Vec<String>> =
             std::collections::BTreeMap::new();
         for r in rows {
+            if hooks.cancelled() {
+                return Err(ExportCancelled.into());
+            }
             let (k, t) = r?;
             out.entry(k).or_default().push(t);
         }
@@ -836,17 +904,20 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
         let mut out: std::collections::BTreeMap<i64, ChargeCostJson> =
             std::collections::BTreeMap::new();
         for r in rows {
+            if hooks.cancelled() {
+                return Err(ExportCancelled.into());
+            }
             let (k, c) = r?;
             out.insert(k, c);
         }
         out
     };
 
-    // The sample stream can't know it's empty until it runs, so probe the
-    // count up front — an empty table omits the key entirely, keeping
+    // The sample stream can't know it's empty until it runs, so probe for a
+    // first row up front: an empty table omits the key entirely, keeping
     // pre-telemetry exports byte-stable.
     let telemetry_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM telemetry_samples", [], |r| r.get(0))?;
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM telemetry_samples)", [], |r| r.get(0))?;
 
     // Use a BTreeMap (ordered) → HashMap transition for serialization
     // so drive_tags keys serialize in sorted order. serde_json writes
@@ -874,12 +945,32 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
     let route_err: std::cell::RefCell<Option<rusqlite::Error>> =
         std::cell::RefCell::new(None);
 
+    // Only probe the total route count when a progress callback is attached;
+    // the untapped path pays nothing for an extra COUNT(*) query.
+    let routes_total: u64 = if hooks.progress.is_some() {
+        conn.query_row("SELECT COUNT(*) FROM routes", [], |r| r.get::<_, i64>(0))
+            .context("count routes")?
+            .max(0) as u64
+    } else {
+        0
+    };
+    if hooks.cancelled() {
+        return Err(ExportCancelled.into());
+    }
+    let routes_written: std::cell::Cell<u64> = std::cell::Cell::new(0);
+
     let out = OrderedStoreData {
         processed_files: &processed_files,
-        routes: RouteStream { conn, error: &route_err },
+        routes: RouteStream {
+            conn,
+            error: &route_err,
+            hooks,
+            routes_total,
+            routes_written: &routes_written,
+        },
         drive_tags: &drive_tags,
         telemetry_samples: (telemetry_count > 0)
-            .then_some(TelemetrySampleStream { conn, error: &route_err }),
+            .then_some(TelemetrySampleStream { conn, error: &route_err, hooks }),
         charge_tags: &charge_tags,
         charge_costs: &charge_costs,
     };
@@ -888,6 +979,10 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
     // file size and the export time on the Pi.
     let ser_result = serde_json::to_writer(writer, &out);
 
+    // Also when serializing finished: a cancel after the last row still counts.
+    if hooks.cancelled() {
+        return Err(ExportCancelled.into());
+    }
     if let Some(e) = route_err.into_inner() {
         return Err(anyhow::Error::from(e).context("export_json: streaming route read failed"));
     }
@@ -901,6 +996,9 @@ pub fn export_json<W: Write>(conn: &Connection, writer: &mut W) -> Result<()> {
 struct RouteStream<'a> {
     conn: &'a Connection,
     error: &'a std::cell::RefCell<Option<rusqlite::Error>>,
+    hooks: ExportHooks<'a>,
+    routes_total: u64,
+    routes_written: &'a std::cell::Cell<u64>,
 }
 
 impl<'a> serde::Serialize for RouteStream<'a> {
@@ -938,6 +1036,9 @@ impl<'a> serde::Serialize for RouteStream<'a> {
         let mut seq = serializer.serialize_seq(None)?;
 
         loop {
+            if self.hooks.cancelled() {
+                return Err(S::Error::custom("export cancelled"));
+            }
             let row_opt = rows.next().map_err(|e| {
                 *self.error.borrow_mut() = Some(e);
                 S::Error::custom("routes row fetch failed")
@@ -1144,6 +1245,16 @@ impl<'a> serde::Serialize for RouteStream<'a> {
             seq.serialize_element(&route)?;
             // `route` drops here — its ~10 KB of decoded BLOBs goes back
             // to the allocator before we loop.
+            if let Some(cb) = self.hooks.progress {
+                let n = self.routes_written.get() + 1;
+                self.routes_written.set(n);
+                if n.is_multiple_of(PROGRESS_INTERVAL) {
+                    cb(n, self.routes_total, false);
+                }
+            }
+        }
+        if let Some(cb) = self.hooks.progress {
+            cb(self.routes_written.get(), self.routes_total, true);
         }
         seq.end()
     }
@@ -1156,6 +1267,7 @@ impl<'a> serde::Serialize for RouteStream<'a> {
 struct TelemetrySampleStream<'a> {
     conn: &'a Connection,
     error: &'a std::cell::RefCell<Option<rusqlite::Error>>,
+    hooks: ExportHooks<'a>,
 }
 
 impl<'a> serde::Serialize for TelemetrySampleStream<'a> {
@@ -1180,6 +1292,9 @@ impl<'a> serde::Serialize for TelemetrySampleStream<'a> {
 
         let mut seq = serializer.serialize_seq(None)?;
         loop {
+            if self.hooks.cancelled() {
+                return Err(S::Error::custom("export cancelled"));
+            }
             let row_opt = rows.next().map_err(|e| {
                 *self.error.borrow_mut() = Some(e);
                 S::Error::custom("telemetry row fetch failed")
@@ -1976,5 +2091,224 @@ mod full_db_export_tests {
         assert!(!raw.contains("chargeCosts"));
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod export_hooks_tests {
+    use super::{export_json, export_json_with_hooks, ExportCancelled, ExportHooks, PROGRESS_INTERVAL};
+    use crate::db::DriveStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    fn store_with_routes(n: usize) -> DriveStore {
+        let store = DriveStore::open_memory().unwrap();
+        for i in 0..n {
+            let file = format!("2026-01-01/2026-01-01_00-{:02}-{:02}-front.mp4", i / 60 % 60, i % 60);
+            let file = format!("{}/{}", i / 3600, file);
+            store
+                .add_route(&file, "2026-01-01", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[])
+                .unwrap();
+        }
+        store
+    }
+
+    fn with_conn<T>(store: &DriveStore, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+        store.with_locked_conn(f)
+    }
+
+    #[test]
+    fn progress_ticks_every_interval_and_once_at_the_end() {
+        let n = 2 * PROGRESS_INTERVAL as usize + 50;
+        let store = store_with_routes(n);
+        let ticks = Mutex::new(Vec::new());
+        let progress = |done: u64, total: u64, routes_done: bool| ticks.lock().unwrap().push((done, total, routes_done));
+        let mut out = Vec::new();
+        with_conn(&store, |c| {
+            export_json_with_hooks(c, &mut out, ExportHooks { progress: Some(&progress), cancel: None })
+        })
+        .unwrap();
+        let n = n as u64;
+        assert_eq!(
+            *ticks.lock().unwrap(),
+            vec![(PROGRESS_INTERVAL, n, false), (2 * PROGRESS_INTERVAL, n, false), (n, n, true)]
+        );
+    }
+
+    #[test]
+    fn hooks_do_not_change_the_output() {
+        let store = store_with_routes(PROGRESS_INTERVAL as usize + 7);
+        let mut plain = Vec::new();
+        with_conn(&store, |c| export_json(c, &mut plain)).unwrap();
+        let progress = |_: u64, _: u64, _: bool| {};
+        let cancel = AtomicBool::new(false);
+        let mut hooked = Vec::new();
+        with_conn(&store, |c| {
+            export_json_with_hooks(c, &mut hooked, ExportHooks { progress: Some(&progress), cancel: Some(&cancel) })
+        })
+        .unwrap();
+        assert_eq!(plain, hooked);
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_the_export_part_way() {
+        let n = 5 * PROGRESS_INTERVAL as usize;
+        let store = store_with_routes(n);
+        let cancel = AtomicBool::new(false);
+        let seen = Mutex::new(0u64);
+        let progress = |done: u64, _: u64, _: bool| {
+            *seen.lock().unwrap() = done;
+            cancel.store(true, Ordering::SeqCst);
+        };
+        let mut out = Vec::new();
+        let err = with_conn(&store, |c| {
+            export_json_with_hooks(c, &mut out, ExportHooks { progress: Some(&progress), cancel: Some(&cancel) })
+        })
+        .unwrap_err();
+        assert!(err.downcast_ref::<ExportCancelled>().is_some(), "{err:#}");
+        assert_eq!(*seen.lock().unwrap(), PROGRESS_INTERVAL, "stopped at the first check after the flag");
+    }
+
+    #[test]
+    fn cancel_also_stops_the_telemetry_list() {
+        let store = store_with_routes(1);
+        with_conn(&store, |c| {
+            for ts in 0..50i64 {
+                c.execute("INSERT INTO telemetry_samples (ts, source) VALUES (?1, 'state')", [ts]).unwrap();
+            }
+        });
+        // Routes finish (the final tick), then the flag goes up before telemetry.
+        let cancel = AtomicBool::new(false);
+        let progress = |_: u64, _: u64, _: bool| cancel.store(true, Ordering::SeqCst);
+        let mut out = Vec::new();
+        let err = with_conn(&store, |c| {
+            export_json_with_hooks(c, &mut out, ExportHooks { progress: Some(&progress), cancel: Some(&cancel) })
+        })
+        .unwrap_err();
+        assert!(err.downcast_ref::<ExportCancelled>().is_some(), "{err:#}");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\"telemetrySamples\":["), "reached the telemetry list");
+        assert!(!text.contains("\"ts\":49"), "but stopped before writing it all");
+    }
+
+    #[test]
+    fn a_cancelled_file_export_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drive-data.db");
+        let store = DriveStore::open_isolated(db.to_str().unwrap()).unwrap();
+        store
+            .add_route("2026-01-01/a-front.mp4", "2026-01-01", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[])
+            .unwrap();
+        let path = dir.path().join("out.json");
+        let path_str = path.to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(true);
+        let err = store
+            .export_json_to_file_with_hooks(&path_str, ExportHooks { progress: None, cancel: Some(&cancel) })
+            .unwrap_err();
+        assert!(err.downcast_ref::<ExportCancelled>().is_some(), "{err:#}");
+        assert!(!path.exists());
+        assert!(!dir.path().join("out.json.tmp").exists());
+    }
+
+    #[test]
+    fn the_export_is_one_snapshot_even_while_rows_are_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drive-data.db");
+        let store = DriveStore::open_isolated(db.to_str().unwrap()).unwrap();
+        for i in 0..PROGRESS_INTERVAL as usize {
+            store
+                .add_route(&format!("2026-01-01/{i:04}-front.mp4"), "2026-01-01", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[])
+                .unwrap();
+        }
+        let insert = |ts: i64| {
+            store.with_locked_conn(|c| {
+                c.execute("INSERT INTO telemetry_samples (ts, source) VALUES (?1, 'state')", [ts]).unwrap();
+            })
+        };
+        insert(1);
+        // The export reads through its own connection; the store's writer adds
+        // rows while the route list is being written.
+        let added = AtomicBool::new(false);
+        let progress = |_: u64, _: u64, _: bool| {
+            if added.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            insert(2);
+            store
+                .add_route("2026-01-02/late-front.mp4", "2026-01-02", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[])
+                .unwrap();
+        };
+        let path = dir.path().join("out.json");
+        store
+            .export_json_to_file_with_hooks(path.to_str().unwrap(), ExportHooks { progress: Some(&progress), cancel: None })
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data["routes"].as_array().unwrap().len(), PROGRESS_INTERVAL as usize);
+        assert_eq!(data["telemetrySamples"].as_array().unwrap().len(), 1, "rows added mid-export are not in it");
+    }
+
+    #[test]
+    fn an_empty_route_list_still_gets_its_final_tick() {
+        let store = DriveStore::open_memory().unwrap();
+        let ticks = Mutex::new(Vec::new());
+        let progress = |done: u64, total: u64, routes_done: bool| ticks.lock().unwrap().push((done, total, routes_done));
+        let mut out = Vec::new();
+        with_conn(&store, |c| export_json_with_hooks(c, &mut out, ExportHooks { progress: Some(&progress), cancel: None }))
+            .unwrap();
+        assert_eq!(*ticks.lock().unwrap(), vec![(0, 0, true)]);
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_row_still_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drive-data.db");
+        let store = DriveStore::open_isolated(db.to_str().unwrap()).unwrap();
+        store
+            .add_route("2026-01-01/a-front.mp4", "2026-01-01", &[[1.0, 2.0]], &[1], &[0], &[3.0], &[0.0], 0, 1, &[], &[])
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        // The final tick comes after the last route row, past every row check.
+        let progress = |_: u64, _: u64, routes_done: bool| {
+            if routes_done {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let path = dir.path().join("out.json");
+        let err = store
+            .export_json_to_file_with_hooks(path.to_str().unwrap(), ExportHooks { progress: Some(&progress), cancel: Some(&cancel) })
+            .unwrap_err();
+        assert!(err.downcast_ref::<ExportCancelled>().is_some(), "{err:#}");
+        assert!(!path.exists());
+        assert!(!dir.path().join("out.json.tmp").exists());
+    }
+
+    #[test]
+    fn exports_of_one_file_share_a_lock_and_other_files_do_not() {
+        let a = crate::db::export_path_lock("/backingfiles/drive-data.json");
+        let a_again = crate::db::export_path_lock("/backingfiles/drive-data.json");
+        let b = crate::db::export_path_lock("/backingfiles/.drive-data-export-1-1-1.json");
+        assert!(std::sync::Arc::ptr_eq(&a, &a_again));
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        let held = a.lock().unwrap();
+        assert!(a_again.try_lock().is_err(), "a second writer of the same file waits");
+        assert!(b.try_lock().is_ok());
+        drop(held);
+    }
+
+    #[test]
+    fn the_file_export_matches_the_in_memory_export_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drive-data.db");
+        let store = DriveStore::open_isolated(db.to_str().unwrap()).unwrap();
+        for i in 0..300 {
+            store
+                .add_route(&format!("2026-01-01/{i:04}-front.mp4"), "2026-01-01", &[[1.0, 2.0], [1.5, 2.5]], &[1, 1], &[0, 1], &[3.0, 4.0], &[0.0, 0.1], 0, 2, &[], &[])
+                .unwrap();
+        }
+        let path = dir.path().join("out.json");
+        store.export_json_to_file(path.to_str().unwrap()).unwrap();
+        let mut mem = Vec::new();
+        with_conn(&store, |c| export_json(c, &mut mem)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), mem);
     }
 }
