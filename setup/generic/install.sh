@@ -204,16 +204,6 @@ fi
 # The user should have configured networking manually, so disable wifi setup
 touch /sentryusb/WIFI_ENABLED
 
-# Copy our rc.local from github, which will allow setup to
-# continue using the regular "one step setup" process used
-# for setting up a Raspberry Pi with the prebuilt image
-rm -f /etc/rc.local
-while ! curl -o /etc/rc.local https://raw.githubusercontent.com/Sentry-Six/Sentry-USB-Rusty/main/pi-gen-sources/00-sentryusb-tweaks/files/rc.local
-do
-  sleep 1
-done
-chmod a+x /etc/rc.local
-
 if [ ! -x "$(command -v dos2unix)" ]
 then
   apt install -y dos2unix

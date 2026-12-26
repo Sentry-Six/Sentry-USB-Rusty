@@ -1719,23 +1719,6 @@ else
   setup_progress "WARNING: $BRANCHNAME contains a different version of $0. It is recommended to run '$0 upgrade' to get the latest version."
 fi
 
-copy_script pi-gen-sources/00-sentryusb-tweaks/files/rc.local "$tmpdir" &> /dev/null
-if cmp -s "$tmpdir/rc.local" /etc/rc.local
-then
-  setup_progress "rc.local is up to date"
-else
-  setup_progress "updating rc.local"
-  mv "$tmpdir/rc.local" /etc/rc.local
-  parent=$(ps -o ppid= $PPID)
-  grandparent=$(ps -o ppid= "$((parent))" )
-  caller=$(ps -o comm= "$((grandparent))")
-  if [ "$caller" = "rc.local" ] && [ ! -t 0 ]
-  then
-    setup_progress "rebooting to run updated rc.local"
-    exec reboot
-  fi
-fi
-
 update_package_index
 
 # set time zone so we get decent timestamps in the rest of the setup log
