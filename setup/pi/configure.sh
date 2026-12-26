@@ -782,8 +782,6 @@ function check_and_configure_sns () {
 function install_push_message_scripts() {
   local install_path="$1"
   copy_script run/send-push-message "$install_path"
-  copy_script run/send_sns.py "$install_path"
-  copy_script run/send_matrix.py "$install_path"
 }
 
 if [[ $EUID -ne 0 ]]
