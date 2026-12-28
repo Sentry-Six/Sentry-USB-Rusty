@@ -48,7 +48,7 @@ archive_allow_cleanup_after_success() {
 archive_run_command() {
   archive_cancel_requested && return 125
   setsid --wait "$@" &
-  local child=$! rc=0
+  local child=$! rc=0 next_usb_check=$((SECONDS + 10))
   while kill -0 "$child" 2>/dev/null; do
     if archive_cancel_requested; then
       kill -TERM -- "-$child" 2>/dev/null || true
@@ -59,6 +59,14 @@ archive_run_command() {
       kill -KILL -- "-$child" 2>/dev/null || true
       wait "$child" 2>/dev/null || true
       return 125
+    fi
+    # Restore recording on departure even if a NAS transfer stalls. Only
+    # these stages are safe: cleanup and music may still own a live image.
+    if [ -n "${ARCHIVE_USB_FD:-}" ] && (( SECONDS >= next_usb_check )); then
+      case "${1##*/}" in
+        connect-archive.sh|archive-clips.sh|post-archive-process.sh) check_archive_usb_departure ;;
+      esac
+      next_usb_check=$((SECONDS + 10))
     fi
     sleep 0.2
   done

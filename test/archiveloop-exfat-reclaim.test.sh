@@ -180,6 +180,7 @@ usb_storage_ready() { return 0; }
 usb_gadget_is_active() { return 0; }
 sync_disk_media_to_host() { gadget_calls+="sync "; }
 sync_user_media_to_cam() { return 0; }
+recover_one_snapshot_toc() { :; }
 record_cam_media_sync_success() { :; }
 curl() { :; }
 

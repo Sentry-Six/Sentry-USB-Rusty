@@ -112,6 +112,7 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   ARCHIVE_TRACKMODECLIPS: live("footage", "Track Mode clips", { values: ON_OFF }),
   SNAPSHOT_INTERVAL: live("footage", "Snapshot interval"),
   ARCHIVE_DELAY: live("footage", "Archive delay"),
+  DISCONNECT_USB_DURING_ARCHIVE: live("footage", "Disconnect USB during archive", { values: ON_OFF }),
   DRIVE_MAP_WHILE_AWAY: live("footage", "Map drives while away", { values: ON_OFF }),
   RSYNC_CHOWN: live("footage", "File owner on the server"),
   TEMPERATURE_WARNING: live("system", "Temperature warning"),

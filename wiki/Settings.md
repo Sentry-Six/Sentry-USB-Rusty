@@ -82,6 +82,14 @@ Two more checks:
 
 **While using this web app** keeps the car awake while you use the web UI: **Off**, **Start manually** or **While browsing**. It takes effect at once.
 
+## Disconnect USB during archive
+
+Under **Footage & Archive → Advanced**, enable **Disconnect USB during archive** and save. It defaults to off. With a matching archive script you can also set `export DISCONNECT_USB_DURING_ARCHIVE=true` in `/root/sentryusb.conf`. The change takes effect on the next archive.
+
+**Only use this when parked.** Dashcam and Sentry cannot save new incidents to this drive while it is disconnected. All emulated drives disappear together, including Music and Boombox. The Pi keeps its physical storage mounted for uploads. The car may display a USB warning. The setting does not detect the car’s gear.
+
+On arrival the Pi waits out **Archive delay** before disconnecting and starting keep-awake. The startup archive has no arrival delay. With a camera disk and an archive destination, the drives stay disconnected through the transfer, processing and cloud upload. The Pi presents them again after keep-awake stops. A failed or cancelled transfer can restore them earlier. Travel Mode and Away Mode skip this extra disconnect.
+
 ## Home location
 
 **Car → Home → Home location** is where you set home: click **Edit on map**, then **Save home location**. Pi power and Away Mode both use it, and **Edit on map** under **Away Mode → Home area** opens the same editor.
@@ -90,7 +98,7 @@ If past charges are tagged Home and would end up outside the new area, it offers
 
 ## Travel Mode
 
-Travel Mode is for a Pi that stays online while you drive, for example through a phone hotspot or a travel router in the car. Normally the Pi disconnects its drive from the car to archive; with Travel Mode on, the drive stays connected so the dashcam keeps recording, and the Pi archives in the background at a set pace.
+Travel Mode is for a Pi that stays online while you drive, for example through a phone hotspot or a travel router in the car. Travel Mode keeps the drive connected so the dashcam can record while the Pi archives in the background at a set pace. It overrides **Disconnect USB during archive**.
 
 **Travel Mode** is a switch under **Network & Remote Access → Away Mode**, with **How often to take snapshots** and **Retry quickly after failures**. They take effect at once. They can't be changed while an archive is running.
 

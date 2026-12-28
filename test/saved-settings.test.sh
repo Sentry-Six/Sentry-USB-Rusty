@@ -47,7 +47,7 @@ unset NEVER_SET;        [[ -z $(saved_whole_number NEVER_SET "") ]]
 
 # The archive loop reads each of these where it uses it.
 for setting in ARCHIVE_SAVEDCLIPS ARCHIVE_SENTRYCLIPS ARCHIVE_TRACKMODECLIPS ARCHIVE_RECENTCLIPS \
-  ARCHIVE_RECENTCLIPS_DRIVING_ONLY SNAPSHOT_INTERVAL DRIVE_MAP_WHILE_AWAY ARCHIVE_DELAY
+  ARCHIVE_RECENTCLIPS_DRIVING_ONLY SNAPSHOT_INTERVAL DRIVE_MAP_WHILE_AWAY ARCHIVE_DELAY DISCONNECT_USB_DURING_ARCHIVE
 do
   grep -Eq "refresh_saved_settings( [A-Z_\\\\]+)* $setting( |\$)|^    $setting( |\$)|^ +(ARCHIVE_[A-Z_]+ )*$setting( |\$)" "$root/run/archiveloop" ||
     { echo "archiveloop does not refresh $setting" >&2; exit 1; }
