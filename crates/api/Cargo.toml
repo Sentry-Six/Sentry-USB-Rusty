@@ -24,7 +24,7 @@ libc = "0.2"
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 # Direct SQLite access for telemetry sample handlers.
-rusqlite = { version = "0.43", features = ["bundled", "chrono", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "blob"] }
 # Reads an update zip uploaded through Settings (update_file.rs). Inflates
 # with the flate2 build the binaries already carry.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
