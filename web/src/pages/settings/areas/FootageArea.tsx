@@ -52,6 +52,8 @@ export default function FootageArea() {
         <InputRow settingKey="SNAPSHOT_INTERVAL" label="Snapshot interval" placeholder="480" small suffix="s"
           hint="About 2 min shorter than the car's Recent Clips retention" />
         <InputRow settingKey="ARCHIVE_DELAY" label="Archive delay" placeholder="20" small suffix="s" />
+        <SwitchRow settingKey="DISCONNECT_USB_DURING_ARCHIVE" label="Disconnect USB during archive"
+          hint="For parked home archives only. Dashcam and Sentry can’t save clips to this drive while disconnected. Travel Mode keeps it connected." />
         <SwitchRow settingKey="DRIVE_MAP_ENABLED" label="Map drives after archive" fallback="true" />
         {(map.value || "true") === "true" && (
           <SwitchRow settingKey="DRIVE_MAP_WHILE_AWAY" label="Map drives while away" fallback="true" hint="Turn off if the Pi overheats" />

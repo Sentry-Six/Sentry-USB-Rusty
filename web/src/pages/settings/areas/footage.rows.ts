@@ -47,6 +47,7 @@ export const rows: SearchRow[] = [
 
   { id: "SNAPSHOT_INTERVAL", label: "Snapshot interval", hint: "About 2 min shorter than the car's Recent Clips retention", group: ADVANCED },
   { id: "ARCHIVE_DELAY", label: "Archive delay", group: ADVANCED },
+  { id: "DISCONNECT_USB_DURING_ARCHIVE", label: "Disconnect USB during archive", group: ADVANCED, keywords: "pause recording sentry dashcam home keep awake" },
   { id: "DRIVE_MAP_ENABLED", label: "Map drives after archive", group: ADVANCED, keywords: "drive map" },
   { id: "DRIVE_MAP_WHILE_AWAY", label: "Map drives while away", hint: "Turn off if the Pi overheats", group: ADVANCED },
   { id: "SHARE_DOMAIN", label: "Domain", group: ADVANCED, keywords: "smb cifs" },

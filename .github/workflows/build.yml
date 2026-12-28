@@ -392,6 +392,7 @@ jobs:
           python3 test/ble-frames.test.py
           bash test/usb-startup.test.sh
           bash test/archiveloop-gadget-cycle-min.test.sh
+          bash test/archive-usb-pause.test.sh
           bash test/archiveloop-exfat-reclaim.test.sh
           bash test/archiveloop-camdisk-supervisor.test.sh
           bash -n run/release_snapshot.sh

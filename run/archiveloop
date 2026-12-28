@@ -89,6 +89,9 @@ source /root/bin/envsetup.sh
 source /root/bin/archive-control.sh
 source /root/bin/system-temperature.sh
 
+# The optional gadget lock belongs only to this process.
+unset ARCHIVE_USB_FD
+
 # Make sure awake_stop runs no matter how this script exits — set -e
 # is on (bash -eu above), so any unhandled error in archive_clips or
 # its helpers would otherwise kill the script before reaching the
@@ -105,7 +108,7 @@ source /root/bin/system-temperature.sh
 # That also covers a mid-cycle toggle: enabling Travel Mode between
 # awake_start and awake_stop still kills the nudge loop instead of
 # leaving it nudging the car every 5 minutes for the rest of the trip.
-trap 'status_led_archive fault; archive_cycle_end; clear_archive_status; /root/bin/awake_stop || true' EXIT
+trap 'status_led_archive fault; archive_cycle_end || true; clear_archive_status || true; /root/bin/awake_stop || true; resume_archive_usb || true' EXIT
 
 # Reason passed to awake_start so nudge log lines show what is keeping the car awake.
 export KEEP_AWAKE_REASON=Archive
@@ -462,6 +465,12 @@ CAM_CLEANUP_DEFERRED=/mutable/sentryusb_cam_cleanup_deferred
 # number and lock path can never drift between call sites — a mismatch
 # would silently stop the mutual exclusion.
 function with_gadget_lock () {
+  # Cleanup and media sync may already own the gadget lock for this cycle.
+  # Opening a second fd and flocking it here would deadlock this process.
+  if [ -n "${ARCHIVE_USB_FD:-}" ]; then
+    ( "$@" )
+    return
+  fi
   (
     flock 209
     "$@"
@@ -561,6 +570,7 @@ function run_bounded () {
   (
     eval "exec $fd<&-"
     exec 209>&-
+    if [ -n "${ARCHIVE_USB_FD:-}" ]; then exec {ARCHIVE_USB_FD}>&-; fi
     "$@"
   ) &
   pid=$!
@@ -636,6 +646,12 @@ function scan_snapshot_image () {
 function connect_usb_drives_to_host_locked() {
   status_led_archive working 2>/dev/null || true
   clear_archive_status
+  # Check retries too, even after the archive-wide lock has been released.
+  if [ "${DISCONNECT_USB_DURING_ARCHIVE:-false}" = true ] &&
+     { mountpoint -q "$CAM_MOUNT" || mountpoint -q "$MUSIC_MOUNT"; }; then
+    log "ERROR: a local disk image is still mounted; refusing to reconnect USB"
+    return 1
+  fi
   if ! usb_storage_ready; then
     log "ERROR: USB storage is not ready; not presenting an empty drive"
     return 1
@@ -964,6 +980,110 @@ function travel_mode_pace () {
     [ "$slice" -gt 0 ] && sleep "$slice"
   done
   return 0
+}
+
+# An opt-in home archive owns the gadget lock from detach through keep-awake
+# teardown. Only unbind here: the transfer reads snapshots. Existing cleanup
+# and reconnect paths still perform their normal image and mount checks.
+function pause_archive_usb () {
+  local fd
+  exec {fd}>"$GADGET_CYCLE_LOCK" || return 1
+  if ! flock -w 5 "$fd"; then
+    exec {fd}>&-
+    log "USB gadget busy; leaving recording enabled for this archive"
+    return 0
+  fi
+  if archive_cancel_requested || travel_mode_active || away_mode_active || ! usb_gadget_is_active; then
+    exec {fd}>&-
+    return 0
+  fi
+  ARCHIVE_USB_FD=$fd
+  if /root/bin/disable_gadget.sh && ! usb_gadget_is_active; then
+    log "USB drives disconnected from the car for home archive"
+    return 0
+  fi
+  log "ERROR: could not pause USB recording for archive"
+  resume_archive_usb
+}
+
+function resume_archive_usb () {
+  [ -n "${ARCHIVE_USB_FD:-}" ] || return 0
+  # Cancellation, a failed transfer or Travel Mode may already have restored
+  # the drive. Never cycle it twice. Explicit unlock also releases inherited
+  # copies of this fd in long-lived children (e.g. the BLE nudge loop).
+  usb_gadget_is_active || ensure_usb_drives_connected || true
+  flock -u "$ARCHIVE_USB_FD" || log "ERROR: could not unlock archive USB lease"
+  exec {ARCHIVE_USB_FD}>&-
+  unset ARCHIVE_USB_FD
+  if ! usb_gadget_is_active; then
+    log "ERROR: USB drive is still offline after archive"
+    return 1
+  fi
+  log "USB drives available to the car after archive"
+}
+
+# Called only while a child reads snapshots or waits for the network.
+# Never rebind from a background worker or while cleaning a live image.
+function check_archive_usb_departure () {
+  if travel_mode_active || away_mode_active || ! archive_is_reachable; then
+    ARCHIVE_USB_DEPARTED=1
+    log "Archive USB pause ended early due to a mode change or loss of the archive server"
+    resume_archive_usb || log "ERROR: USB restore will be retried at the end of the cycle"
+  fi
+}
+
+function archive_with_keep_awake () {
+  local trigger=$1 pause=false ARCHIVE_USB_DEPARTED=0
+  archive_cycle_begin
+  refresh_saved_settings ARCHIVE_DELAY DISCONNECT_USB_DURING_ARCHIVE
+  if [ "${DISCONNECT_USB_DURING_ARCHIVE:-false}" = true ] &&
+     [ "${ARCHIVE_SYSTEM:-none}" != none ] && has_cam_disk &&
+     ! travel_mode_active && ! away_mode_active; then
+    pause=true
+  fi
+
+  # Keep recording through the arrival delay. In opt-in mode wait to start
+  # Sentry until the car has had time to park and we have detached the drive.
+  if [ "$trigger" = arrival ] && [ "$pause" = true ]; then
+    archive_run_command sleep "$(saved_whole_number ARCHIVE_DELAY 20)" || true
+  fi
+  if [ "$pause" = true ] && ! archive_cancel_requested && archive_is_reachable; then
+    pause_archive_usb || { ARCHIVE_USB_DEPARTED=1; log "ERROR: could not pause USB for archive"; }
+  fi
+  if ! travel_mode_active && ! archive_cancel_requested; then
+    /root/bin/awake_start || true
+  fi
+  if [ "$trigger" = arrival ]; then
+    if [ "$pause" = false ]; then
+      archive_run_command sleep "$(saved_whole_number ARCHIVE_DELAY 20)" || true
+    fi
+    if has_cam_disk && ! archive_cancel_requested; then
+      /root/bin/make_snapshot.sh || log "ERROR: make_snapshot.sh failed (exit $?)"
+    fi
+  fi
+
+  run_archive_cycle
+
+  # Don't leave a departing car without its drive during the update check.
+  if [ -n "${ARCHIVE_USB_FD:-}" ] &&
+     { [ "$ARCHIVE_ALL_STAGES_OK" != 1 ] || archive_cancel_requested ||
+       travel_mode_active || away_mode_active || ! archive_is_reachable; }; then
+    resume_archive_usb || ARCHIVE_USB_DEPARTED=1
+  fi
+  auto_update_after_archive || log "Automatic update handoff failed"
+  # Always stop, even if Travel Mode was enabled mid-cycle. awake_stop
+  # releases BLE but preserves Sentry Mode in that case.
+  /root/bin/awake_stop || true
+  if [ -n "${ARCHIVE_USB_FD:-}" ]; then
+    resume_archive_usb || connect_usb_at_startup
+  elif [ "$ARCHIVE_USB_DEPARTED" = 1 ]; then
+    usb_gadget_is_active || connect_usb_at_startup
+  elif archive_is_reachable && ! travel_mode_active; then
+    ensure_usb_drives_connected || log "ERROR: failed to ensure USB gadget after archive cycle"
+  fi
+  status_led_archive ready
+  archive_cycle_end
+  if [ "${ARCHIVE_CYCLE_CANCELLED:-0}" = 1 ]; then archive_cancel_cleanup; fi
 }
 
 function run_archive_cycle () {
@@ -2382,8 +2502,8 @@ function archive_teslacam_clips () {
         log "ERROR: could not release deferred cam cleanup"
         return 1
       fi
-      if travel_mode_active; then
-        log "Travel Mode: deferring freespace cleanup to keep the USB gadget connected to the car"
+      if travel_mode_active || [ "${ARCHIVE_USB_DEPARTED:-0}" = 1 ]; then
+        log "Deferring freespace cleanup to keep the USB gadget connected to the car"
         if [ "$total_count" -gt 0 ] || [ "$ignore_count" -gt 0 ]
         then
           mark_cam_cleanup_pending || true
@@ -2394,7 +2514,7 @@ function archive_teslacam_clips () {
         retire_short_recording_links "$ignorelist" "$overlaylower" || log "ERROR: failed to retire cleaned short recording links"
       elif [ "$total_count" -eq 0 ] && [ "$ignore_count" -eq 0 ]; then
         # Zero-clip home archives used to always clean+reconnect, thrashing USB.
-        log "No archive or maintenance candidates; leaving USB gadget connected"
+        log "No archive or maintenance candidates; skipping cam cleanup"
       else
         if [ "$total_count" -eq 0 ]; then
           log "$ignore_count short recording(s) require cam cleanup"
@@ -2530,6 +2650,7 @@ function cloud_upload_step () {
 
   while [ "$(date +%s)" -lt "$deadline" ]; do
     archive_run_command sleep 10 || return 125
+    if [ -n "${ARCHIVE_USB_FD:-}" ]; then check_archive_usb_departure; fi
     if ! status_json=$(curl -sf -m 5 "$api/api/cloud/status" 2>/dev/null); then
       log "Cloud upload: status check failed (WiFi/API issue); retrying"
       continue
@@ -2633,12 +2754,8 @@ function archive_clips () {
 
   if archive_cancel_requested; then archive_cancel_cleanup; return 125; fi
 
-  # If the user drove away during archive, the gadget is still presented to
-  # the car (clean_cam_mount was skipped inside archive_teslacam_clips). Skip
-  # all post-archive cleanup — every step below cycles the USB gadget, which
-  # would interrupt the car's recording. The skipped work (music sync, drive-
-  # map, cloud upload) will run on the next archive cycle when the user is
-  # parked at home again.
+  # On departure, skip post-archive work. The caller restores any USB
+  # presentation paused for this cycle even when the server is now offline.
   if ! archive_is_reachable; then
     log "Archive became unreachable during clip archiving (user likely drove away); skipping music sync and post-archive processing to keep USB drive stable for the car"
     touch /tmp/flag_post_archive
@@ -2657,14 +2774,14 @@ function archive_clips () {
   if { timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}" -a -d "$MUSIC_MOUNT" ]; } || \
      { [ "${ARCHIVE_SYSTEM:-none}" = "rsync" ] && [ -n "${MUSIC_SHARE_NAME:-}" ] && [ -f /backingfiles/music_disk.bin ]; }
   then
-    if travel_mode_active; then
-      log "Travel Mode: skipping music sync (would disconnect the USB gadget from the car)"
+    if travel_mode_active || [ "${ARCHIVE_USB_DEPARTED:-0}" = 1 ]; then
+      log "Skipping music sync to keep the USB gadget connected to the car"
     elif [ "$clips_ok" = false ]; then
       # The link that just failed the clip transfer would likely fail music
       # too, with the car's drive disconnected the whole time. Music syncs
       # on the next successful cycle.
       ARCHIVE_ALL_STAGES_OK=0
-      log "Skipping music sync after failed clip archive; keeping the car's USB drive connected"
+      log "Skipping music sync after failed clip archive"
     else
       log "Copying music..."
       if copy_music_files
@@ -2683,14 +2800,14 @@ function archive_clips () {
 
   touch /tmp/flag_post_archive  #Set post-archive flag for optional temperature logging
   clear_archive_status
-  # Reconnect only when cleanup/music left the gadget down or host media is
-  # dirty. Processing reads local snapshots — leave an active gadget alone.
-  if travel_mode_active; then
+  # Processing only reads snapshots. A successful paused archive stays
+  # disconnected until keep-awake stops. Other paths restore as usual.
+  if travel_mode_active || [ "${ARCHIVE_USB_DEPARTED:-0}" = 1 ]; then
     if ! usb_gadget_is_active; then
-      log "Travel Mode: USB gadget inactive; restoring presentation once"
-      ensure_usb_drives_connected || log "ERROR: failed to restore USB gadget in Travel Mode"
+      log "USB gadget inactive after departure; restoring presentation once"
+      ensure_usb_drives_connected || log "ERROR: failed to restore USB gadget after departure"
     else
-      log "Travel Mode: USB gadget already active; skipping reconnect"
+      log "USB gadget already active after departure; skipping reconnect"
     fi
   elif [ "$clips_ok" = false ]; then
     # A retry follows within minutes: don't cycle a working drive for
@@ -2700,7 +2817,7 @@ function archive_clips () {
       ensure_usb_drives_connected || log "ERROR: failed to restore USB gadget after failed archive"
     fi
     archive_transport_recover
-  else
+  elif [ -z "${ARCHIVE_USB_FD:-}" ]; then
     ensure_usb_drives_connected || log "ERROR: failed to ensure USB gadget after archive"
   fi
   archive_run_command /root/bin/post-archive-process.sh || { ARCHIVE_ALL_STAGES_OK=0; log "Post-archive processing stopped (exit $?)"; }
@@ -3778,31 +3895,7 @@ then
     wait_for_archive_to_be_reachable
   fi
 
-  # Travel Mode: skip keep-awake. On the road the car is driving or in
-  # Sentry (won't sleep), so it's unnecessary. awake_stop is NOT gated:
-  # it is Travel Mode-aware internally (skips the Sentry-OFF command,
-  # still reaps the nudge loop / BLE lock), so calling it unconditionally
-  # covers the case where Travel Mode was enabled mid-cycle after
-  # awake_start already spawned the nudge loop.
-  archive_cycle_begin
-  if ! travel_mode_active; then
-    /root/bin/awake_start || true
-  fi
-
-  run_archive_cycle
-
-  auto_update_after_archive || log "Automatic update handoff failed"
-  /root/bin/awake_stop || true
-
-  status_led_archive ready
-
-  # archive_clips already ensured when needed; do not force another full cycle.
-  if archive_is_reachable && ! travel_mode_active; then
-    ensure_usb_drives_connected || log "ERROR: failed to ensure USB gadget after archive cycle"
-  fi
-
-  archive_cycle_end
-  if [ "${ARCHIVE_CYCLE_CANCELLED:-0}" = 1 ]; then archive_cancel_cleanup; fi
+  archive_with_keep_awake startup
   wait_after_archive_cycle
 fi
 
@@ -3829,37 +3922,7 @@ do
     wait_for_archive_to_be_reachable
   fi
 
-  # Travel Mode: skip keep-awake; awake_stop stays unconditional
-  # (see rationale at the first archive above).
-  archive_cycle_begin
-  if ! travel_mode_active; then
-    /root/bin/awake_start || true
-  fi
-
-  refresh_saved_settings ARCHIVE_DELAY
-  archive_run_command sleep "$(saved_whole_number ARCHIVE_DELAY 20)" || true
-
-  # take a snapshot before archive_clips starts deleting files
-  if has_cam_disk && ! archive_cancel_requested
-  then
-    if ! /root/bin/make_snapshot.sh; then
-      log "ERROR: make_snapshot.sh failed (exit $?)"
-    fi
-  fi
-
-  run_archive_cycle
-
-  auto_update_after_archive || log "Automatic update handoff failed"
-  /root/bin/awake_stop || true
-
-  status_led_archive ready
-
-  if archive_is_reachable && ! travel_mode_active; then
-    ensure_usb_drives_connected || log "ERROR: failed to ensure USB gadget after archive cycle"
-  fi
-
-  archive_cycle_end
-  if [ "${ARCHIVE_CYCLE_CANCELLED:-0}" = 1 ]; then archive_cancel_cleanup; fi
+  archive_with_keep_awake arrival
   wait_after_archive_cycle
 
   check_if_usb_gadget_is_mounted

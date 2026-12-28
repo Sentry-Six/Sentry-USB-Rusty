@@ -147,3 +147,15 @@ test("Recent clips reads as off when the config has no value, as the Pi treats i
     assert.ok(!area.text().includes("Only Recent Clips from driving"), "its option waits until Recent clips is on")
   })
 })
+
+test("USB disconnect is opt-in and saved for the next archive", async () => withArea(NFS, async (area) => {
+  const toggle = area.container.querySelector<HTMLInputElement>('[aria-label="Disconnect USB during archive"]')
+  assert.ok(toggle)
+  assert.equal(toggle.checked, false)
+  assert.ok(area.text().includes("Dashcam and Sentry"))
+  await act(async () => toggle.click())
+  assert.equal(configDraft.getState().draft.DISCONNECT_USB_DURING_ARCHIVE, "true")
+  assert.equal(configDraft.getState().draft.ARCHIVE_SYSTEM, "nfs")
+  await act(async () => toggle.click())
+  assert.equal(configDraft.getState().draft.DISCONNECT_USB_DURING_ARCHIVE, "false")
+}))

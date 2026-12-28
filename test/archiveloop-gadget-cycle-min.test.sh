@@ -359,6 +359,9 @@ then
   sync_test_failures=$((sync_test_failures + 1))
 fi
 
+recover_one_snapshot_toc() { :; }
+archive_transport_recover() { :; }
+
 # K: the connect boundary records only successful watched-media syncs
 connect_usb_drives_to_host_locked_source=${connect_usb_drives_to_host_locked_source//\/root\/bin\/disable_gadget.sh/test_disable_gadget}
 connect_usb_drives_to_host_locked_source=${connect_usb_drives_to_host_locked_source//\/root\/bin\/enable_gadget.sh/test_enable_gadget}
@@ -413,6 +416,17 @@ connect_usb_drives_to_host_locked 2>> "$LOG_FILE" || {
   echo "successful media sync recorded the wrong number of stamps" >&2
   sync_test_failures=$((sync_test_failures + 1))
 }
+
+# An interrupted local maintenance step must block presentation on retry.
+(
+  DISCONNECT_USB_DURING_ARCHIVE=true
+  MUSIC_MOUNT="$workdir/music"
+  mountpoint() { [[ $2 == "$MUSIC_MOUNT" ]]; }
+  disable_calls=0
+  enable_calls=0
+  if connect_usb_drives_to_host_locked; then echo 'local mount exposed to car'; exit 1; fi
+  [[ $disable_calls == 0 && $enable_calls == 0 ]]
+)
 
 # L: failed storage/disable/enable/read-back cannot produce a connected log.
 storage_ready=false

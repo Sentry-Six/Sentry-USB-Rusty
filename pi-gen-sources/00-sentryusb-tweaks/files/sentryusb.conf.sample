@@ -175,6 +175,11 @@ export CAM_SIZE=40G
 # the duration of that delay
 # export ARCHIVE_DELAY=20
 
+# Parked home archives only. Hide all car-facing USB drives before keep-awake.
+# Dashcam and Sentry cannot save new clips to these drives until reconnect.
+# Disabled by default. Travel Mode always keeps the drive connected.
+# export DISCONNECT_USB_DURING_ARCHIVE=true
+
 # CIFS/NFS archiving aborts a transfer when the archive server stops
 # answering connection probes AND no file has completed for this many
 # seconds (30-240; 60 by default, 180 in Travel Mode). Raise it if your
