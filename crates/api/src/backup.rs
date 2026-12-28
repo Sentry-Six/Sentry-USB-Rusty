@@ -16,6 +16,8 @@ use tracing::{info, warn};
 
 use crate::router::AppState;
 
+mod mounted;
+
 const LOCAL_BACKUP_DIR: &str = "/mutable/backups";
 const ARCHIVE_BACKUP_DIR: &str = "/mnt/archive/backups";
 const LAST_HASH_FILE: &str = "/mutable/backups/.last_hash";
@@ -188,28 +190,16 @@ fn write_backup_to_dir(dir: &str, data: &BackupData) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `write` against `/mnt/archive` under the shared mount lock.
+/// Run blocking file I/O against `/mnt/archive` under the shared mount lock.
 ///
 /// If the share wasn't mounted, mounts it from fstab and unmounts it
 /// again before releasing the lock. Pre-existing mounts remain owned by their
 /// caller. Cleanup runs after write failure without masking the write result.
 ///
-/// A detached task finishes cleanup even if the HTTP request is cancelled.
-async fn with_archive_mounted<F, Fut>(write: F) -> Result<(), String>
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
-{
-    tokio::spawn(archive_mount_transaction(write))
-        .await
-        .map_err(|e| format!("archive write task: {}", e))?
-}
-
-async fn archive_mount_transaction<F, Fut>(write: F) -> Result<(), String>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
-{
+/// The caller owns the job through cleanup, even on HTTP disconnect.
+async fn with_archive_mounted<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     async fn is_mounted() -> bool {
         sentryusb_shell::run("findmnt", &["--mountpoint", "/mnt/archive"])
             .await
@@ -247,7 +237,10 @@ where
         }
     }
 
-    let result = write().await;
+    // Even a failed worker must pass through mount cleanup.
+    let result = tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(format!("archive I/O task: {e}")));
 
     if mounted_by_us {
         // Bound force/lazy unmount so an unreachable share cannot hang the API.
@@ -375,73 +368,102 @@ fn drive_data_filename(date: &str) -> String {
 }
 
 /// Marker for the last calendar day the drive-DB snapshot shipped
-/// successfully, containing `<date> <location>`.
+/// successfully. Mounted destinations append compressed length and SHA-256.
 const DB_BACKUP_STAMP: &str = "/mutable/.last-drive-db-backup";
 
-/// Serialize jobs that share [`DB_EXPORT_TMP`].
+/// Serialize both the database export and the config copy for each request.
 static DB_BACKUP_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// True while a VACUUM/gzip/ship is in flight — the slow-request
+/// True while checking or shipping a snapshot — the slow-request
 /// middleware logs it so an episode during a backup names its cause.
 pub static DB_BACKUP_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Daily-gated drive-DB snapshot. Returns whether a dated DB companion
-/// exists for `date` (shipped now, or earlier today on a skip).
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DriveBackup {
+    NotRequested,
+    Verified,
+    Reused,
+    Shipped,
+    AlreadyShipped,
+    Failed,
+}
+
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        DB_BACKUP_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 async fn ship_drive_data_gated(
     s: &AppState,
     location: &str,
     date: &str,
     force: bool,
-) -> bool {
-    use std::sync::atomic::Ordering;
-
-    let _job = DB_BACKUP_JOB.lock().await;
-
+) -> Result<DriveBackup, String> {
     if location == "ssd" {
-        // Local storage is too small for dated database exports.
-        info!("[backup] drive_db_snapshot_skipped reason=ssd_location");
-        return false;
+        return Ok(DriveBackup::NotRequested);
     }
-    let stamp = std::fs::read_to_string(DB_BACKUP_STAMP).unwrap_or_default();
-    if !force && stamp.split_whitespace().next() == Some(date) {
-        info!(
-            "[backup] drive_db_snapshot_skipped reason=already_today date={}",
-            date
-        );
-        return true;
+    let (active, _) = sentryusb_config::parse_file(sentryusb_config::find_config_path())
+        .map_err(|e| e.to_string())?;
+    let system = active.get("ARCHIVE_SYSTEM").map_or("", String::as_str);
+    if matches!(system, "" | "none") {
+        return Ok(DriveBackup::NotRequested);
+    }
+    let mounted = matches!(system, "cifs" | "nfs");
+    let key = format!("{date} {location}");
+    let dest = Path::new(ARCHIVE_BACKUP_DIR).join(drive_data_filename(date));
+    DB_BACKUP_IN_FLIGHT.store(true, std::sync::atomic::Ordering::Release);
+    let _in_flight = InFlight;
+
+    if !force {
+        let stamp = match std::fs::read_to_string(DB_BACKUP_STAMP) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("read drive backup stamp: {e}")),
+        };
+        if mounted && mounted::same_day(&stamp, &key) {
+            let path = dest.clone();
+            let check_key = key.clone();
+            let valid = with_archive_mounted(move || {
+                mounted::current(&path, Path::new(DB_BACKUP_STAMP), &check_key, &stamp)
+                    .map_err(|e| format!("read existing drive backup: {e}"))
+            })
+            .await?;
+            if valid {
+                info!("[backup] drive DB verified, reusing {date}");
+                return Ok(DriveBackup::Reused);
+            }
+            warn!("[backup] missing or invalid drive DB for {date}, regenerating");
+        } else if !mounted && stamp.trim() == key {
+            return Ok(DriveBackup::AlreadyShipped);
+        }
     }
 
-    DB_BACKUP_IN_FLIGHT.store(true, Ordering::Release);
-    let shipped = match export_drive_data_gz(s.drives.store.clone()).await {
-        Ok(gz) => {
-            let ok = match ship_drive_data(location, &gz, date).await {
-                Ok(()) => {
-                    info!(
-                        "[backup] Drive DB snapshot shipped as {}",
-                        drive_data_filename(date)
-                    );
-                    true
-                }
-                Err(e) => {
-                    warn!("[backup] Drive DB snapshot not shipped: {}", e);
-                    false
-                }
-            };
-            let _ = std::fs::remove_file(&gz);
-            ok
-        }
-        Err(e) => {
-            warn!("[backup] Drive DB export failed: {}", e);
-            false
-        }
+    // Do not hold the mount lock during a potentially long VACUUM/gzip.
+    let gz = export_drive_data_gz(s.drives.store.clone()).await?;
+    let result = if mounted {
+        let source = gz.clone();
+        with_archive_mounted(move || {
+            mounted::publish(Path::new(&source), &dest, Path::new(DB_BACKUP_STAMP), &key)
+                .map_err(|e| format!("publish drive backup: {e}"))
+        })
+        .await
+        .map(|_| DriveBackup::Verified)
+    } else {
+        ship_drive_data(&active, system, &gz, date)
+            .await
+            .and_then(|()| {
+                std::fs::write(DB_BACKUP_STAMP, key)
+                    .map_err(|e| format!("write drive backup stamp: {e}"))?;
+                Ok(DriveBackup::Shipped)
+            })
     };
-    DB_BACKUP_IN_FLIGHT.store(false, Ordering::Release);
-
-    if shipped {
-        let _ = std::fs::write(DB_BACKUP_STAMP, format!("{} {}", date, location));
-    }
-    shipped
+    let _ = std::fs::remove_file(gz);
+    result
 }
 
 async fn export_drive_data_gz(
@@ -474,38 +496,15 @@ async fn export_drive_data_gz(
     Ok(gz)
 }
 
-/// Ship the drive-DB snapshot beside the JSON backup.
-/// Local mutable storage is intentionally excluded because it is too small.
-async fn ship_drive_data(location: &str, gz_path: &str, date: &str) -> Result<(), String> {
-    if location == "ssd" {
-        return Err(
-            "backup_location is local SSD — drive DB snapshot is only shipped to archive \
-             destinations (/mutable is too small for dated DB copies)"
-                .to_string(),
-        );
-    }
+/// Remote transports that have no local archive mount.
+async fn ship_drive_data(
+    active: &sentryusb_config::SetupConfig,
+    system: &str,
+    gz_path: &str,
+    date: &str,
+) -> Result<(), String> {
     let filename = drive_data_filename(date);
-    let config_path = sentryusb_config::find_config_path();
-    let (active, _) = sentryusb_config::parse_file(config_path).map_err(|e| e.to_string())?;
-    let archive_system = active.get("ARCHIVE_SYSTEM").cloned().unwrap_or_default();
-    match archive_system.as_str() {
-        "cifs" | "nfs" => {
-            let gz = gz_path.to_string();
-            let dest = format!("{}/{}", ARCHIVE_BACKUP_DIR, filename);
-            with_archive_mounted(move || async move {
-                // Keep network file I/O off the async runtime.
-                tokio::task::spawn_blocking(move || {
-                    std::fs::create_dir_all(ARCHIVE_BACKUP_DIR)
-                        .map_err(|e| format!("create {}: {}", ARCHIVE_BACKUP_DIR, e))?;
-                    let tmp = format!("{}.tmp", dest);
-                    std::fs::copy(&gz, &tmp).map_err(|e| format!("copy to archive: {}", e))?;
-                    std::fs::rename(&tmp, &dest).map_err(|e| format!("finalize: {}", e))
-                })
-                .await
-                .map_err(|e| format!("copy task failed: {}", e))?
-            })
-            .await
-        }
+    match system {
         "rsync" => {
             let server = active.get("RSYNC_SERVER").cloned().unwrap_or_default();
             let user = active.get("RSYNC_USER").cloned().unwrap_or_default();
@@ -513,7 +512,7 @@ async fn ship_drive_data(location: &str, gz_path: &str, date: &str) -> Result<()
             if server.is_empty() || user.is_empty() {
                 return Err("rsync not configured".to_string());
             }
-            let port = sentryusb_shell::SshPort::new(sentryusb_config::rsync_ssh_port(&active));
+            let port = sentryusb_shell::SshPort::new(sentryusb_config::rsync_ssh_port(active));
             let dest = format!("{}@{}:{}/backups/{}", user, server, rsync_path, filename);
             let mut args: Vec<&str> =
                 vec!["-h", "--no-perms", "--omit-dir-times", "--timeout=300"];
@@ -563,6 +562,23 @@ pub async fn create_backup(
     State(s): State<AppState>,
     Query(q): Query<BackupQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // A disconnected caller can leave a blocking VACUUM or copy running.
+    // Keep the scratch path locked through cleanup, but let queued callers cancel.
+    let job = DB_BACKUP_JOB.lock().await;
+    tokio::spawn(async move {
+        let _job = job;
+        create_backup_serial(s, q).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::json_error(StatusCode::INTERNAL_SERVER_ERROR, "Backup worker failed")
+    })
+}
+
+async fn create_backup_serial(
+    s: AppState,
+    q: BackupQuery,
+) -> (StatusCode, Json<serde_json::Value>) {
     let mut data = match build_backup_data_async().await {
         Ok(d) => d,
         Err(e) => {
@@ -585,18 +601,16 @@ pub async fn create_backup(
     // Database data changes independently of config, so ship it even when the
     // config hash is unchanged. Automatic exports are daily; forced exports
     // bypass the gate. Failure does not block the config backup.
-    data.drive_data_included = ship_drive_data_gated(&s, &location, &data.date, force).await;
+    let drive = ship_drive_data_gated(&s, &location, &data.date, force)
+        .await
+        .unwrap_or_else(|e| {
+            warn!("[backup] drive database backup failed: {e}");
+            DriveBackup::Failed
+        });
+    data.drive_data_included = !matches!(drive, DriveBackup::Failed | DriveBackup::NotRequested);
     let current_hash = compute_backup_hash(&data);
     if !force && current_hash == read_last_hash() && !current_hash.is_empty() {
-        let short = &current_hash[..12.min(current_hash.len())];
-        info!("[backup] Skipped config backup — no changes detected (hash {})", short);
-        return (StatusCode::OK, Json(serde_json::json!({
-            "success": true,
-            "skipped": true,
-            "reason": "no changes detected",
-            "drive_data_refreshed": data.drive_data_included,
-            "date": data.date,
-        })));
+        return backup_response(&data, &location, drive, true);
     }
 
     let primary: Result<(), String> = if location == "ssd" {
@@ -609,12 +623,8 @@ pub async fn create_backup(
             .unwrap_or_default();
         match archive_system.as_str() {
             "cifs" | "nfs" => {
-                // The detached transaction may outlive its request.
-                let data = data.clone();
-                with_archive_mounted(move || async move {
-                    write_backup_to_dir(ARCHIVE_BACKUP_DIR, &data)
-                })
-                .await
+                let copy = data.clone();
+                with_archive_mounted(move || write_backup_to_dir(ARCHIVE_BACKUP_DIR, &copy)).await
             }
             "rsync" => sync_backup_to_rsync(&data).await,
             "rclone" => sync_backup_to_rclone(&data).await,
@@ -639,13 +649,57 @@ pub async fn create_backup(
         );
     }
 
-    write_last_hash(&current_hash);
+    // A JSON copy made while the companion failed says it is absent. Let
+    // a later success refresh that flag even when the config is unchanged.
+    write_last_hash(if drive == DriveBackup::Failed {
+        ""
+    } else {
+        &current_hash
+    });
     invalidate_backup_list();
-    (StatusCode::OK, Json(serde_json::json!({
-        "success": true,
+    backup_response(&data, &location, drive, false)
+}
+
+fn backup_response(
+    data: &BackupData,
+    location: &str,
+    drive: DriveBackup,
+    skipped: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let ok = drive != DriveBackup::Failed;
+    let mut result = serde_json::json!({
+        "success": ok,
         "date": data.date,
         "location": location,
-    })))
+        "drive_data_status": drive,
+        "drive_data_included": data.drive_data_included,
+        "skipped": skipped,
+    });
+    if skipped {
+        result["reason"] = "no changes detected".into();
+        result["drive_data_refreshed"] =
+            matches!(drive, DriveBackup::Verified | DriveBackup::Shipped).into();
+    }
+    if !ok {
+        result["error"] = "Drive database backup failed".into();
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(result));
+    }
+    (StatusCode::OK, Json(result))
+}
+
+#[test]
+fn config_success_cannot_mask_a_failed_database_export() {
+    for skipped in [true, false] {
+        let (status, body) = backup_response(
+            &BackupData::default(),
+            "archive",
+            DriveBackup::Failed,
+            skipped,
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["success"], false);
+        assert_eq!(body["skipped"], skipped);
+    }
 }
 
 /// Cache potentially slow local and network directory scans briefly.
