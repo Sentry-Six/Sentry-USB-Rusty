@@ -370,6 +370,7 @@ jobs:
           bash test/notification-messages.test.sh
           bash test/notification-dispatch.test.sh
           bash test/archive-cancel.test.sh
+          bash test/drive-backup.test.sh
           bash test/live-activity-processing.test.sh
           bash test/archive-retry.test.sh
           bash test/archive-transport-recovery.test.sh

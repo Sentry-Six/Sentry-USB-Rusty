@@ -2573,6 +2573,7 @@ dependencies = [
  "axum",
  "chrono",
  "crc32fast",
+ "flate2",
  "futures-util",
  "hex",
  "libc",

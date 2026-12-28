@@ -436,12 +436,24 @@ fi
 
 # Backup config after successful archive
 if [ "$ARCHIVE_REACHABLE" = "true" ]; then
-  log "Creating config backup..."
-  BACKUP_RESULT=$(curl -sf -X POST "${API_URL}/api/system/backup" 2>/dev/null)
-  if [ $? -eq 0 ]; then
-    log "Config backup created successfully."
+  log "Checking config and drive database backups..."
+  # Report only the result category. Neither a skipped config nor an HTTP
+  # success alone proves that a usable database companion exists.
+  if BACKUP_RESULT=$(curl -sf -X POST "${API_URL}/api/system/backup" 2>/dev/null | python3 -c '
+import json,sys
+states = {"verified": "verified", "reused": "rechecked", "shipped": "shipped",
+          "already_shipped": "already shipped", "not_requested": "not requested"}
+try:
+    data = json.load(sys.stdin)
+    if data["success"] is not True:
+        sys.exit(1)
+    print(("unchanged" if data.get("skipped") else "saved") + ", drive DB " + states[data["drive_data_status"]])
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+'); then
+    log "Config $BACKUP_RESULT."
   else
-    log "Warning: config backup failed."
+    log "Warning: config or drive database backup failed."
   fi
 fi
 
