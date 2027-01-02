@@ -45,7 +45,7 @@ export const rows: SearchRow[] = [
   { id: "storage-health", label: "Health", group: STORAGE, keywords: "storage xfs" },
   { id: "repair-storage", label: "Repair Storage", group: STORAGE, keywords: "storage health check auto repair at boot force fix destructive xfs reboot" },
 
-  { id: "SNAPSHOT_INTERVAL", label: "Snapshot interval", hint: "About 2 min shorter than the car's Recent Clips retention", group: ADVANCED },
+  { id: "SNAPSHOT_INTERVAL", label: "Snapshot interval", hint: "About 2 min shorter than the car's Recent Clips retention. EU and UK cars keep 10 min: set 480", group: ADVANCED },
   { id: "ARCHIVE_DELAY", label: "Archive delay", group: ADVANCED },
   { id: "DRIVE_MAP_ENABLED", label: "Map drives after archive", group: ADVANCED, keywords: "drive map" },
   { id: "DRIVE_MAP_WHILE_AWAY", label: "Map drives while away", hint: "Turn off if the Pi overheats", group: ADVANCED },
